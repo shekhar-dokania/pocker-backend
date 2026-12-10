@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.86-bookworm AS builder
+FROM rust:1-bookworm AS builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
@@ -9,7 +9,7 @@ COPY crates ./crates
 
 RUN cargo build --release --bin poker-serverd -p poker-server && \
     cargo build --release -p poker-sim && \
-    strip /app/target/release/poker-serverd /app/target/release/poker-sim || true
+    (strip /app/target/release/poker-serverd /app/target/release/poker-sim || true)
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
