@@ -1,0 +1,14 @@
+/Users/shekhar/workspace/poker-backend/target/debug/build/serde/214e26041fa3078e/out/serde-214e26041fa3078e.d: /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /Users/shekhar/workspace/poker-backend/target/debug/build/serde/de59211cf1e11f2a/out/private.rs
+
+/Users/shekhar/workspace/poker-backend/target/debug/build/serde/214e26041fa3078e/out/libserde-214e26041fa3078e.rlib: /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /Users/shekhar/workspace/poker-backend/target/debug/build/serde/de59211cf1e11f2a/out/private.rs
+
+/Users/shekhar/workspace/poker-backend/target/debug/build/serde/214e26041fa3078e/out/libserde-214e26041fa3078e.rmeta: /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /Users/shekhar/workspace/poker-backend/target/debug/build/serde/de59211cf1e11f2a/out/private.rs
+
+/Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs:
+/Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs:
+/Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs:
+/Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs:
+/Users/shekhar/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs:
+/Users/shekhar/workspace/poker-backend/target/debug/build/serde/de59211cf1e11f2a/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/shekhar/workspace/poker-backend/target/debug/build/serde/de59211cf1e11f2a/out

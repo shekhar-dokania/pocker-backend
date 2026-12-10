@@ -1,0 +1,21 @@
+[package]
+name = "poker-pg"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Durable PostgreSQL (sqlx) repository implementations for auth, clubs, ledger, billing, and hand history"
+
+[dependencies]
+poker-core = { path = "../poker-core" }
+poker-auth = { path = "../poker-auth" }
+poker-clubs = { path = "../poker-clubs" }
+poker-ledger = { path = "../poker-ledger" }
+poker-billing = { path = "../poker-billing" }
+poker-history = { path = "../poker-history" }
+tokio = { workspace = true }
+sqlx = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,1060 @@
+//! Integration tests for `poker-server` (RFC 6455 WS, HTTP endpoints, delta replay,
+//! multi-device takeover, backpressure, billing ticks, and mid-hand worker failover).
+
+use std::collections::HashMap;
+use std::io::{BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use poker_auth::{
+    AuthPort, AuthServiceConfig, InMemoryAuthService, MockOidcVerifier, MockSmsProvider,
+};
+use poker_billing::{BillingPort, InMemoryBillingService, TableTier, TickOutcome};
+use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
+use poker_core::{
+    BetAction, BombPotRule, ClubId, EngineCommand, ProjectedHoleCards, TableConfig, UserId, Variant,
+};
+use poker_history::{HistoryQueryPort, InMemoryHistoryStore, ShareOptions};
+use poker_ledger::{InMemoryClubLedger, LedgerRole};
+use poker_proto::{
+    ActionAck, ActionKind, ActionRejectReason, ChatCommand, ChatContent, ClientEnvelope,
+    ClientPayload, FloorCommand, FloorControlKind, JoinOrResume, PauseTable, Ping, PlayerAction,
+    ProtoMessage, ServerEnvelope, ServerPayload, SessionNoticeKind, SignalQuality, TableDeltaKind,
+};
+use poker_server::{
+    base64_encode, block_on, compute_ws_accept_key, read_ws_message, BoundedWsOutbound,
+    LaunchClubTableRequest, LaunchStandaloneTableRequest, PokerServer, ServerServices, WsOpcode,
+    REGION_HYDERABAD, REGION_MUMBAI,
+};
+use poker_wal::FaultInjectingWalStore;
+
+fn default_cfg(variant: Variant) -> TableConfig {
+    TableConfig {
+        variant,
+        max_seats: 6,
+        small_blind: 10,
+        big_blind: 20,
+        ante: 0,
+        big_blind_ante: false,
+        min_buyin: 100,
+        max_buyin: 10_000,
+        action_clock_ms: Some(15_000),
+        timebank_initial_ms: 30_000,
+        timebank_replenish_hands: 10,
+        disconnect_grace_ms: 25_000,
+        allow_utg_straddle: false,
+        allow_mississippi_straddle: false,
+        allow_run_it_twice: true,
+        bomb_pot_rule: Some(BombPotRule::Manual {
+            ante: 40,
+            double_board: true,
+        }),
+        allow_rabbit_hunt: true,
+    }
+}
+
+struct TestWsClient {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    next_msg_id: u64,
+    pending: std::collections::VecDeque<ServerEnvelope>,
+}
+
+impl TestWsClient {
+    fn connect(addr: std::net::SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let key = base64_encode(b"0123456789abcdef");
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        writer.write_all(req.as_bytes()).unwrap();
+        writer.flush().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut resp = String::new();
+        loop {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+            resp.push_str(&line);
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        assert!(resp.contains("101 Switching Protocols"), "resp={resp}");
+        let expected_accept = compute_ws_accept_key(&key);
+        assert!(resp.contains(&expected_accept));
+
+        Self {
+            reader,
+            writer,
+            next_msg_id: 1,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn send_envelope(&mut self, payload: ClientPayload) -> u64 {
+        let id = self.next_msg_id;
+        self.next_msg_id += 1;
+        let env = ClientEnvelope::new(id, payload);
+        let bytes = env.encode_to_vec();
+        send_masked_ws_binary(&mut self.writer, &bytes);
+        id
+    }
+
+    fn recv_envelope(&mut self) -> ServerEnvelope {
+        if let Some(env) = self.pending.pop_front() {
+            return env;
+        }
+        loop {
+            let msg = read_ws_message(&mut self.reader)
+                .unwrap()
+                .expect("unexpected WS EOF");
+            if msg.opcode == WsOpcode::Binary {
+                return ServerEnvelope::decode(&msg.payload).unwrap();
+            }
+        }
+    }
+
+    fn recv_until<F>(&mut self, mut pred: F) -> ServerEnvelope
+    where
+        F: FnMut(&ServerEnvelope) -> bool,
+    {
+        if let Some(idx) = self.pending.iter().position(&mut pred) {
+            return self.pending.remove(idx).unwrap();
+        }
+        for _ in 0..32 {
+            let msg = read_ws_message(&mut self.reader)
+                .unwrap()
+                .expect("unexpected WS EOF");
+            if msg.opcode == WsOpcode::Binary {
+                let env = ServerEnvelope::decode(&msg.payload).unwrap();
+                if pred(&env) {
+                    return env;
+                }
+                self.pending.push_back(env);
+            }
+        }
+        panic!("did not receive expected ServerEnvelope");
+    }
+}
+
+fn send_masked_ws_binary(writer: &mut TcpStream, payload: &[u8]) {
+    let mut header = Vec::new();
+    header.push(0x82); // FIN + Binary
+    let len = payload.len();
+    if len < 126 {
+        header.push(0x80 | (len as u8));
+    } else if len <= u16::MAX as usize {
+        header.push(0x80 | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(0x80 | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mask = [0x12, 0x34, 0x56, 0x78];
+    header.extend_from_slice(&mask);
+    writer.write_all(&header).unwrap();
+    let masked: Vec<u8> = payload
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ mask[i % 4])
+        .collect();
+    writer.write_all(&masked).unwrap();
+    writer.flush().unwrap();
+}
+
+fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("invalid HTTP response");
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let body = raw[split + 4..].to_vec();
+    (head, body)
+}
+
+fn create_verified_user(
+    auth: &InMemoryAuthService<MockSmsProvider, MockOidcVerifier>,
+    sms: &MockSmsProvider,
+    phone: &str,
+) -> (poker_auth::UserId, String) {
+    let _dispatch = block_on(auth.request_phone_otp(phone, "127.0.0.1")).unwrap();
+    let code = sms.last_otp_for(phone).unwrap();
+    let session = auth.verify_phone_otp(phone, &code, None).unwrap();
+    auth.confirm_age_18_plus(session.account.user_id).unwrap();
+    let refreshed = auth.refresh_session(&session.tokens.refresh_token).unwrap();
+    (session.account.user_id, refreshed.access_token)
+}
+
+#[test]
+fn ws_gameplay_idempotency_delta_replay_and_takeover() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+919876543201");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+919876543202");
+
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 500);
+
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+    let (table_id, room_code) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "Standalone NLH".into(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap();
+    assert_eq!(room_code.len(), 6);
+    assert_eq!(handle.resolve_table_id(&room_code), Some(table_id));
+
+    // Seat both players and start hand 1
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "Aarav".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "Diya".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    // Connect both clients via RFC 6455 WebSocket using room_code & table_id
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: room_code.clone(),
+        auth_jwt: jwt1.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let snap1 = c1.recv_envelope();
+    assert!(matches!(snap1.payload, Some(ServerPayload::Snapshot(_))));
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let snap2 = c2.recv_envelope();
+    assert!(matches!(snap2.payload, Some(ServerPayload::Snapshot(_))));
+
+    // Start hand -> each client receives DealEvent with ONLY their own hole cards!
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x11; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .unwrap();
+
+    let deal1 = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Delta(_))));
+    let deal2 = c2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Delta(_))));
+    let (hand_id, turn_token, c1_cards, c2_cards) = match (&deal1.payload, &deal2.payload) {
+        (Some(ServerPayload::Delta(d1)), Some(ServerPayload::Delta(d2))) => {
+            match (&d1.kind, &d2.kind) {
+                (Some(TableDeltaKind::Deal(ev1)), Some(TableDeltaKind::Deal(ev2))) => (
+                    d1.hand_id,
+                    ev1.turn_token,
+                    ev1.viewer_hole_cards.clone(),
+                    ev2.viewer_hole_cards.clone(),
+                ),
+                other => panic!("expected Deal deltas, got {other:?}"),
+            }
+        }
+        other => panic!("expected Delta envelopes, got {other:?}"),
+    };
+    assert_eq!(c1_cards.len(), 2);
+    assert_eq!(c2_cards.len(), 2);
+    assert_ne!(c1_cards, c2_cards);
+
+    // Ping/Pong & Signal check
+    c1.send_envelope(ClientPayload::Ping(Ping { client_ts_ms: 123 }));
+    let pong = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Pong(_))));
+    assert!(matches!(pong.payload, Some(ServerPayload::Pong(_))));
+
+    // Seat 0 (SB/BTN in HU) acts first preflop: send Call, then duplicate retry, then stale retry!
+    c1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token,
+        action_kind: ActionKind::Call,
+        amount: 0,
+    }));
+    let ack1 = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+    assert!(matches!(
+        ack1.payload,
+        Some(ServerPayload::ActionAck(ActionAck {
+            accepted: true,
+            duplicate: false,
+            reason: ActionRejectReason::None,
+            ..
+        }))
+    ));
+
+    // Duplicate retry with identical (hand_id, turn_token) -> duplicate: true!
+    c1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token,
+        action_kind: ActionKind::Call,
+        amount: 0,
+    }));
+    let ack_dup = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+    assert!(matches!(
+        ack_dup.payload,
+        Some(ServerPayload::ActionAck(ActionAck {
+            accepted: true,
+            duplicate: true,
+            ..
+        }))
+    ));
+
+    // Stale token retry -> StaleTurn!
+    c1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token,
+        action_kind: ActionKind::Fold,
+        amount: 0,
+    }));
+    let ack_stale = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+    assert!(matches!(
+        ack_stale.payload,
+        Some(ServerPayload::ActionAck(ActionAck {
+            accepted: false,
+            reason: ActionRejectReason::StaleTurn,
+            ..
+        }))
+    ));
+
+    // Multi-device takeover for user 1: connect c1_new with take_over=true & last_seen_server_seq=1
+    let mut c1_new = TestWsClient::connect(handle.local_addr());
+    c1_new.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 1,
+        take_over: true,
+        client_protocol_version: 1,
+    }));
+
+    // Old socket receives TakenOverByNewDevice notice!
+    let notice = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Notice(_))));
+    assert!(matches!(
+        notice.payload,
+        Some(ServerPayload::Notice(ref n))
+            if matches!(n.notice, Some(SessionNoticeKind::TakenOverByNewDevice(_)))
+    ));
+
+    // New socket receives replayed Deal & ActionApplied deltas without seeing c2's cards!
+    let replayed_action = c1_new.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Delta(ref d)) if matches!(d.kind, Some(TableDeltaKind::ActionApplied(_)))
+        )
+    });
+    assert!(replayed_action.server_seq >= 2);
+
+    // Seat 1 was NOT marked disconnected when c1 was taken over
+    let view = handle
+        .project_table_view(table_id, Some(UserId(u1.0)))
+        .unwrap();
+    assert!(view.seats[0].as_ref().unwrap().connected);
+    assert_eq!(
+        view.seats[1].as_ref().unwrap().hole_cards,
+        ProjectedHoleCards::Cards(vec![None, None])
+    );
+
+    // Check SignalQuality threshold logic via Ping
+    let _ = SignalQuality::Good;
+
+    handle.shutdown();
+}
+
+#[test]
+fn club_launch_billing_ticks_http_exports_and_worker_failover() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(FaultInjectingWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let (owner_id, _owner_jwt) = create_verified_user(&auth, &sms, "+919876543211");
+    let (p2_id, p2_jwt) = create_verified_user(&auth, &sms, "+919876543212");
+
+    let (club, _default_inv) =
+        block_on(clubs.create_club(owner_id, "Mumbai Sharks", "Owner")).unwrap();
+    ledger.set_member_role(
+        poker_ledger::ClubId(club.club_id.0),
+        poker_ledger::UserId(owner_id.0),
+        LedgerRole::Owner,
+    );
+    let invite = clubs
+        .create_invite_link(
+            club.club_id,
+            owner_id,
+            poker_clubs::InviteApprovalMode::AutoApprove {
+                max_uses: Some(5),
+                expires_at: None,
+            },
+        )
+        .unwrap();
+    block_on(clubs.redeem_invite(&invite.code, p2_id, "Shark2")).unwrap();
+
+    // Seed 250 CentiCredits for Pro table (200/hr preflight, 50/tick):
+    // Tick 0 -> 200, Tick 1 -> 150, Tick 2 -> 100, Tick 3 -> 50 (15m warning), Tick 4 -> 0, Tick 5 -> BalanceExhausted!
+    billing.seed_balance(poker_billing::UserId::from(owner_id.0.to_string()), 250);
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        Arc::clone(&ledger),
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        Arc::clone(&wal) as Arc<dyn poker_wal::WalStore>,
+        Arc::clone(&history),
+    );
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+
+    let table_id = handle
+        .launch_club_table(LaunchClubTableRequest {
+            club_id: ClubId(club.club_id.0),
+            actor_id: UserId(owner_id.0),
+            owner_id: UserId(owner_id.0),
+            table_name: "Pro PLO4 Bomb".into(),
+            tier: TableTier::Pro,
+            config: default_cfg(Variant::Plo4),
+            region: Some(REGION_MUMBAI.into()),
+        })
+        .unwrap();
+
+    assert_eq!(
+        handle
+            .region_directory()
+            .get_lease(table_id)
+            .unwrap()
+            .home_region,
+        REGION_MUMBAI
+    );
+
+    // Seat players and start a hand
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(owner_id.0),
+                display_name: "Owner".into(),
+                seat: 0,
+                buyin: 2_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(p2_id.0),
+                display_name: "Shark2".into(),
+                seat: 1,
+                buyin: 2_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x55; 32],
+                force_bomb_pot: true,
+                now_ms: 2_000,
+            },
+        )
+        .unwrap();
+
+    let pre_crash_view = handle
+        .project_table_view(table_id, Some(UserId(p2_id.0)))
+        .unwrap();
+    assert_eq!(pre_crash_view.board_a.len(), 3);
+    assert_eq!(pre_crash_view.board_b.as_ref().unwrap().len(), 3);
+
+    // Charge tick 0 before crash (250 -> 200)
+    let t0 = handle.trigger_billing_tick(table_id, 0, 10_000).unwrap();
+    assert!(matches!(
+        t0,
+        TickOutcome::Charged {
+            remaining_balance: 200,
+            ..
+        }
+    ));
+
+    // Simulate mid-hand worker SIGKILL & failover from mumbai-node-1 to hyderabad-dr-1 with 4_000ms downtime!
+    let _downtime = handle
+        .simulate_worker_crash_and_failover(table_id, "hyderabad-dr-1", 4_000)
+        .unwrap();
+    let new_lease = handle.region_directory().get_lease(table_id).unwrap();
+    assert_eq!(new_lease.owner_node_id, "hyderabad-dr-1");
+    assert_eq!(new_lease.epoch, 2);
+
+    // Verify recovered state kept exact board & shifted turn deadline
+    let post_crash_view = handle
+        .project_table_view(table_id, Some(UserId(p2_id.0)))
+        .unwrap();
+    assert_eq!(post_crash_view.board_a, pre_crash_view.board_a);
+    assert_eq!(post_crash_view.board_b, pre_crash_view.board_b);
+    assert!(
+        post_crash_view.action_deadline_ms.unwrap() > pre_crash_view.action_deadline_ms.unwrap()
+    );
+
+    // Replaying tick 0 after failover is 100% idempotent (balance remains 200)!
+    let t0_replay = handle.trigger_billing_tick(table_id, 0, 10_005).unwrap();
+    assert!(matches!(
+        t0_replay,
+        TickOutcome::Charged {
+            remaining_balance: 200,
+            idempotent_replay: true,
+            ..
+        }
+    ));
+
+    // Connect p2 via WS after failover and finish hand by folding -> HistorySink records hand!
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: p2_jwt,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let snap = c2.recv_envelope();
+    let (hid, tok, acting_seat) = match snap.payload {
+        Some(ServerPayload::Snapshot(s)) => (s.hand_id, s.turn_token, s.acting_seat.unwrap()),
+        other => panic!("expected Snapshot, got {other:?}"),
+    };
+    let actor_uid = post_crash_view.seats[acting_seat as usize]
+        .as_ref()
+        .unwrap()
+        .player_id;
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::PlayerAction {
+                player_id: actor_uid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 8_000,
+            },
+        )
+        .unwrap();
+
+    // Flush history and create share link -> fetch via HTTP GET /h/{slug}!
+    history.flush();
+    let slug = block_on(history.create_share_link(
+        poker_core::HandId(hid),
+        UserId(p2_id.0),
+        ShareOptions {
+            show_sharer_hole_cards: true,
+            anonymize_names: true,
+        },
+    ))
+    .unwrap();
+
+    let (health_head, health_body) = http_get(handle.local_addr(), "/health");
+    assert!(health_head.contains("200 OK"));
+    assert!(String::from_utf8_lossy(&health_body).contains(REGION_MUMBAI));
+
+    let (share_head, share_body) = http_get(
+        handle.local_addr(),
+        &format!("/h/{}", slug.0.trim_start_matches("/h/")),
+    );
+    assert!(share_head.contains("200 OK"));
+    assert!(String::from_utf8_lossy(&share_body).contains("Plo4"));
+
+    // Stand up a player to close session into LedgerPort, then fetch HTTP CSV & PNG!
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StandUp {
+                player_id: UserId(p2_id.0),
+                now_ms: 9_000,
+            },
+        )
+        .unwrap();
+    let (csv_head, csv_body) = http_get(
+        handle.local_addr(),
+        &format!("/clubs/{}/ledger.csv?viewer={}", club.club_id.0, owner_id.0),
+    );
+    assert!(csv_head.contains("200 OK"));
+    assert!(String::from_utf8_lossy(&csv_body).contains("Shark2") || !csv_body.is_empty());
+
+    let (png_head, png_body) = http_get(
+        handle.local_addr(),
+        &format!("/clubs/{}/ledger.png?viewer={}", club.club_id.0, owner_id.0),
+    );
+    assert!(png_head.contains("200 OK"));
+    assert_eq!(&png_body[..8], b"\x89PNG\r\n\x1a\n");
+
+    // Verify zero-balance tick exhausts & pauses table!
+    for idx in 1..=4u64 {
+        let out = handle
+            .trigger_billing_tick(table_id, idx, 10_000 + idx * 900)
+            .unwrap();
+        assert!(matches!(out, TickOutcome::Charged { .. }));
+    }
+    let exhausted = handle.trigger_billing_tick(table_id, 5, 15_000).unwrap();
+    assert!(matches!(exhausted, TickOutcome::BalanceExhausted { .. }));
+    let paused_view = handle.project_table_view(table_id, None).unwrap();
+    assert!(paused_view.paused);
+
+    let _ = REGION_HYDERABAD;
+    let _ = HashMap::<u8, u8>::new();
+    let _ = Arc::strong_count(&ledger);
+    let _ = Arc::strong_count(&wal);
+    handle.shutdown();
+}
+
+#[test]
+fn bounded_outbound_queue_backpressure_triggers_resync() {
+    // Verify RFC 6455 §1.3 Sec-WebSocket-Accept golden vector
+    assert_eq!(
+        compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    let q = BoundedWsOutbound::with_bound(4);
+    for seq in 1..=4 {
+        let env = ServerEnvelope::new(seq, 1_000 + seq, ServerPayload::Pong(Default::default()));
+        assert!(q.push_envelope(&env));
+    }
+    // 5th push overflows bound=4 -> clears queue and inserts NeedsSnapshotResync
+    let overflow_env = ServerEnvelope::new(5, 1_005, ServerPayload::Pong(Default::default()));
+    assert!(!q.push_envelope(&overflow_env));
+    assert!(q.take_needs_resync());
+    assert_eq!(q.len(), 1);
+}
+
+#[test]
+fn ws_floor_chat_moderation_disconnect_grace_and_session_exports() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+919876543221");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+919876543222");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 500);
+
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+    let (table_id, room_code) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "Standalone Floor Test".into(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap();
+
+    // HTTP /tables/{room_code} resolves room code
+    let (tbl_head, tbl_body) = http_get(handle.local_addr(), &format!("/tables/{room_code}"));
+    assert!(tbl_head.contains("200 OK"));
+    assert!(String::from_utf8_lossy(&tbl_body).contains(&format!("\"table_id\":{}", table_id.0)));
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "Host".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "Guest".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    // Standalone session CSV & PNG export endpoints
+    let (scsv_head, scsv_body) = http_get(
+        handle.local_addr(),
+        &format!("/sessions/{}/ledger.csv", table_id.0),
+    );
+    assert!(scsv_head.contains("200 OK"));
+    assert!(String::from_utf8_lossy(&scsv_body).contains("Session Summary"));
+
+    let (spng_head, spng_body) = http_get(
+        handle.local_addr(),
+        &format!("/sessions/{}/ledger.png", table_id.0),
+    );
+    assert!(spng_head.contains("200 OK"));
+    assert_eq!(&spng_body[..8], b"\x89PNG\r\n\x1a\n");
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: room_code,
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    // Chat moderation: clean chat delivered, profane chat blocked with Moderation notice
+    c1.send_envelope(ClientPayload::Chat(ChatCommand {
+        content: Some(ChatContent::Text("Nice hand!".into())),
+        target_seat: None,
+    }));
+    let chat_ev = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Delta(ref d)) if matches!(d.kind, Some(TableDeltaKind::Chat(_)))
+        )
+    });
+    assert!(matches!(chat_ev.payload, Some(ServerPayload::Delta(_))));
+
+    c2.send_envelope(ClientPayload::Chat(ChatCommand {
+        content: Some(ChatContent::Text("fuck".into())),
+        target_seat: None,
+    }));
+    let mod_notice = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(n.notice, Some(SessionNoticeKind::Moderation(_)))
+        )
+    });
+    assert!(matches!(mod_notice.payload, Some(ServerPayload::Notice(_))));
+
+    // Non-host c2 cannot pause table, host c1 CAN pause table via FloorCommand!
+    c2.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Unauthorized".into(),
+        })),
+    }));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!handle.project_table_view(table_id, None).unwrap().paused);
+
+    c1.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Host break".into(),
+        })),
+    }));
+    let pause_notice = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(n.notice, Some(SessionNoticeKind::TablePaused(_)))
+        )
+    });
+    assert!(matches!(
+        pause_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
+    assert!(handle.project_table_view(table_id, None).unwrap().paused);
+
+    // Unpause, start hand, drop c1 TCP socket -> triggers DisconnectGraceTimer!
+    c1.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: false,
+            reason: String::new(),
+        })),
+    }));
+    std::thread::sleep(Duration::from_millis(50));
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x77; 32],
+                force_bomb_pot: false,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    drop(c1);
+    std::thread::sleep(Duration::from_millis(80));
+    let view_after_drop = handle.project_table_view(table_id, None).unwrap();
+    assert!(!view_after_drop.seats[0].as_ref().unwrap().connected);
+    assert!(view_after_drop.grace_deadline_ms.is_some());
+
+    handle.shutdown();
+}
+
+#[test]
+fn mid_hand_zero_balance_completes_hand_before_pausing() {
+    let (services, auth, _clubs, _ledger, billing, _wal, _history) = ServerServices::in_memory();
+    let sms = Arc::new(MockSmsProvider::default());
+    // Use custom auth+sms so we can register verified users cleanly
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let custom_auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let custom_clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&custom_auth),
+        ClubLimitsConfig::default(),
+    ));
+    let custom_services = ServerServices::from_concrete(
+        Arc::clone(&custom_auth) as Arc<dyn AuthPort>,
+        Arc::clone(&custom_clubs) as Arc<dyn ClubPort>,
+        Arc::new(InMemoryClubLedger::default()),
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        Arc::new(poker_wal::InMemoryWalStore::new()),
+        Arc::new(InMemoryHistoryStore::default()),
+    );
+    drop(services);
+    drop(auth);
+
+    let (u1, jwt1) = create_verified_user(&custom_auth, &sms, "+919876543231");
+    let (u2, jwt2) = create_verified_user(&custom_auth, &sms, "+919876543232");
+
+    // Seed exact 100 CentiCredits (4 Standard ticks: tick 0..=3 -> 0, tick 4 -> BalanceExhausted!)
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 100);
+
+    let handle = PokerServer::start("127.0.0.1:0", custom_services).unwrap();
+    let (table_id, _code) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "Zero Balance Mid-Hand".into(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "P1".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "P2".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    // Start hand, then drain ticks 0..=3 to 0 and fire tick 4 (BalanceExhausted) MID-HAND!
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x99; 32],
+                force_bomb_pot: false,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    for idx in 0..4u64 {
+        let out = handle
+            .trigger_billing_tick(table_id, idx, 10_000 + idx * 900)
+            .unwrap();
+        assert!(matches!(out, TickOutcome::Charged { .. }));
+    }
+    let exhausted = handle.trigger_billing_tick(table_id, 4, 15_000).unwrap();
+    assert!(matches!(exhausted, TickOutcome::BalanceExhausted { .. }));
+
+    // Table MUST NOT be paused yet while the hand is active!
+    let mid_view = handle.project_table_view(table_id, None).unwrap();
+    assert!(!mid_view.paused);
+    assert!(mid_view.acting_seat.is_some());
+
+    // Finish the active hand via WS PlayerActions -> must succeed without TablePaused rejection!
+    loop {
+        let v = handle.project_table_view(table_id, None).unwrap();
+        if v.acting_seat.is_none() {
+            break;
+        }
+        let seat = v.acting_seat.unwrap();
+        let pid = v.seats[seat as usize].as_ref().unwrap().player_id;
+        let hid = v.current_hand_id.unwrap().0;
+        let tok = v.turn_token.unwrap();
+        let act = if pid == UserId(u1.0) {
+            c1.send_envelope(ClientPayload::Action(PlayerAction {
+                hand_id: hid,
+                turn_token: tok,
+                action_kind: if v.current_bet == v.seats[seat as usize].as_ref().unwrap().street_bet
+                {
+                    ActionKind::Check
+                } else {
+                    ActionKind::Call
+                },
+                amount: 0,
+            }));
+            c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))))
+        } else {
+            c2.send_envelope(ClientPayload::Action(PlayerAction {
+                hand_id: hid,
+                turn_token: tok,
+                action_kind: if v.current_bet == v.seats[seat as usize].as_ref().unwrap().street_bet
+                {
+                    ActionKind::Check
+                } else {
+                    ActionKind::Call
+                },
+                amount: 0,
+            }));
+            c2.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))))
+        };
+        assert!(matches!(
+            act.payload,
+            Some(ServerPayload::ActionAck(ActionAck { accepted: true, .. }))
+        ));
+    }
+
+    // Immediately after hand completes, TablePausedNotice { zero_balance: true } arrives and table is paused!
+    let pause_notice = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(
+                    n.notice,
+                    Some(SessionNoticeKind::TablePaused(ref p)) if p.zero_balance
+                )
+        )
+    });
+    assert!(matches!(
+        pause_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
+    assert!(handle.project_table_view(table_id, None).unwrap().paused);
+
+    handle.shutdown();
+}

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["InviteApprovalMode"],"fn":["generate_club_code","normalize_club_code"],"struct":["ClubInviteLink"]};

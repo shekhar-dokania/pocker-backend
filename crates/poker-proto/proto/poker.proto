@@ -1,0 +1,411 @@
+syntax = "proto3";
+
+package poker.v1;
+
+// Connection signal quality derived from rolling RTT and missed-heartbeat jitter.
+// Good: < 120ms, Fair: 120-300ms, Poor: > 300ms or packet loss.
+enum SignalQuality {
+  SIGNAL_GOOD = 0;
+  SIGNAL_FAIR = 1;
+  SIGNAL_POOR = 2;
+}
+
+// Supported poker game variants.
+enum GameVariant {
+  VARIANT_NLH = 0;
+  VARIANT_PLO4 = 1;
+}
+
+// Hand street / phase.
+enum Street {
+  STREET_WAITING = 0;
+  STREET_PREFLOP = 1;
+  STREET_FLOP = 2;
+  STREET_TURN = 3;
+  STREET_RIVER = 4;
+  STREET_SHOWDOWN = 5;
+  STREET_RIT_CONSENT = 6;
+}
+
+// Seat occupancy and participation state.
+enum SeatStatus {
+  SEAT_EMPTY = 0;
+  SEAT_ACTIVE = 1;
+  SEAT_FOLDED = 2;
+  SEAT_ALL_IN = 3;
+  SEAT_SITTING_OUT = 4;
+  SEAT_DISCONNECTED = 5;
+}
+
+// Player betting action kind.
+enum ActionKind {
+  ACTION_FOLD = 0;
+  ACTION_CHECK = 1;
+  ACTION_CALL = 2;
+  ACTION_BET = 3;
+  ACTION_RAISE_TO = 4;
+  ACTION_ALL_IN = 5;
+  ACTION_POST_STRADDLE = 6;
+}
+
+// Post-hand hole card reveal mode.
+enum ShowMask {
+  SHOW_MUCK = 0;
+  SHOW_FIRST = 1;
+  SHOW_SECOND = 2;
+  SHOW_BOTH = 3;
+  SHOW_CUSTOM = 4;
+}
+
+// Reason an optimistic PlayerAction was rejected by the server.
+enum ActionRejectReason {
+  ACTION_REJECT_NONE = 0;
+  ACTION_REJECT_STALE_TURN = 1;
+  ACTION_REJECT_ILLEGAL_ACTION = 2;
+  ACTION_REJECT_INVALID_AMOUNT = 3;
+  ACTION_REJECT_NOT_YOUR_TURN = 4;
+  ACTION_REJECT_TABLE_PAUSED = 5;
+}
+
+// Top-level server-to-client frame envelope.
+message ServerEnvelope {
+  uint64 server_seq = 1;       // Monotonic per-table sequence
+  uint64 server_time_ms = 2;   // Authoritative server UTC ms
+  oneof payload {
+    TableSnapshot snapshot = 3;
+    TableDelta delta = 4;      // Action, Deal, RitOffer, DoubleBoardAward, RabbitHunt, Chat
+    ActionAck action_ack = 5;
+    Pong pong = 6;
+    SignalMapUpdate signal_update = 7;
+    SessionNotice notice = 8;  // e.g. LowCreditsWarning, TakenOverByNewDevice
+  }
+}
+
+// Top-level client-to-server frame envelope.
+message ClientEnvelope {
+  uint64 client_msg_id = 1;
+  oneof payload {
+    JoinOrResume join = 2;
+    PlayerAction action = 3;
+    RitResponse rit = 4;
+    ShowCardsCmd show_cards = 5;
+    RabbitHuntCmd rabbit_hunt = 6;
+    AckSeq ack = 7;
+    Ping ping = 8;
+    FloorCommand floor_cmd = 9; // Host/Manager actions (ApproveBuyIn, Pause, BombPot, Kick)
+    ChatCommand chat = 10;      // Text chat or quick preset reaction ID
+  }
+}
+
+// Initial join or seamless reconnect delta-replay request.
+message JoinOrResume {
+  string table_id = 1;
+  string auth_jwt = 2;
+  uint64 last_seen_server_seq = 3;
+  bool take_over = 4;
+  uint32 client_protocol_version = 5;
+}
+
+// Idempotent player turn action.
+message PlayerAction {
+  uint64 hand_id = 1;
+  uint64 turn_token = 2;
+  ActionKind action_kind = 3;
+  uint64 amount = 4;
+}
+
+// Mutual Run-It-Twice consent response.
+message RitResponse {
+  uint64 hand_id = 1;
+  bool accept = 2;
+}
+
+// Post-hand Show One / Show Both / Muck command.
+message ShowCardsCmd {
+  uint64 hand_id = 1;
+  ShowMask mask = 2;
+  uint32 custom_mask = 3;
+}
+
+// Request post-hand Rabbit Hunt reveal of undealt street cards.
+message RabbitHuntCmd {
+  uint64 hand_id = 1;
+}
+
+// Client cumulative sequence acknowledgement.
+message AckSeq {
+  uint64 last_received_server_seq = 1;
+}
+
+// Client heartbeat ping for RTT and signal quality tracking.
+message Ping {
+  uint64 client_ts_ms = 1;
+}
+
+// Host or Club Manager floor control action.
+message FloorCommand {
+  oneof command {
+    ApproveBuyIn approve_buy_in = 1;
+    PauseTable pause = 2;
+    QueueBombPot bomb_pot = 3;
+    KickPlayer kick = 4;
+    ForceSitOut force_sit_out = 5;
+    AdjustStackCmd adjust_stack = 6;
+  }
+}
+
+// Approve or reject a pending virtual chip buy-in request.
+message ApproveBuyIn {
+  string request_id = 1;
+  uint64 user_id = 2;
+  uint64 amount = 3;
+  bool approved = 4;
+}
+
+// Pause or resume the table clock.
+message PauseTable {
+  bool paused = 1;
+  string reason = 2;
+}
+
+// Queue a manual Bomb Pot for the next hand.
+message QueueBombPot {
+  uint64 ante = 1;
+  bool double_board = 2;
+}
+
+// Kick a seated player from the table (and optionally ban from the Club).
+message KickPlayer {
+  uint64 user_id = 1;
+  uint32 seat = 2;
+  bool ban_from_club = 3;
+  string reason = 4;
+}
+
+// Force a seated player to sit out.
+message ForceSitOut {
+  uint64 user_id = 1;
+  uint32 seat = 2;
+}
+
+// Mid-session stack adjustment applied between hands.
+message AdjustStackCmd {
+  uint32 seat = 1;
+  sint64 delta = 2;
+  string reason = 3;
+}
+
+// Mutable table text chat or quick preset reaction.
+message ChatCommand {
+  oneof content {
+    string text = 1;
+    uint32 preset_reaction_id = 2;
+  }
+  optional uint32 target_seat = 3;
+}
+
+// Full redacted table snapshot used for initial hydration or ring-buffer fallback.
+message TableSnapshot {
+  string table_id = 1;
+  string table_name = 2;
+  GameVariant variant = 3;
+  uint32 max_seats = 4;
+  uint64 small_blind = 5;
+  uint64 big_blind = 6;
+  uint64 ante = 7;
+  uint64 hand_id = 8;
+  Street street = 9;
+  uint32 dealer_seat = 10;
+  optional uint32 acting_seat = 11;
+  uint64 turn_token = 12;
+  uint32 turn_remaining_ms = 13;
+  bool is_disconnect_grace = 14;
+  bool is_paused = 15;
+  bool is_double_board = 16;
+  bytes board_a = 17; // 1 byte per card (0..51)
+  bytes board_b = 18; // 1 byte per card (0..51) for double-board or RIT run 2
+  repeated PotView pots = 19;
+  repeated SeatView seats = 20;
+  uint64 current_bet = 21;
+  uint64 min_raise_to = 22;
+  repeated uint64 waitlist_user_ids = 23;
+  bool rit_offered = 24;
+  uint32 rit_remaining_ms = 25;
+  bool rabbit_hunt_available = 26;
+}
+
+// Pot and eligible seat list.
+message PotView {
+  uint64 amount = 1;
+  repeated uint32 eligible_seats = 2;
+}
+
+// Redacted per-seat state.
+message SeatView {
+  uint32 seat = 1;
+  uint64 user_id = 2;
+  string display_name = 3;
+  uint64 stack = 4;
+  uint64 street_bet = 5;
+  SeatStatus status = 6;
+  bytes hole_cards = 7; // Populated only for viewer or revealed hands
+  uint32 hole_card_count = 8;
+  SignalQuality signal = 9;
+  uint32 timebank_remaining_ms = 10;
+  bool is_straddling = 11;
+}
+
+// Incremental redacted table state update for low-bandwidth delta sync.
+message TableDelta {
+  uint64 hand_id = 1;
+  oneof kind {
+    ActionApplied action_applied = 2;
+    DealEvent deal = 3;
+    RitOfferEvent rit_offer = 4;
+    DoubleBoardAwardEvent double_board_award = 5;
+    RabbitHuntEvent rabbit_hunt = 6;
+    ChatEvent chat = 7;
+  }
+}
+
+// Compact player action delta (< 50 bytes on the wire).
+message ActionApplied {
+  uint32 seat = 1;
+  ActionKind action_kind = 2;
+  uint64 amount = 3;
+  uint64 new_stack = 4;
+  uint64 pot_total = 5;
+  optional uint32 next_actor_seat = 6;
+  uint32 turn_remaining_ms = 7;
+  bool is_auto_action = 8;
+}
+
+// Street deal or new hand deal delta.
+message DealEvent {
+  Street street = 1;
+  bytes board_a_cards = 2;
+  bytes board_b_cards = 3;
+  bytes viewer_hole_cards = 4;
+  uint32 dealer_seat = 5;
+  optional uint32 next_actor_seat = 6;
+  uint32 turn_remaining_ms = 7;
+  uint64 turn_token = 8;
+  bool is_bomb_pot = 9;
+  bool is_double_board = 10;
+  uint64 pot_total = 11;
+}
+
+// Run-It-Twice offer or resolution notification.
+message RitOfferEvent {
+  uint32 timeout_ms = 1;
+  repeated uint32 eligible_seats = 2;
+  bool is_resolved = 3;
+  bool accepted = 4;
+}
+
+// Showdown / Double-Board / RIT pot distribution event.
+message DoubleBoardAwardEvent {
+  repeated BoardPotAward awards = 1;
+  repeated RevealedHand revealed_hands = 2;
+}
+
+// Single board/pot award record.
+message BoardPotAward {
+  uint32 board_index = 1;
+  uint32 pot_index = 2;
+  repeated uint32 winner_seats = 3;
+  uint64 amount_each = 4;
+  optional uint32 odd_chip_seat = 5;
+  string hand_description = 6;
+}
+
+// Revealed hole cards for a seat at showdown or voluntary show.
+message RevealedHand {
+  uint32 seat = 1;
+  bytes cards = 2;
+}
+
+// Rabbit-hunt peeked cards explicitly marked not_dealt = true.
+message RabbitHuntEvent {
+  Street from_street = 1;
+  bytes cards = 2;
+  bool not_dealt = 3;
+  uint32 requested_by_seat = 4;
+}
+
+// Broadcast table chat or quick preset reaction.
+message ChatEvent {
+  uint32 sender_seat = 1;
+  uint64 sender_user_id = 2;
+  string sender_name = 3;
+  oneof content {
+    string text = 4;
+    uint32 preset_reaction_id = 5;
+  }
+}
+
+// Acknowledgement or rejection of an optimistic PlayerAction.
+message ActionAck {
+  uint64 client_msg_id = 1;
+  uint64 hand_id = 2;
+  uint64 turn_token = 3;
+  bool accepted = 4;
+  bool duplicate = 5;
+  ActionRejectReason reason = 6;
+}
+
+// Heartbeat response echoing client timestamp plus authoritative server UTC ms.
+message Pong {
+  uint64 client_ts_ms = 1;
+  uint64 server_ts_ms = 2;
+}
+
+// Per-seat signal quality indicator update.
+message SignalMapUpdate {
+  repeated SeatSignal entries = 1;
+}
+
+// Signal quality entry for a single seat.
+message SeatSignal {
+  uint32 seat = 1;
+  SignalQuality quality = 2;
+  uint32 rtt_ms = 3;
+}
+
+// Session-level lifecycle or billing/moderation notice.
+message SessionNotice {
+  oneof notice {
+    LowCreditsWarning low_credits = 1;
+    TakenOverByNewDevice taken_over = 2;
+    NeedsSnapshotResync resync_required = 3;
+    TablePausedNotice table_paused = 4;
+    ModerationNotice moderation = 5;
+  }
+}
+
+// Low Hosting Credit runway warning (e.g. 15m / 5m remaining).
+message LowCreditsWarning {
+  uint32 remaining_minutes = 1;
+  uint64 balance_centi_credits = 2;
+}
+
+// Sent to the displaced device when the same user takes over the seat elsewhere.
+message TakenOverByNewDevice {
+  string message = 1;
+}
+
+// Sent when outbound socket backpressure overflowed and requires snapshot resync.
+message NeedsSnapshotResync {
+  uint64 expected_seq = 1;
+}
+
+// Sent when the table is paused by floor control or zero credit balance.
+message TablePausedNotice {
+  string reason = 1;
+  bool zero_balance = 2;
+}
+
+// Moderation or safety notice (mute/kick/session play-time reminder).
+message ModerationNotice {
+  string message = 1;
+}

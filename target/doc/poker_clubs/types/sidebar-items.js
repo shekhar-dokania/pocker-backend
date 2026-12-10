@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ClubError"],"struct":["AnnouncementId","ClubLimitsConfig","InviteId","TemplateId"]};

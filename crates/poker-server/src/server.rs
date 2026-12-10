@@ -1,0 +1,1176 @@
+//! `PokerServer`, `ServerServices`, `ServerHandle`, HTTP endpoints, and WebSocket connection loop.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, watch};
+
+use poker_auth::{
+    AuthPort, AuthServiceConfig, ConnId, InMemoryAuthService, MockOidcVerifier, MockSmsProvider,
+    ModerationFilter,
+};
+use poker_billing::{
+    BillingPort, InMemoryBillingService, LaunchBillingCheck, RegionId, TableTier, TickOutcome,
+};
+use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
+use poker_core::{ClubId, EngineCommand, EngineEvent, PlayerView, TableConfig, TableId, UserId};
+use poker_history::{HistoryQueryPort, HistorySink, InMemoryHistoryStore};
+use poker_infra::RedisLeaseCoordinator;
+use poker_ledger::{
+    export_session_summary_csv, export_session_summary_png, InMemoryClubLedger, LedgerActor,
+    LedgerExportPort, LedgerPort, LedgerRole, PeriodId, SessionChipRecord,
+};
+use poker_proto::{ClientEnvelope, ClientPayload, ProtoMessage};
+use poker_wal::{InMemoryWalStore, WalStore};
+
+use crate::actor::{
+    spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, SharedWalStore,
+    TableActorHandle, TableMetadata,
+};
+use crate::executor::{block_on, now_ms, now_secs, spawn_task};
+use crate::routing::{RegionDirectory, REGION_HYDERABAD, REGION_MUMBAI};
+use crate::ws::{
+    is_ws_upgrade, read_http_request_async, read_ws_message_async, send_ws_handshake_async,
+    spawn_ws_writer_async, write_http_response_async, BoundedWsOutbound, HttpRequest, WsOpcode,
+};
+
+/// Server-level error returned by [`PokerServer`] and [`ServerHandle`] operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServerError {
+    /// Failed to bind or accept on TCP socket.
+    Io(String),
+    /// Authorization or authentication check failed.
+    Unauthorized(String),
+    /// Club RBAC or guardrail validation failed.
+    Club(String),
+    /// Billing preflight or cap check failed.
+    Billing(String),
+    /// WAL persistence or recovery failed.
+    Wal(String),
+    /// Target table or room code was not found.
+    NotFound(String),
+    /// Core table engine rejected the command.
+    Engine(String),
+    /// Routing or lease transition failed.
+    Routing(String),
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+use std::fmt;
+impl std::error::Error for ServerError {}
+
+/// Dependency bundle wired into [`PokerServer::start`].
+#[derive(Clone)]
+pub struct ServerServices {
+    /// Auth port (JWT verification, 18+ gate, device takeover).
+    pub auth: Arc<dyn AuthPort>,
+    /// Club RBAC & guardrail port.
+    pub clubs: Arc<dyn ClubPort>,
+    /// Virtual chip ledger port.
+    pub ledger: Arc<dyn LedgerPort>,
+    /// Hosting credit billing port.
+    pub billing: Arc<dyn BillingPort>,
+    /// Write-ahead log store.
+    pub wal: SharedWalStore,
+    /// Async off-path hand history sink.
+    pub history_sink: Arc<dyn HistorySink>,
+    /// Hand history query & web share link port.
+    pub history_query: Arc<dyn HistoryQueryPort>,
+    /// Optional trait-abstracted ledger exporter for HTTP CSV/PNG exports.
+    pub ledger_exporter: Option<Arc<dyn LedgerExportPort>>,
+    /// UGC moderation filter for table chat.
+    pub moderation: ModerationFilter,
+    /// Default region ID (defaults to `"ap-south-1"` Mumbai).
+    pub default_region: String,
+    /// Primary worker node ID (defaults to `"mumbai-node-1"`).
+    pub primary_node_id: String,
+    /// Region directory & lease coordinator.
+    pub directory: Arc<RegionDirectory>,
+}
+
+/// Concrete in-memory [`InMemoryClubService`] alias used by [`ServerServices::in_memory`].
+pub type DefaultClubService =
+    InMemoryClubService<InMemoryAuthService<MockSmsProvider, MockOidcVerifier>>;
+
+impl ServerServices {
+    /// Construct a complete in-memory service bundle for tests, simulation, and local runs.
+    #[allow(clippy::type_complexity)]
+    pub fn in_memory() -> (
+        Self,
+        Arc<InMemoryAuthService<MockSmsProvider, MockOidcVerifier>>,
+        Arc<DefaultClubService>,
+        Arc<InMemoryClubLedger>,
+        Arc<InMemoryBillingService>,
+        Arc<InMemoryWalStore>,
+        Arc<InMemoryHistoryStore>,
+    ) {
+        let sms = Arc::new(MockSmsProvider::default());
+        let oidc = Arc::new(MockOidcVerifier::default());
+        let auth = Arc::new(InMemoryAuthService::new(
+            sms,
+            oidc,
+            AuthServiceConfig::default(),
+        ));
+        let clubs = Arc::new(InMemoryClubService::new(
+            Arc::clone(&auth),
+            ClubLimitsConfig::default(),
+        ));
+        let ledger = Arc::new(InMemoryClubLedger::default());
+        let billing = Arc::new(InMemoryBillingService::new());
+        let wal = Arc::new(InMemoryWalStore::new());
+        let history = Arc::new(InMemoryHistoryStore::default());
+
+        let services = Self::from_concrete(
+            Arc::clone(&auth) as Arc<dyn AuthPort>,
+            Arc::clone(&clubs) as Arc<dyn ClubPort>,
+            Arc::clone(&ledger),
+            Arc::clone(&billing) as Arc<dyn BillingPort>,
+            Arc::clone(&wal) as Arc<dyn WalStore>,
+            Arc::clone(&history),
+        );
+        (services, auth, clubs, ledger, billing, wal, history)
+    }
+
+    /// Construct [`ServerServices`] from pure trait ports (production wiring).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_ports(
+        auth: Arc<dyn AuthPort>,
+        clubs: Arc<dyn ClubPort>,
+        ledger: Arc<dyn LedgerPort>,
+        ledger_exporter: Option<Arc<dyn LedgerExportPort>>,
+        billing: Arc<dyn BillingPort>,
+        wal: Arc<dyn WalStore>,
+        history_sink: Arc<dyn HistorySink>,
+        history_query: Arc<dyn HistoryQueryPort>,
+        directory: Arc<RegionDirectory>,
+        default_region: impl Into<String>,
+        primary_node_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            auth,
+            clubs,
+            ledger,
+            billing,
+            wal: SharedWalStore(wal),
+            history_sink,
+            history_query,
+            ledger_exporter,
+            moderation: ModerationFilter::default(),
+            default_region: default_region.into(),
+            primary_node_id: primary_node_id.into(),
+            directory,
+        }
+    }
+
+    /// Construct [`ServerServices`] from concrete/custom port implementations.
+    pub fn from_concrete(
+        auth: Arc<dyn AuthPort>,
+        clubs: Arc<dyn ClubPort>,
+        ledger: Arc<InMemoryClubLedger>,
+        billing: Arc<dyn BillingPort>,
+        wal: Arc<dyn WalStore>,
+        history: Arc<InMemoryHistoryStore>,
+    ) -> Self {
+        let directory = Arc::new(RegionDirectory::default());
+        let t_ms = now_ms();
+        directory.register_node("mumbai-node-1", REGION_MUMBAI, t_ms);
+        directory.register_node("hyderabad-dr-1", REGION_HYDERABAD, t_ms);
+
+        Self {
+            auth,
+            clubs,
+            ledger: Arc::clone(&ledger) as Arc<dyn LedgerPort>,
+            billing,
+            wal: SharedWalStore(wal),
+            history_sink: Arc::clone(&history) as Arc<dyn HistorySink>,
+            history_query: Arc::clone(&history) as Arc<dyn HistoryQueryPort>,
+            ledger_exporter: Some(ledger as Arc<dyn LedgerExportPort>),
+            moderation: ModerationFilter::default(),
+            default_region: REGION_MUMBAI.to_owned(),
+            primary_node_id: "mumbai-node-1".to_owned(),
+            directory,
+        }
+    }
+}
+
+/// Parameters for launching a Club-hosted table.
+#[derive(Clone, Debug)]
+pub struct LaunchClubTableRequest {
+    /// Owning Club ID.
+    pub club_id: ClubId,
+    /// User requesting launch (Owner or permitted Manager).
+    pub actor_id: UserId,
+    /// Club Owner whose Shared Wallet funds hosting credits.
+    pub owner_id: UserId,
+    /// Table display name.
+    pub table_name: String,
+    /// Stake-independent billing tier (`Standard` or `Pro`).
+    pub tier: TableTier,
+    /// Core table rules and timer configuration.
+    pub config: TableConfig,
+    /// Optional region override (`None` uses server's default region).
+    pub region: Option<String>,
+}
+
+/// Parameters for launching a Standalone ad-hoc table with a 6-character room code.
+#[derive(Clone, Debug)]
+pub struct LaunchStandaloneTableRequest {
+    /// Hosting user ID whose Shared Wallet funds hosting credits.
+    pub host_id: UserId,
+    /// Table display name.
+    pub table_name: String,
+    /// Stake-independent billing tier (`Standard` or `Pro`).
+    pub tier: TableTier,
+    /// Core table rules and timer configuration.
+    pub config: TableConfig,
+    /// Optional region override (`None` uses server's default region).
+    pub region: Option<String>,
+}
+
+#[derive(Default)]
+struct ServerRegistry {
+    tables: HashMap<TableId, TableActorHandle>,
+    room_codes: HashMap<String, TableId>,
+    table_meta: HashMap<TableId, TableMetadata>,
+}
+
+/// Running poker server handle supporting HTTP/WebSocket connections and programmatic control.
+pub struct PokerServer;
+
+/// Handle to a running [`PokerServer`] instance.
+#[derive(Clone)]
+pub struct ServerHandle {
+    addr: SocketAddr,
+    tls_enabled: bool,
+    services: ServerServices,
+    redis_leases: Option<Arc<RedisLeaseCoordinator>>,
+    registry: Arc<RwLock<ServerRegistry>>,
+    next_table_id: Arc<AtomicU64>,
+    next_conn_id: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl PokerServer {
+    /// Start the HTTP + binary WebSocket server bound to `addr` (e.g. `"127.0.0.1:0"`).
+    pub fn start(addr: &str, services: ServerServices) -> Result<ServerHandle, ServerError> {
+        let addr_owned = addr.to_owned();
+        let listener = block_on(TcpListener::bind(&addr_owned))
+            .map_err(|e| ServerError::Io(format!("bind {addr}: {e}")))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| ServerError::Io(format!("local_addr: {e}")))?;
+
+        let registry = Arc::new(RwLock::new(ServerRegistry::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let next_table_id = Arc::new(AtomicU64::new(1));
+        let next_conn_id = Arc::new(AtomicU64::new(1));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let handle = ServerHandle {
+            addr: local_addr,
+            tls_enabled: false,
+            services: services.clone(),
+            redis_leases: None,
+            registry: Arc::clone(&registry),
+            next_table_id,
+            next_conn_id: Arc::clone(&next_conn_id),
+            running: Arc::clone(&running),
+            shutdown_tx,
+        };
+
+        let accept_handle = handle.clone();
+        spawn_task(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _peer)) => {
+                                let _ = stream.set_nodelay(true);
+                                let h = accept_handle.clone();
+                                spawn_task(async move { handle_connection(stream, h).await });
+                            }
+                            Err(_) => {
+                                if !accept_handle.running.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(handle)
+    }
+
+    /// Start the production Axum HTTPS/WSS + REST gateway with native `rustls` TLS,
+    /// Prometheus metrics, CORS, and sliding-window per-IP rate limiting.
+    pub fn start_production(
+        config: crate::config::ServerConfig,
+        services: ServerServices,
+        extras: crate::http_api::ProductionExtras,
+    ) -> Result<ServerHandle, ServerError> {
+        config
+            .validate()
+            .map_err(|e| ServerError::Io(format!("invalid config: {e}")))?;
+
+        let tls = if config.tls_mode == crate::config::TlsMode::Native {
+            match (&config.tls_cert_path, &config.tls_key_path) {
+                (Some(cert), Some(key)) => Some(
+                    crate::tls::load_tls_acceptor(cert, key)
+                        .map_err(|e| ServerError::Io(format!("tls config: {e}")))?,
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let listener = block_on(TcpListener::bind(&config.bind_addr))
+            .map_err(|e| ServerError::Io(format!("bind {}: {e}", config.bind_addr)))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| ServerError::Io(format!("local_addr: {e}")))?;
+
+        let registry = Arc::new(RwLock::new(ServerRegistry::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let next_table_id = Arc::new(AtomicU64::new(1));
+        let next_conn_id = Arc::new(AtomicU64::new(1));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = ServerHandle {
+            addr: local_addr,
+            tls_enabled: tls.is_some(),
+            services,
+            redis_leases: extras.redis_leases.clone(),
+            registry,
+            next_table_id,
+            next_conn_id,
+            running,
+            shutdown_tx,
+        };
+
+        let h = handle.clone();
+        spawn_task(async move {
+            crate::http_api::serve_production(listener, tls, h, config, extras, shutdown_rx).await;
+        });
+
+        Ok(handle)
+    }
+}
+
+impl ServerHandle {
+    /// Socket address this server is listening on.
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Base HTTP URL (`http://...` or `https://...` when TLS is active).
+    pub fn http_url(&self) -> String {
+        if self.tls_enabled {
+            format!("https://{}", self.addr)
+        } else {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    /// Base WebSocket URL (`ws://.../ws` or `wss://.../ws` when TLS is active).
+    pub fn ws_url(&self) -> String {
+        if self.tls_enabled {
+            format!("wss://{}/ws", self.addr)
+        } else {
+            format!("ws://{}/ws", self.addr)
+        }
+    }
+
+    /// Whether the server is actively accepting requests (not draining).
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Number of active `TableActor` instances hosted by this node.
+    pub fn active_table_count(&self) -> usize {
+        self.registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .tables
+            .len()
+    }
+
+    /// Logical node / machine identifier owning tables launched by this server handle.
+    pub fn node_id(&self) -> &str {
+        &self.services.primary_node_id
+    }
+
+    fn spawn_lease_heartbeat(&self, table_id: TableId) {
+        let Some(leases) = self.redis_leases.clone() else {
+            return;
+        };
+        let handle = self.clone();
+        let node_id = self.services.primary_node_id.clone();
+        spawn_task(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(
+                crate::routing::DEFAULT_LEASE_HEARTBEAT_MS,
+            ));
+            loop {
+                ticker.tick().await;
+                if !handle.is_running() {
+                    break;
+                }
+                let still_local = handle
+                    .registry
+                    .read()
+                    .expect("registry rwlock poisoned")
+                    .tables
+                    .contains_key(&table_id);
+                if !still_local {
+                    break;
+                }
+                let _ = leases.renew_lease(table_id, &node_id).await;
+                let _ = handle
+                    .services
+                    .directory
+                    .renew_lease(table_id, &node_id, 0, now_ms());
+            }
+        });
+    }
+
+    pub(crate) fn allocate_conn_id(&self) -> ConnId {
+        ConnId(self.next_conn_id.fetch_add(1, Ordering::SeqCst))
+    }
+
+    pub(crate) async fn authenticate_and_join_ws(
+        &self,
+        conn_id: ConnId,
+        join: poker_proto::JoinOrResume,
+        outbound: &BoundedWsOutbound,
+    ) -> Result<(TableActorHandle, UserId), ServerError> {
+        authenticate_and_join(conn_id, join, outbound, self).await
+    }
+
+    /// Access underlying [`ServerServices`].
+    pub const fn services(&self) -> &ServerServices {
+        &self.services
+    }
+
+    /// Access the [`RegionDirectory`] & lease coordinator.
+    pub const fn region_directory(&self) -> &Arc<RegionDirectory> {
+        &self.services.directory
+    }
+
+    /// Launch a Club table synchronously (blocking wrapper over [`Self::launch_club_table_async`]).
+    pub fn launch_club_table(&self, req: LaunchClubTableRequest) -> Result<TableId, ServerError> {
+        block_on(self.launch_club_table_async(req))
+    }
+
+    /// Launch a Club table asynchronously after checking `ClubPort` and `BillingPort`.
+    pub async fn launch_club_table_async(
+        &self,
+        req: LaunchClubTableRequest,
+    ) -> Result<TableId, ServerError> {
+        self.services
+            .clubs
+            .authorize_table_launch(
+                poker_auth::ClubId(req.club_id.0),
+                poker_auth::UserId(req.actor_id.0),
+                &req.config,
+            )
+            .await
+            .map_err(|e| ServerError::Club(format!("{e:?}")))?;
+
+        let table_id = TableId(self.next_table_id.fetch_add(1, Ordering::SeqCst));
+        let region = req
+            .region
+            .unwrap_or_else(|| self.services.default_region.clone());
+        let ts_secs = now_secs();
+
+        self.services
+            .billing
+            .preflight_table_launch(LaunchBillingCheck {
+                owner_id: poker_billing::UserId::from(req.owner_id.0.to_string()),
+                launched_by: poker_billing::UserId::from(req.actor_id.0.to_string()),
+                club_id: Some(poker_billing::ClubId::from(req.club_id.0.to_string())),
+                table_id: poker_billing::TableId::from(table_id.0.to_string()),
+                tier: req.tier,
+                region: Some(RegionId::from(region.clone())),
+                timestamp_secs: ts_secs,
+            })
+            .await
+            .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+
+        let t_ms = now_ms();
+        self.services
+            .directory
+            .acquire_lease(table_id, &region, &self.services.primary_node_id, t_ms)
+            .map_err(|e| ServerError::Routing(format!("{e}")))?;
+
+        if let Some(leases) = &self.redis_leases {
+            let acquired = leases
+                .acquire_lease(table_id, &self.services.primary_node_id)
+                .await
+                .map_err(ServerError::Routing)?;
+            if acquired.is_none() {
+                return Err(ServerError::Routing(format!(
+                    "table {} lease held by another node in Redis",
+                    table_id.0
+                )));
+            }
+        }
+
+        let meta = TableMetadata {
+            table_id,
+            table_name: req.table_name,
+            club_id: Some(req.club_id),
+            owner_id: req.owner_id,
+            launched_by: req.actor_id,
+            tier: req.tier,
+            region,
+            room_code: None,
+            created_at_ms: t_ms,
+        };
+
+        let actor_handle = spawn_new_table_actor(
+            self.services.wal.clone(),
+            meta.clone(),
+            req.config,
+            self.services.primary_node_id.clone(),
+            self.actor_ports(),
+        )
+        .map_err(ServerError::Wal)?;
+
+        let mut guard = self.registry.write().expect("registry rwlock poisoned");
+        guard.table_meta.insert(table_id, meta);
+        guard.tables.insert(table_id, actor_handle);
+        drop(guard);
+        self.spawn_lease_heartbeat(table_id);
+        Ok(table_id)
+    }
+
+    /// Launch a Standalone ad-hoc table synchronously (blocking wrapper over [`Self::launch_standalone_table_async`]).
+    pub fn launch_standalone_table(
+        &self,
+        req: LaunchStandaloneTableRequest,
+    ) -> Result<(TableId, String), ServerError> {
+        block_on(self.launch_standalone_table_async(req))
+    }
+
+    /// Launch a Standalone ad-hoc table asynchronously and return `(table_id, 6-char room_code)`.
+    pub async fn launch_standalone_table_async(
+        &self,
+        req: LaunchStandaloneTableRequest,
+    ) -> Result<(TableId, String), ServerError> {
+        let table_id = TableId(self.next_table_id.fetch_add(1, Ordering::SeqCst));
+        let region = req
+            .region
+            .unwrap_or_else(|| self.services.default_region.clone());
+        let ts_secs = now_secs();
+
+        self.services
+            .billing
+            .preflight_table_launch(LaunchBillingCheck {
+                owner_id: poker_billing::UserId::from(req.host_id.0.to_string()),
+                launched_by: poker_billing::UserId::from(req.host_id.0.to_string()),
+                club_id: None,
+                table_id: poker_billing::TableId::from(table_id.0.to_string()),
+                tier: req.tier,
+                region: Some(RegionId::from(region.clone())),
+                timestamp_secs: ts_secs,
+            })
+            .await
+            .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+
+        let t_ms = now_ms();
+        self.services
+            .directory
+            .acquire_lease(table_id, &region, &self.services.primary_node_id, t_ms)
+            .map_err(|e| ServerError::Routing(format!("{e}")))?;
+
+        let room_code = generate_room_code(table_id.0);
+        self.services
+            .directory
+            .register_room_code(&room_code, table_id);
+
+        if let Some(leases) = &self.redis_leases {
+            let acquired = leases
+                .acquire_lease(table_id, &self.services.primary_node_id)
+                .await
+                .map_err(ServerError::Routing)?;
+            if acquired.is_none() {
+                return Err(ServerError::Routing(format!(
+                    "table {} lease held by another node in Redis",
+                    table_id.0
+                )));
+            }
+            leases
+                .register_room_code(&room_code, table_id)
+                .await
+                .map_err(ServerError::Routing)?;
+        }
+
+        let meta = TableMetadata {
+            table_id,
+            table_name: req.table_name,
+            club_id: None,
+            owner_id: req.host_id,
+            launched_by: req.host_id,
+            tier: req.tier,
+            region,
+            room_code: Some(room_code.clone()),
+            created_at_ms: t_ms,
+        };
+
+        let actor_handle = spawn_new_table_actor(
+            self.services.wal.clone(),
+            meta.clone(),
+            req.config,
+            self.services.primary_node_id.clone(),
+            self.actor_ports(),
+        )
+        .map_err(ServerError::Wal)?;
+
+        let mut guard = self.registry.write().expect("registry rwlock poisoned");
+        guard.room_codes.insert(room_code.clone(), table_id);
+        guard.table_meta.insert(table_id, meta);
+        guard.tables.insert(table_id, actor_handle);
+        drop(guard);
+        self.spawn_lease_heartbeat(table_id);
+        Ok((table_id, room_code))
+    }
+
+    /// Resolve a numeric table ID string or 6-char standalone room code (with optional `/t/` prefix).
+    pub fn resolve_table_id(&self, id_or_code: &str) -> Option<TableId> {
+        let trimmed = id_or_code.trim().trim_start_matches("/t/");
+        if let Ok(num) = trimmed.parse::<u64>() {
+            let tid = TableId(num);
+            if self
+                .registry
+                .read()
+                .expect("registry rwlock poisoned")
+                .table_meta
+                .contains_key(&tid)
+            {
+                return Some(tid);
+            }
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        self.registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .room_codes
+            .get(&upper)
+            .copied()
+    }
+
+    /// Apply an [`EngineCommand`] directly on a table's single-writer actor.
+    pub fn apply_table_command(
+        &self,
+        table_id: TableId,
+        cmd: EngineCommand,
+    ) -> Result<Vec<EngineEvent>, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .apply_command(cmd, now_ms())
+            .map_err(ServerError::Engine)
+    }
+
+    /// Fetch a strictly redacted [`PlayerView`] from the table actor.
+    pub fn project_table_view(
+        &self,
+        table_id: TableId,
+        viewer: Option<UserId>,
+    ) -> Result<PlayerView, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle.project_view(viewer).map_err(ServerError::Engine)
+    }
+
+    /// Fetch a strictly redacted [`PlayerView`] asynchronously from inside Tokio handlers.
+    pub async fn project_table_view_async(
+        &self,
+        table_id: TableId,
+        viewer: Option<UserId>,
+    ) -> Result<PlayerView, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .project_view_async(viewer)
+            .await
+            .map_err(ServerError::Engine)
+    }
+
+    /// Trigger a deterministic 15-minute billing tick on `table_id`.
+    pub fn trigger_billing_tick(
+        &self,
+        table_id: TableId,
+        tick_index: u64,
+        ts_secs: u64,
+    ) -> Result<TickOutcome, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .trigger_billing_tick(tick_index, ts_secs)
+            .map_err(ServerError::Billing)
+    }
+
+    /// Simulate an abrupt worker crash (`SIGKILL`) for `table_id` and fail over to `standby_node_id`.
+    ///
+    /// Replays `WalStore::load_recovery_stream(table_id)`, shifts active turn/grace/RIT/waitlist
+    /// deadlines forward by `downtime_ms`, preserves idempotent billing ticks, and attaches a new
+    /// live `TableActor` on the standby node.
+    pub fn simulate_worker_crash_and_failover(
+        &self,
+        table_id: TableId,
+        standby_node_id: &str,
+        downtime_ms: u64,
+    ) -> Result<u64, ServerError> {
+        let (old_handle, meta) = {
+            let guard = self.registry.read().expect("registry rwlock poisoned");
+            let h = guard
+                .tables
+                .get(&table_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound(format!("table {}", table_id.0)))?;
+            let m = guard
+                .table_meta
+                .get(&table_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound(format!("meta {}", table_id.0)))?;
+            (h, m)
+        };
+
+        let (prev_seq, _) = old_handle.diagnostics().unwrap_or((0, 0));
+        let prior_owner = self
+            .services
+            .directory
+            .get_lease(table_id)
+            .map(|l| l.owner_node_id);
+
+        // Crash primary actor abruptly without graceful shutdown.
+        old_handle.crash();
+        if let Some(owner) = prior_owner {
+            self.services.directory.mark_node_unhealthy(&owner);
+        }
+
+        let recovery_now = now_ms().saturating_add(downtime_ms);
+        self.services
+            .directory
+            .failover_to_standby(table_id, standby_node_id, recovery_now)
+            .map_err(|e| ServerError::Routing(format!("{e}")))?;
+
+        let (recovered_handle, actual_downtime) = spawn_recovered_table_actor(
+            self.services.wal.clone(),
+            meta,
+            standby_node_id.to_owned(),
+            self.actor_ports(),
+            recovery_now,
+            prev_seq,
+        )
+        .map_err(ServerError::Wal)?;
+
+        self.registry
+            .write()
+            .expect("registry rwlock poisoned")
+            .tables
+            .insert(table_id, recovered_handle);
+
+        Ok(actual_downtime)
+    }
+
+    /// Shut down the server listener and all running table actors.
+    pub fn shutdown(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        let handles: Vec<TableActorHandle> = self
+            .registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .tables
+            .values()
+            .cloned()
+            .collect();
+        for h in handles {
+            h.shutdown();
+        }
+    }
+
+    /// Gracefully stop accepting connections, checkpoint all active WAL actors, and drain within `timeout`.
+    pub async fn shutdown_gracefully(&self, timeout: Duration) {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        let handles: Vec<TableActorHandle> = self
+            .registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .tables
+            .values()
+            .cloned()
+            .collect();
+        let drain_fut = async {
+            for h in handles {
+                h.shutdown_and_flush().await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, drain_fut).await;
+    }
+
+    fn get_actor(&self, table_id: TableId) -> Result<TableActorHandle, ServerError> {
+        self.registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .tables
+            .get(&table_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound(format!("table {}", table_id.0)))
+    }
+
+    fn actor_ports(&self) -> ActorPorts {
+        ActorPorts {
+            clubs: Arc::clone(&self.services.clubs),
+            ledger: Arc::clone(&self.services.ledger),
+            billing: Arc::clone(&self.services.billing),
+            history_sink: Arc::clone(&self.services.history_sink),
+            directory: Arc::clone(&self.services.directory),
+            moderation: self.services.moderation.clone(),
+        }
+    }
+}
+
+async fn handle_connection(stream: TcpStream, handle: ServerHandle) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let req = match read_http_request_async(&mut reader).await {
+        Ok(Some(r)) => r,
+        _ => return,
+    };
+
+    if is_ws_upgrade(&req) {
+        if send_ws_handshake_async(&mut write_half, &req)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        run_ws_session(reader, write_half, handle).await;
+    } else {
+        handle_http_request(&req, &mut write_half, &handle).await;
+        let _ = write_half.shutdown().await;
+    }
+}
+
+async fn run_ws_session<R, W>(mut reader: R, writer_half: W, handle: ServerHandle)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let conn_id = ConnId(handle.next_conn_id.fetch_add(1, Ordering::SeqCst));
+    let outbound = BoundedWsOutbound::new();
+    let _writer_task = spawn_ws_writer_async(writer_half, outbound.clone());
+
+    let mut bound_table: Option<(TableActorHandle, UserId)> = None;
+
+    while let Ok(Some(msg)) = read_ws_message_async(&mut reader).await {
+        match msg.opcode {
+            WsOpcode::Close => break,
+            WsOpcode::Ping => {
+                outbound.push_control(WsOpcode::Pong, msg.payload);
+            }
+            WsOpcode::Pong => {}
+            WsOpcode::Binary => {
+                let Ok(env) = ClientEnvelope::decode(&msg.payload) else {
+                    continue;
+                };
+                if let Some(ClientPayload::Join(join)) = &env.payload {
+                    match authenticate_and_join(conn_id, join.clone(), &outbound, &handle).await {
+                        Ok((actor, uid)) => {
+                            bound_table = Some((actor, uid));
+                        }
+                        Err(_) => {
+                            outbound.close();
+                            break;
+                        }
+                    }
+                } else if let Some((ref actor, uid)) = bound_table {
+                    let _ = actor.tx.send(ActorInput::ClientEnvelope {
+                        conn_id,
+                        user_id: uid,
+                        env,
+                    });
+                }
+            }
+            WsOpcode::Text | WsOpcode::Continuation => {}
+        }
+    }
+
+    if let Some((actor, uid)) = bound_table {
+        let _ = actor.tx.send(ActorInput::ClientDisconnected {
+            conn_id,
+            user_id: uid,
+        });
+    }
+    outbound.close();
+}
+
+async fn authenticate_and_join(
+    conn_id: ConnId,
+    join: poker_proto::JoinOrResume,
+    outbound: &BoundedWsOutbound,
+    handle: &ServerHandle,
+) -> Result<(TableActorHandle, UserId), ServerError> {
+    let claims = handle
+        .services
+        .auth
+        .verify_jwt(&join.auth_jwt)
+        .await
+        .map_err(|e| ServerError::Unauthorized(format!("{e:?}")))?;
+    handle
+        .services
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await
+        .map_err(|e| ServerError::Unauthorized(format!("{e:?}")))?;
+
+    let table_id = handle
+        .resolve_table_id(&join.table_id)
+        .ok_or_else(|| ServerError::NotFound(join.table_id.clone()))?;
+    let actor = handle.get_actor(table_id)?;
+
+    if let Some(club_id) = actor.metadata.club_id {
+        handle
+            .services
+            .clubs
+            .verify_table_join_eligible(poker_auth::ClubId(club_id.0), claims.sub)
+            .await
+            .map_err(|e| ServerError::Club(format!("{e:?}")))?;
+    }
+
+    let _prior_conn = handle
+        .services
+        .auth
+        .register_active_table_device(claims.sub, poker_auth::TableId(table_id.0), conn_id)
+        .await
+        .map_err(|e| ServerError::Unauthorized(format!("{e:?}")))?;
+
+    let uid = UserId(claims.sub.0);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    actor
+        .tx
+        .send(ActorInput::ClientJoin {
+            conn_id,
+            user_id: uid,
+            join,
+            outbound: outbound.clone(),
+            reply: reply_tx,
+        })
+        .map_err(|_| ServerError::NotFound("table actor offline".into()))?;
+
+    reply_rx
+        .await
+        .map_err(|_| ServerError::NotFound("table actor closed".into()))?
+        .map_err(ServerError::Engine)?;
+
+    Ok((actor, uid))
+}
+
+async fn handle_http_request<W: tokio::io::AsyncWrite + Unpin>(
+    req: &HttpRequest,
+    writer: &mut W,
+    handle: &ServerHandle,
+) {
+    if req.method == "GET" && (req.path == "/health" || req.path == "/healthz") {
+        let body = format!(
+            "{{\"status\":\"ok\",\"region\":\"{}\"}}",
+            handle.services.default_region
+        );
+        let _ =
+            write_http_response_async(writer, 200, "OK", "application/json", body.as_bytes()).await;
+        return;
+    }
+
+    if req.method == "GET" && req.path.starts_with("/h/") {
+        handle.services.history_query.flush_pending().await;
+        match handle
+            .services
+            .history_query
+            .get_public_share_replay(&req.path)
+            .await
+        {
+            Ok(replay) => {
+                let body = format!(
+                    "{{\"hand_id\":{},\"variant\":\"{:?}\",\"text_summary\":{:?}}}",
+                    replay.hand_id.0, replay.variant, replay.text_summary
+                );
+                let _ = write_http_response_async(
+                    writer,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                )
+                .await;
+            }
+            Err(_) => {
+                let _ =
+                    write_http_response_async(writer, 404, "Not Found", "text/plain", b"Not Found")
+                        .await;
+            }
+        }
+        return;
+    }
+
+    if req.method == "GET" && req.path.starts_with("/clubs/") {
+        let rest = req.path.trim_start_matches("/clubs/");
+        if let Some((cid_str, file)) = rest.split_once('/') {
+            if let (Ok(cid), Some(ledger)) =
+                (cid_str.parse::<u64>(), &handle.services.ledger_exporter)
+            {
+                let viewer = parse_query_u64(&req.query, "viewer").unwrap_or(1);
+                let actor = LedgerActor {
+                    user_id: poker_ledger::UserId(viewer),
+                    role: LedgerRole::Owner,
+                };
+                if file == "ledger.csv" {
+                    if let Ok(csv) = ledger
+                        .export_club_period_csv_async(actor, poker_ledger::ClubId(cid), None)
+                        .await
+                    {
+                        let _ = write_http_response_async(
+                            writer,
+                            200,
+                            "OK",
+                            "text/csv",
+                            csv.as_bytes(),
+                        )
+                        .await;
+                        return;
+                    }
+                } else if file == "ledger.png" {
+                    if let Ok(card) = ledger
+                        .export_club_period_png_async(actor, poker_ledger::ClubId(cid), None)
+                        .await
+                    {
+                        let _ = write_http_response_async(
+                            writer,
+                            200,
+                            "OK",
+                            "image/png",
+                            &card.png_bytes,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    if req.method == "GET" && req.path.starts_with("/sessions/") {
+        let rest = req.path.trim_start_matches("/sessions/");
+        if let Some((tid_str, file)) = rest.split_once('/') {
+            if let Ok(tid) = tid_str.parse::<u64>() {
+                let viewer = parse_query_u64(&req.query, "viewer").unwrap_or(1);
+                if let Ok(view) = handle.project_table_view_async(TableId(tid), None).await {
+                    let seat = view
+                        .seats
+                        .iter()
+                        .flatten()
+                        .find(|s| s.player_id.0 == viewer)
+                        .or_else(|| view.seats.iter().flatten().next());
+                    if let Some(s) = seat {
+                        let record = SessionChipRecord {
+                            session_id: poker_ledger::SessionId(1),
+                            club_id: poker_ledger::ClubId(view.club_id.map_or(0, |c| c.0)),
+                            table_id: poker_ledger::TableId(tid),
+                            period_id: PeriodId::new(1),
+                            user_id: poker_ledger::UserId(s.player_id.0),
+                            chips_in: s.stack,
+                            chips_out: s.stack,
+                            net_delta: 0,
+                            hands_played: view.current_hand_id.map_or(0, |h| h.0 as u32),
+                            closed_at: now_ms(),
+                        };
+                        if file == "ledger.csv" {
+                            if let Ok(csv) = export_session_summary_csv(&record) {
+                                let _ = write_http_response_async(
+                                    writer,
+                                    200,
+                                    "OK",
+                                    "text/csv",
+                                    csv.as_bytes(),
+                                )
+                                .await;
+                                return;
+                            }
+                        } else if file == "ledger.png" {
+                            if let Ok(card) = export_session_summary_png(&record) {
+                                let _ = write_http_response_async(
+                                    writer,
+                                    200,
+                                    "OK",
+                                    "image/png",
+                                    &card.png_bytes,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if req.method == "GET" && req.path.starts_with("/tables/") {
+        let code_or_id = req.path.trim_start_matches("/tables/");
+        if let Some(tid) = handle.resolve_table_id(code_or_id) {
+            let body = format!("{{\"table_id\":{}}}", tid.0);
+            let _ =
+                write_http_response_async(writer, 200, "OK", "application/json", body.as_bytes())
+                    .await;
+            return;
+        }
+    }
+
+    let _ = write_http_response_async(writer, 404, "Not Found", "text/plain", b"Not Found").await;
+}
+
+fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.parse::<u64>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn generate_room_code(table_id: u64) -> String {
+    const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut x = table_id
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    let mut code = String::with_capacity(6);
+    for _ in 0..6 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let idx = (x & 31) as usize;
+        code.push(ALPHABET[idx] as char);
+        x >>= 5;
+    }
+    code
+}

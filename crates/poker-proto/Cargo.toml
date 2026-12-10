@@ -1,0 +1,11 @@
+[package]
+name = "poker-proto"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust binary Protobuf v3 wire protocol, delta-replay framing, and poor-network sync codecs"
+
+[dependencies]
+
+[lints]
+workspace = true

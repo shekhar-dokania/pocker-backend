@@ -1,0 +1,22 @@
+[package]
+name = "poker-infra"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Production NATS JetStream WAL, Redis distributed leases/rate limits, and OIDC/IAP providers"
+
+[dependencies]
+poker-core = { path = "../poker-core" }
+poker-wal = { path = "../poker-wal" }
+poker-auth = { path = "../poker-auth" }
+poker-billing = { path = "../poker-billing" }
+tokio = { workspace = true }
+async-nats = { workspace = true }
+redis = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

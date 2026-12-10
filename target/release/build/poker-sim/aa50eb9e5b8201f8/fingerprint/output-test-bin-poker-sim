@@ -1,0 +1,1 @@
+{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["poker_auth","poker_billing","poker_clubs","poker_core","poker_eval","poker_history","poker_ledger","poker_proto","poker_server","poker_wal"]}

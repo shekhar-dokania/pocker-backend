@@ -1,0 +1,25 @@
+//! Durable PostgreSQL (`sqlx`) repository implementations for Modules 05–09.
+//!
+//! Implements [`poker_auth::AuthPort`], [`poker_clubs::ClubPort`],
+//! [`poker_ledger::LedgerPort`], [`poker_ledger::LedgerExportPort`],
+//! [`poker_billing::BillingPort`], [`poker_history::HistorySink`], and
+//! [`poker_history::HistoryQueryPort`] with ACID transactions and idempotent
+//! unique constraints.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod auth_repo;
+pub mod billing_repo;
+pub mod club_repo;
+pub mod codec;
+pub mod history_repo;
+pub mod ledger_repo;
+pub mod pool;
+
+pub use auth_repo::PgAuthRepo;
+pub use billing_repo::PgBillingRepo;
+pub use club_repo::PgClubRepo;
+pub use history_repo::PgHistoryRepo;
+pub use ledger_repo::PgLedgerRepo;
+pub use pool::{connect_and_migrate, run_migrations, PgPoolConfig};

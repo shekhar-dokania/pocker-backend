@@ -1,0 +1,1699 @@
+//! Unit and randomized property tests for `poker-core`.
+
+use poker_core::{
+    apply, project_view, BetAction, BombPotRule, ClubId, EngineCommand, EngineError, EngineEvent,
+    GrantId, PreAction, ProjectedHoleCards, ShowMask, StraddleKind, Street, TableConfig, TableId,
+    TablePhase, TableState, TimelineEventKind, UserId, Variant,
+};
+use poker_eval::rng::ChaCha20Rng;
+
+fn base_config(variant: Variant) -> TableConfig {
+    TableConfig {
+        variant,
+        max_seats: 9,
+        small_blind: 10,
+        big_blind: 20,
+        ante: 0,
+        big_blind_ante: false,
+        min_buyin: 100,
+        max_buyin: 10_000,
+        action_clock_ms: Some(15_000),
+        timebank_initial_ms: 30_000,
+        timebank_replenish_hands: 10,
+        disconnect_grace_ms: 25_000,
+        allow_utg_straddle: false,
+        allow_mississippi_straddle: false,
+        allow_run_it_twice: false,
+        bomb_pot_rule: None,
+        allow_rabbit_hunt: true,
+    }
+}
+
+fn seed(n: u64) -> [u8; 32] {
+    let mut s = [0u8; 32];
+    s[..8].copy_from_slice(&n.to_le_bytes());
+    s[8..16].copy_from_slice(&(n ^ 0xA5A5_5A5A_DEAD_BEEF).to_le_bytes());
+    s
+}
+
+fn seat_players(state: &mut TableState, count: u8, stack: u64) {
+    for i in 0..count {
+        apply(
+            state,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u64::from(i) + 1),
+                display_name: format!("P{}", i + 1),
+                seat: i,
+                buyin: stack,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    }
+}
+
+fn assert_no_hole_card_leaks(state: &TableState) {
+    // Check spectator view (None) and every seated player's view.
+    let mut viewers: Vec<Option<UserId>> = vec![None];
+    for s in state.seats.iter().flatten() {
+        viewers.push(Some(s.player_id));
+    }
+
+    for viewer in viewers {
+        let view = project_view(state, viewer);
+        for (idx, seat_view_opt) in view.seats.iter().enumerate() {
+            let Some(sv) = seat_view_opt else {
+                continue;
+            };
+            let auth = state.seats[idx].as_ref().unwrap();
+            let is_owner = viewer == Some(auth.player_id);
+            match &sv.hole_cards {
+                ProjectedHoleCards::NotDealt => {
+                    assert!(!auth.in_hand || auth.hole_cards.is_empty());
+                }
+                ProjectedHoleCards::Cards(cards) => {
+                    assert_eq!(cards.len(), auth.hole_cards.len());
+                    for (ci, opt_c) in cards.iter().enumerate() {
+                        let allowed = is_owner || ((auth.revealed_mask & (1u8 << ci)) != 0);
+                        if allowed {
+                            assert_eq!(*opt_c, Some(auth.hole_cards[ci]));
+                        } else {
+                            assert_eq!(
+                                *opt_c, None,
+                                "HOLE CARD LEAK: viewer={viewer:?} saw seat {idx} card {ci}"
+                            );
+                        }
+                    }
+                }
+            }
+            if !is_owner {
+                assert_eq!(sv.pre_action, None);
+            }
+        }
+    }
+}
+
+fn acting_info(state: &TableState) -> (UserId, u64, u8) {
+    let hand = state.hand.as_ref().unwrap();
+    let seat = hand.acting_seat.unwrap();
+    let pid = state.seats[seat as usize].as_ref().unwrap().player_id;
+    (pid, hand.turn_token, seat)
+}
+
+#[test]
+fn heads_up_blind_inversion_and_conservation() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.max_seats = 2;
+    let mut state = TableState::new(TableId(1), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(1),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    // First hand: dealer = seat 0, so in HU seat 0 is SB and acts FIRST preflop.
+    let hand = state.hand.as_ref().unwrap();
+    assert_eq!(hand.dealer_seat, 0);
+    assert_eq!(hand.sb_seat, Some(0));
+    assert_eq!(hand.bb_seat, Some(1));
+    assert_eq!(hand.acting_seat, Some(0));
+    assert!(state.is_chip_conserved());
+    assert_no_hole_card_leaks(&state);
+
+    // Seat 0 calls 20 -> Seat 1 gets BB option.
+    let (pid, tok, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Call,
+            now_ms: 2_500,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().acting_seat, Some(1));
+
+    // Seat 1 checks -> advances to Flop, where Seat 1 (BB) acts FIRST postflop!
+    let (pid, tok, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Check,
+            now_ms: 3_000,
+        },
+    )
+    .unwrap();
+    let hand = state.hand.as_ref().unwrap();
+    assert_eq!(hand.street, Street::Flop);
+    assert_eq!(hand.acting_seat, Some(1));
+
+    // Seat 1 bets 40, Seat 0 folds -> Seat 1 wins uncontested.
+    let (pid, tok, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Bet(40),
+            now_ms: 3_500,
+        },
+    )
+    .unwrap();
+
+    let (pid, tok, _) = acting_info(&state);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Fold,
+            now_ms: 4_000,
+        },
+    )
+    .unwrap();
+
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::UncalledBetReturned { amount: 40, .. })));
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert_eq!(state.seats[0].as_ref().unwrap().stack, 980);
+    assert_eq!(state.seats[1].as_ref().unwrap().stack, 1_020);
+    assert!(state.is_chip_conserved());
+    assert_no_hole_card_leaks(&state);
+}
+
+#[test]
+fn utg_and_mississippi_straddles() {
+    // Test UTG Straddle with 4 players
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.allow_utg_straddle = true;
+    let mut state = TableState::new(TableId(2), None, cfg).unwrap();
+    seat_players(&mut state, 4, 1_000);
+
+    // Seat 3 will be UTG when dealer = 0 (SB=1, BB=2, UTG=3).
+    apply(
+        &mut state,
+        EngineCommand::SetStraddle {
+            player_id: UserId(4),
+            enabled: true,
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+
+    let evs = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(42),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::HandStarted {
+            straddle: Some((3, StraddleKind::Utg)),
+            ..
+        }
+    )));
+    let hand = state.hand.as_ref().unwrap();
+    assert_eq!(hand.current_bet, 40);
+    assert_eq!(hand.min_raise_increment, 40); // min-raise becomes straddle_amount = 40 -> to 80
+    assert_eq!(hand.acting_seat, Some(0)); // left of UTG(3) is BTN(0)
+
+    // Attempt raise below 80 (e.g. to 60) -> must fail!
+    let (pid, tok, _) = acting_info(&state);
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::RaiseTo(60),
+                now_ms: 2_100,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+
+    // Everyone calls 40 around to UTG(3) who gets last option.
+    for expected_seat in [0u8, 1, 2] {
+        let (pid, tok, seat) = acting_info(&state);
+        assert_eq!(seat, expected_seat);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Call,
+                now_ms: 2_200,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state.hand.as_ref().unwrap().acting_seat, Some(3));
+    let (pid, tok, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Check,
+            now_ms: 2_300,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+
+    // Now test Mississippi Straddle on hand 2 (dealer moves to seat 1).
+    let mut next_cfg = state.config.clone();
+    next_cfg.allow_utg_straddle = false;
+    next_cfg.allow_mississippi_straddle = true;
+    apply(
+        &mut state,
+        EngineCommand::UpdateRules {
+            next_config: next_cfg,
+            now_ms: 2_400,
+        },
+    )
+    .unwrap();
+    // Fold out to end hand 1 quickly
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 2_500,
+            },
+        )
+        .unwrap();
+    }
+    // Enable straddle for seat 1 (who will be dealer on hand 2)
+    apply(
+        &mut state,
+        EngineCommand::SetStraddle {
+            player_id: UserId(2),
+            enabled: true,
+            now_ms: 2_600,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(43),
+            force_bomb_pot: false,
+            now_ms: 3_000,
+        },
+    )
+    .unwrap();
+    // Dealer=1 (Mississippi straddle), SB=2, BB=3 -> Preflop starts at UTG(0), then SB(2), BB(3), and BTN(1) acts LAST!
+    assert_eq!(
+        state.hand.as_ref().unwrap().straddle,
+        Some((1, StraddleKind::Mississippi))
+    );
+    for expected_seat in [0u8, 2, 3, 1] {
+        let (pid, tok, seat) = acting_info(&state);
+        assert_eq!(seat, expected_seat);
+        let action = if seat == 1 {
+            BetAction::Check
+        } else {
+            BetAction::Call
+        };
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action,
+                now_ms: 3_100,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn short_all_in_does_not_reopen_betting_for_prior_actors() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.min_buyin = 50;
+    let mut state = TableState::new(TableId(3), None, cfg).unwrap();
+
+    // Seat 0: 1000, Seat 1: 1000, Seat 2: 140 (short), Seat 3: 1000
+    for (i, stack) in [1_000u64, 1_000, 140, 1_000].into_iter().enumerate() {
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(i as u64 + 1),
+                display_name: format!("P{i}"),
+                seat: i as u8,
+                buyin: stack,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    }
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(99),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    // Dealer=0, SB=1, BB=2 (140 stack, posted 20 -> 120 left), UTG=3.
+    // Let's get to Flop cleanly: UTG calls 20, BTN calls 20, SB calls 20, BB checks.
+    for act in [BetAction::Call, BetAction::Call, BetAction::Call, BetAction::Check] {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: act,
+                now_ms: 2_100,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+    // Flop order: SB(1), BB(2, 120 left), UTG(3), BTN(0).
+    // SB(1) bets 100.
+    let (pid, tok, seat) = acting_info(&state);
+    assert_eq!(seat, 1);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Bet(100),
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+
+    // BB(2) goes short all-in to 120 (+20 < 100 min increment).
+    let (pid, tok, seat) = acting_info(&state);
+    assert_eq!(seat, 2);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(120),
+            now_ms: 2_300,
+        },
+    )
+    .unwrap();
+
+    // UTG(3) HAS NOT ACTED yet facing the 100 bet, so UTG(3) CAN raise (min 120+100=220), or call 120!
+    // Let's have UTG(3) call 120, BTN(0) fold -> now back to SB(1), who ALREADY bet 100!
+    let (pid, tok, seat) = acting_info(&state);
+    assert_eq!(seat, 3);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Call,
+            now_ms: 2_400,
+        },
+    )
+    .unwrap();
+
+    let (pid, tok, seat) = acting_info(&state);
+    assert_eq!(seat, 0);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Fold,
+            now_ms: 2_500,
+        },
+    )
+    .unwrap();
+
+    // SB(1) cannot raise because BB's +20 short all-in did NOT reopen betting!
+    let (pid, tok, seat) = acting_info(&state);
+    assert_eq!(seat, 1);
+    let err = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(300),
+            now_ms: 2_600,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::InvalidAction(_)));
+
+    // Calling the extra 20 succeeds and advances to Turn.
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Call,
+            now_ms: 2_700,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Turn);
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn plo4_pot_limit_cap_enforced() {
+    let cfg = base_config(Variant::Plo4);
+    let mut state = TableState::new(TableId(4), None, cfg).unwrap();
+    seat_players(&mut state, 3, 2_000);
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(7),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    // Dealer=0, SB=1(10), BB=2(20), UTG=0 acts first.
+    // Total pot = 30. Call=20 -> pot after call = 50 -> max raise to = 20 + 50 = 70!
+    let (pid, tok, _) = acting_info(&state);
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::RaiseTo(71),
+                now_ms: 2_100,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(70),
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().current_bet, 70);
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn double_board_bomb_pot_splits_both_boards() {
+    let mut cfg = base_config(Variant::Plo4);
+    cfg.bomb_pot_rule = Some(BombPotRule::Manual {
+        ante: 50,
+        double_board: true,
+    });
+    let mut state = TableState::new(TableId(5), Some(ClubId(10)), cfg).unwrap();
+    seat_players(&mut state, 4, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::QueueBombPot {
+            ante: None,
+            double_board: None,
+            now_ms: 1_500,
+        },
+    )
+    .unwrap();
+    let evs = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(123),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::HandStarted {
+            is_bomb_pot: true,
+            is_double_board: true,
+            ..
+        }
+    )));
+    let hand = state.hand.as_ref().unwrap();
+    assert_eq!(hand.street, Street::Flop);
+    assert_eq!(hand.board_a.len(), 3);
+    assert_eq!(hand.board_b.as_ref().unwrap().len(), 3);
+    assert_eq!(hand.pots[0].amount, 200);
+
+    // Check down Flop, Turn, River to Showdown.
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Check,
+                now_ms: 3_000,
+            },
+        )
+        .unwrap();
+    }
+
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    let rec = state.last_hand_record().unwrap();
+    assert!(rec.is_bomb_pot);
+    assert!(rec.is_double_board);
+    assert_eq!(rec.board_a.len(), 5);
+    assert_eq!(rec.board_b.as_ref().unwrap().len(), 5);
+    assert!(state.is_chip_conserved());
+
+    // Sum of all PotAward entries must equal 200.
+    let awarded: u64 = rec
+        .timeline
+        .iter()
+        .filter_map(|t| match t.kind {
+            TimelineEventKind::PotAward { amount, .. } => Some(amount),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(awarded, 200);
+}
+
+#[test]
+fn run_it_twice_accept_decline_and_timeout() {
+    // 1. Mutual accept -> 2 boards dealt and pot split 50/50
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.allow_run_it_twice = true;
+    let mut state = TableState::new(TableId(6), None, cfg.clone()).unwrap();
+    seat_players(&mut state, 2, 500);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(77),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    // Seat 0 shoves all-in 500, Seat 1 calls 500
+    let (pid, tok, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(500),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    let (pid, tok, _) = acting_info(&state);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Call,
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::AwaitingRitConsent);
+    assert!(evs.iter().any(|e| matches!(e, EngineEvent::RitOffered { .. })));
+
+    // Seat 0 accepts -> still awaiting Seat 1
+    apply(
+        &mut state,
+        EngineCommand::RespondRunItTwice {
+            player_id: UserId(1),
+            accept: true,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::AwaitingRitConsent);
+
+    // Seat 1 accepts -> resolves RIT, deals 2 boards, settles!
+    let evs = apply(
+        &mut state,
+        EngineCommand::RespondRunItTwice {
+            player_id: UserId(2),
+            accept: true,
+            now_ms: 2_500,
+        },
+    )
+    .unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::RitResolved { accepted: true })));
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    let rec = state.last_hand_record().unwrap();
+    assert!(rec.is_run_it_twice);
+    assert_eq!(rec.board_a.len(), 5);
+    assert_eq!(rec.board_b.as_ref().unwrap().len(), 5);
+    assert_ne!(rec.board_a, *rec.board_b.as_ref().unwrap());
+    assert!(state.is_chip_conserved());
+
+    // 2. Decline & timeout tests
+    let mut state2 = TableState::new(TableId(7), None, cfg).unwrap();
+    seat_players(&mut state2, 2, 500);
+    apply(
+        &mut state2,
+        EngineCommand::StartHand {
+            rng_seed: seed(88),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    let (pid, tok, _) = acting_info(&state2);
+    apply(
+        &mut state2,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(500),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    let (pid, tok, _) = acting_info(&state2);
+    apply(
+        &mut state2,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Call,
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(state2.phase, TablePhase::AwaitingRitConsent);
+
+    // Timeout via Tick -> runs once
+    let evs = apply(&mut state2, EngineCommand::Tick { now_ms: 20_000 }).unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::RitResolved { accepted: false })));
+    assert_eq!(state2.phase, TablePhase::BetweenHands);
+    let rec2 = state2.last_hand_record().unwrap();
+    assert!(!rec2.is_run_it_twice);
+    assert!(rec2.board_b.is_none());
+    assert!(state2.is_chip_conserved());
+}
+
+#[test]
+fn rabbit_hunt_and_show_one_show_both_muck() {
+    let cfg = base_config(Variant::Nlh);
+    let mut state = TableState::new(TableId(8), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(5),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Seat 0 folds preflop -> Seat 1 wins without showdown before River.
+    let (pid, tok, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Fold,
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+
+    // Before showing, spectator cannot see either player's cards.
+    assert_no_hole_card_leaks(&state);
+    let spec_view = project_view(&state, None);
+    assert_eq!(
+        spec_view.seats[1].as_ref().unwrap().hole_cards,
+        ProjectedHoleCards::Cards(vec![None, None])
+    );
+
+    // Seat 1 shows ONLY First card!
+    apply(
+        &mut state,
+        EngineCommand::ShowCards {
+            player_id: UserId(2),
+            mask: ShowMask::First,
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    let spec_view = project_view(&state, None);
+    let auth_c0 = state.seats[1].as_ref().unwrap().hole_cards[0];
+    assert_eq!(
+        spec_view.seats[1].as_ref().unwrap().hole_cards,
+        ProjectedHoleCards::Cards(vec![Some(auth_c0), None])
+    );
+    assert_no_hole_card_leaks(&state);
+
+    // Rabbit hunt reveals 3-card flop strictly marked not_dealt: true
+    let evs = apply(
+        &mut state,
+        EngineCommand::RequestRabbitHunt {
+            player_id: UserId(1),
+            now_ms: 1_300,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::RabbitHuntRevealed {
+            cards,
+            not_dealt: true
+        } if cards.len() == 3
+    )));
+    // Second rabbit hunt request fails
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::RequestRabbitHunt {
+                player_id: UserId(1),
+                now_ms: 1_400,
+            }
+        ),
+        Err(EngineError::RabbitHuntUnavailable(_))
+    ));
+}
+
+#[test]
+fn odd_chip_clockwise_from_dealer_and_multiway_side_pots() {
+    // Verify clockwise odd chip distribution directly and through a hand
+    let awards = poker_core::pots::distribute_amount_clockwise(101, &[0, 3, 5], 3, 9);
+    // Clockwise after dealer 3: seat 5 (dist 2), seat 0 (dist 6), seat 3 (dist 9 / dealer last)
+    // Remainder = 101 % 3 = 2 -> seat 5 gets 34, seat 0 gets 34, seat 3 gets 33!
+    assert_eq!(awards, vec![(5, 34), (0, 34), (3, 33)]);
+
+    // Multi-way side pots: A=100, B=300, C=500 -> B & C commit 500, A all-in 100
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.min_buyin = 100;
+    let mut state = TableState::new(TableId(9), None, cfg).unwrap();
+    for (i, stack) in [100u64, 300, 500].into_iter().enumerate() {
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(i as u64 + 1),
+                display_name: format!("P{i}"),
+                seat: i as u8,
+                buyin: stack,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    }
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(321),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    // Dealer=0(100), SB=1(300), BB=2(500). UTG/BTN(0) shoves 100, SB(1) shoves 300, BB(2) calls 300.
+    for act in [
+        BetAction::RaiseTo(100),
+        BetAction::RaiseTo(300),
+        BetAction::Call,
+    ] {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: act,
+                now_ms: 2_100,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    let rec = state.last_hand_record().unwrap();
+    let awarded: u64 = rec
+        .timeline
+        .iter()
+        .filter_map(|t| match t.kind {
+            TimelineEventKind::PotAward { amount, .. } => Some(amount),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(awarded, 700); // 100 + 300 + 300
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn disconnect_grace_timer_timebank_and_pause() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.action_clock_ms = Some(10_000);
+    cfg.timebank_initial_ms = 20_000;
+    cfg.disconnect_grace_ms = 25_000;
+    let mut state = TableState::new(TableId(10), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(11),
+            force_bomb_pot: false,
+            now_ms: 10_000,
+        },
+    )
+    .unwrap();
+    // Turn deadline is 20_000. At 14_000, Seat 0 disconnects (6_000ms remaining on action clock).
+    let evs = apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(1),
+            connected: false,
+            now_ms: 14_000,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::DisconnectGraceStarted {
+            deadline_ms: 39_000,
+            ..
+        }
+    )));
+    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, None);
+
+    // Tick at 25_000 (past original action deadline 20_000, but before grace 39_000): does NOT fold!
+    apply(&mut state, EngineCommand::Tick { now_ms: 25_000 }).unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().acting_seat, Some(0));
+
+    // Reconnect at 26_000 -> grace cancelled, action clock resumes with 6_000ms remaining (deadline 32_000)
+    let evs = apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(1),
+            connected: true,
+            now_ms: 26_000,
+        },
+    )
+    .unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::DisconnectGraceCancelled { .. })));
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.action_deadline_ms,
+        Some(32_000)
+    );
+
+    // Pause at 30_000 (2_000ms left), Tick at 100_000 -> does NOT expire!
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Floor pause".into(),
+            now_ms: 30_000,
+        },
+    )
+    .unwrap();
+    apply(&mut state, EngineCommand::Tick { now_ms: 100_000 }).unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().acting_seat, Some(0));
+
+    // Resume at 100_000 -> deadline is 102_000
+    apply(&mut state, EngineCommand::ResumeTable { now_ms: 100_000 }).unwrap();
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.action_deadline_ms,
+        Some(102_000)
+    );
+
+    // Expire action clock at 102_000 -> activates timebank (deadline 122_000)
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 102_000 }).unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::TimebankActivated {
+            deadline_ms: 122_000,
+            ..
+        }
+    )));
+
+    // Expire timebank at 122_000 -> auto-folds Seat 0!
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 122_000 }).unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            action: BetAction::Fold,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn waitlist_preactions_grants_and_idempotency() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.max_seats = 2;
+    let mut state = TableState::new(TableId(11), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    // Player 3 joins waitlist
+    apply(
+        &mut state,
+        EngineCommand::JoinWaitlist {
+            player_id: UserId(3),
+            display_name: "P3".into(),
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    // Player 4 joins waitlist
+    apply(
+        &mut state,
+        EngineCommand::JoinWaitlist {
+            player_id: UserId(4),
+            display_name: "P4".into(),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+
+    // Player 1 stands up -> seat 0 opens, offered to Player 3 with 45s deadline
+    let evs = apply(
+        &mut state,
+        EngineCommand::StandUp {
+            player_id: UserId(1),
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::WaitlistSeatOffered {
+            player_id: UserId(3),
+            deadline_ms: 47_000
+        }
+    )));
+
+    // Direct SeatPlayer for Player 5 blocked by waitlist priority
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(5),
+                display_name: "P5".into(),
+                seat: 0,
+                buyin: 500,
+                now_ms: 3_000,
+            }
+        ),
+        Err(EngineError::WaitlistPriority)
+    ));
+
+    // Expire Player 3's offer at 47_000 -> Player 4 receives offer
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 47_000 }).unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::WaitlistOfferExpired {
+            player_id: UserId(3)
+        }
+    )));
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::WaitlistSeatOffered {
+            player_id: UserId(4),
+            deadline_ms: 92_000
+        }
+    )));
+
+    // Player 4 claims seat 0
+    apply(
+        &mut state,
+        EngineCommand::ClaimWaitlistSeat {
+            player_id: UserId(4),
+            seat: 0,
+            buyin: 1_000,
+            now_ms: 50_000,
+        },
+    )
+    .unwrap();
+
+    // Start hand, test idempotent grant + pre-action + duplicate PlayerAction + StaleTurn
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(19),
+            force_bomb_pot: false,
+            now_ms: 51_000,
+        },
+    )
+    .unwrap();
+
+    // Mid-hand grant queued as pending_topup, idempotent on GrantId
+    let evs = apply(
+        &mut state,
+        EngineCommand::ApplyStackGrant {
+            player_id: UserId(4),
+            amount: 500,
+            grant_id: GrantId(777),
+            now_ms: 51_100,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        evs[0],
+        EngineEvent::StackGrantApplied { pending: true, .. }
+    ));
+    let dup = apply(
+        &mut state,
+        EngineCommand::ApplyStackGrant {
+            player_id: UserId(4),
+            amount: 500,
+            grant_id: GrantId(777),
+            now_ms: 51_200,
+        },
+    )
+    .unwrap();
+    assert!(dup.is_empty());
+    assert!(state.is_chip_conserved());
+
+    // Set PreAction::Check for BB (UserId(2)); when SB raises, Check auto-clears!
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: UserId(2),
+            pre_action: PreAction::Check,
+            now_ms: 51_300,
+        },
+    )
+    .unwrap();
+
+    let (pid, tok, _) = acting_info(&state);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(60),
+            now_ms: 51_400,
+        },
+    )
+    .unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::PreActionCleared { player_id: UserId(2), .. })));
+
+    // Retry exact same (player_id, turn_token, action) -> ActionDeduplicated
+    let dedup = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(60),
+            now_ms: 51_500,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        dedup[0],
+        EngineEvent::ActionDeduplicated { .. }
+    ));
+
+    // Retry with stale token & different action -> StaleTurn
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 51_600,
+            }
+        ),
+        Err(EngineError::StaleTurn)
+    ));
+}
+
+#[test]
+fn randomized_property_100k_hands_conservation_and_redaction() {
+    let mut rng = ChaCha20Rng::from_seed([0x42; 32]);
+    let total_hands = 100_000usize;
+
+    let mut hands_completed = 0usize;
+    let mut rit_count = 0usize;
+    let mut bomb_pot_count = 0usize;
+    let mut straddle_count = 0usize;
+    let mut disconnect_auto_count = 0usize;
+
+    // Run batches of hands across fresh randomized table configs
+    while hands_completed < total_hands {
+        let is_plo = (rng.next_u32() % 2) == 1;
+        let max_seats = 2 + (rng.next_u32() % 8) as u8; // 2..=9
+        let double_board = (rng.next_u32() % 2) == 1;
+        let sb = 10;
+        let bb = 20;
+        let ante = match rng.next_u32() % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 20,
+        };
+        let bba = ante == 20 && rng.next_u32().is_multiple_of(2);
+
+        let cfg = TableConfig {
+            variant: if is_plo { Variant::Plo4 } else { Variant::Nlh },
+            max_seats,
+            small_blind: sb,
+            big_blind: bb,
+            ante,
+            big_blind_ante: bba,
+            min_buyin: 100,
+            max_buyin: 50_000,
+            action_clock_ms: Some(10_000),
+            timebank_initial_ms: 10_000,
+            timebank_replenish_hands: 5,
+            disconnect_grace_ms: 15_000,
+            allow_utg_straddle: rng.next_u32().is_multiple_of(2),
+            allow_mississippi_straddle: rng.next_u32().is_multiple_of(2),
+            allow_run_it_twice: true,
+            bomb_pot_rule: Some(BombPotRule::EveryNHands {
+                n: 7,
+                ante: 40,
+                double_board,
+            }),
+            allow_rabbit_hunt: true,
+        };
+
+        let mut state = TableState::new(TableId(999), Some(ClubId(1)), cfg).unwrap();
+        let num_players = 2 + (rng.next_u32() % u32::from(max_seats - 1)) as u8;
+        for i in 0..num_players {
+            let buyin = 100 + u64::from(rng.next_u32() % 2_000);
+            apply(
+                &mut state,
+                EngineCommand::SeatPlayer {
+                    player_id: UserId(u64::from(i) + 1),
+                    display_name: format!("Bot{i}"),
+                    seat: i,
+                    buyin,
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap();
+            if rng.next_u32().is_multiple_of(3) {
+                apply(
+                    &mut state,
+                    EngineCommand::SetStraddle {
+                        player_id: UserId(u64::from(i) + 1),
+                        enabled: true,
+                        now_ms: 1_000,
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        let mut now_ms = 2_000u64;
+        // Play up to 50 hands on this table until stacks bust or batch limit
+        for _ in 0..50 {
+            if hands_completed >= total_hands {
+                break;
+            }
+            // Top up any busted players randomly
+            for s_idx in 0..max_seats {
+                let topup_pid = state.seats[s_idx as usize]
+                    .as_ref()
+                    .filter(|s| s.stack < 100)
+                    .map(|s| s.player_id);
+                if let Some(pid) = topup_pid {
+                    let grant_id = GrantId(now_ms + u64::from(s_idx) * 1_000_000);
+                    apply(
+                        &mut state,
+                        EngineCommand::ApplyStackGrant {
+                            player_id: pid,
+                            amount: 1_000,
+                            grant_id,
+                            now_ms,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+
+            let mut hand_seed = [0u8; 32];
+            for chunk in hand_seed.as_chunks_mut::<4>().0 {
+                *chunk = rng.next_u32().to_le_bytes();
+            }
+            let force_bp = rng.next_u32().is_multiple_of(12);
+
+            let evs = match apply(
+                &mut state,
+                EngineCommand::StartHand {
+                    rng_seed: hand_seed,
+                    force_bomb_pot: force_bp,
+                    now_ms,
+                },
+            ) {
+                Ok(e) => e,
+                Err(EngineError::NotEnoughPlayers) => break,
+                Err(e) => panic!("unexpected StartHand error: {e:?}"),
+            };
+
+            for e in &evs {
+                match e {
+                    EngineEvent::HandStarted {
+                        is_bomb_pot: true, ..
+                    } => bomb_pot_count += 1,
+                    EngineEvent::HandStarted {
+                        straddle: Some(_), ..
+                    } => straddle_count += 1,
+                    _ => {}
+                }
+            }
+
+            assert!(state.is_chip_conserved());
+            // Sample redaction check every 10 hands and on all early steps to keep test blazing fast
+            let check_leak_detailed = hands_completed.is_multiple_of(10);
+            if check_leak_detailed {
+                assert_no_hole_card_leaks(&state);
+            }
+
+            let mut steps = 0usize;
+            while state.phase == TablePhase::Betting || state.phase == TablePhase::AwaitingRitConsent
+            {
+                steps += 1;
+                assert!(steps < 500, "hand stuck in infinite loop");
+                now_ms += 500;
+
+                if state.phase == TablePhase::AwaitingRitConsent {
+                    if rng.next_u32().is_multiple_of(5) {
+                        // Force RIT timeout
+                        now_ms += 10_000;
+                        apply(&mut state, EngineCommand::Tick { now_ms }).unwrap();
+                    } else {
+                        let pending_pid = {
+                            let h = state.hand.as_ref().unwrap();
+                            let rit = h.rit_offer.as_ref().unwrap();
+                            let seat = rit.responses.iter().find(|(_, r)| r.is_none()).unwrap().0;
+                            state.seats[seat as usize].as_ref().unwrap().player_id
+                        };
+                        let accept = !rng.next_u32().is_multiple_of(4);
+                        let evs = apply(
+                            &mut state,
+                            EngineCommand::RespondRunItTwice {
+                                player_id: pending_pid,
+                                accept,
+                                now_ms,
+                            },
+                        )
+                        .unwrap();
+                        if evs
+                            .iter()
+                            .any(|e| matches!(e, EngineEvent::RitResolved { accepted: true }))
+                        {
+                            rit_count += 1;
+                        }
+                    }
+                    assert!(state.is_chip_conserved());
+                    continue;
+                }
+
+                // Random mid-hand disconnect / reconnect / tick
+                let (pid, tok, seat_idx) = acting_info(&state);
+                if rng.next_u32().is_multiple_of(20) {
+                    apply(
+                        &mut state,
+                        EngineCommand::SetConnectionState {
+                            player_id: pid,
+                            connected: false,
+                            now_ms,
+                        },
+                    )
+                    .unwrap();
+                    if rng.next_u32().is_multiple_of(2) {
+                        now_ms += 20_000;
+                        let evs = apply(&mut state, EngineCommand::Tick { now_ms }).unwrap();
+                        if evs
+                            .iter()
+                            .any(|e| matches!(e, EngineEvent::ActionApplied { is_auto: true, .. }))
+                        {
+                            disconnect_auto_count += 1;
+                        }
+                        assert!(state.is_chip_conserved());
+                        continue;
+                    } else {
+                        apply(
+                            &mut state,
+                            EngineCommand::SetConnectionState {
+                                player_id: pid,
+                                connected: true,
+                                now_ms: now_ms + 1_000,
+                            },
+                        )
+                        .unwrap();
+                        now_ms += 1_000;
+                    }
+                }
+
+                // Choose a random legal action
+                let action = pick_random_legal_action(&state, seat_idx, &mut rng);
+                apply(
+                    &mut state,
+                    EngineCommand::PlayerAction {
+                        player_id: pid,
+                        turn_token: tok,
+                        action,
+                        now_ms,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    state.is_chip_conserved(),
+                    "chip conservation failed at hand {hands_completed} step {steps} action={action:?} seat={seat_idx}: on_table={} total_in={} total_out={} phase={:?} hand={:?}",
+                    state.total_chips_on_table(),
+                    state.total_in,
+                    state.total_out,
+                    state.phase,
+                    state.hand.as_ref().map(|h| (&h.pots, h.dead_pot, h.street))
+                );
+                if check_leak_detailed {
+                    assert_no_hole_card_leaks(&state);
+                }
+            }
+
+            assert_eq!(state.phase, TablePhase::BetweenHands);
+            assert!(state.is_chip_conserved());
+            assert_no_hole_card_leaks(&state);
+
+            // Occasionally exercise RabbitHunt and ShowCards
+            if rng.next_u32().is_multiple_of(8) {
+                let _ = apply(
+                    &mut state,
+                    EngineCommand::RequestRabbitHunt {
+                        player_id: UserId(1),
+                        now_ms,
+                    },
+                );
+            }
+            if rng.next_u32().is_multiple_of(6) {
+                let _ = apply(
+                    &mut state,
+                    EngineCommand::ShowCards {
+                        player_id: UserId(1),
+                        mask: ShowMask::First,
+                        now_ms,
+                    },
+                );
+                assert_no_hole_card_leaks(&state);
+            }
+
+            hands_completed += 1;
+        }
+    }
+
+    assert_eq!(hands_completed, total_hands);
+    assert!(rit_count > 10);
+    assert!(bomb_pot_count > 100);
+    assert!(straddle_count > 100);
+    assert!(disconnect_auto_count > 10);
+}
+
+fn pick_random_legal_action(
+    state: &TableState,
+    seat_idx: u8,
+    rng: &mut ChaCha20Rng,
+) -> BetAction {
+    let hand = state.hand.as_ref().unwrap();
+    let seat = state.seats[seat_idx as usize].as_ref().unwrap();
+    let current_bet = hand.current_bet;
+    let to_call = current_bet.saturating_sub(seat.street_bet);
+    let max_stack_target = seat.street_bet + seat.stack;
+
+    if current_bet == 0 {
+        let roll = rng.next_u32() % 10;
+        if roll < 5 || seat.stack == 0 {
+            return BetAction::Check;
+        }
+        let max_allowed = match state.config.variant {
+            Variant::Nlh => seat.stack,
+            Variant::Plo4 => {
+                let pot: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
+                    + hand.dead_pot
+                    + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
+                poker_eval::plo_max_street_bet(0, seat.street_bet, pot).min(seat.stack)
+            }
+        };
+        let min_bet = state.config.big_blind.min(max_allowed);
+        if max_allowed <= min_bet {
+            return BetAction::Bet(max_allowed);
+        }
+        let span = max_allowed - min_bet + 1;
+        let amt = min_bet + (u64::from(rng.next_u32()) % span);
+        BetAction::Bet(amt)
+    } else {
+        let roll = rng.next_u32() % 12;
+        if roll < 2 {
+            return BetAction::Fold;
+        }
+        if to_call == 0 {
+            // BB/straddler option
+            if roll < 8 || seat.acted_on_full_raise || seat.stack == 0 {
+                return BetAction::Check;
+            }
+        } else if roll < 9 || seat.acted_on_full_raise || max_stack_target <= current_bet {
+            return BetAction::Call;
+        }
+
+        // Attempt a legal RaiseTo
+        let max_allowed = match state.config.variant {
+            Variant::Nlh => max_stack_target,
+            Variant::Plo4 => {
+                let pot: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
+                    + hand.dead_pot
+                    + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
+                poker_eval::plo_max_street_bet(current_bet, seat.street_bet, pot)
+                    .min(max_stack_target)
+            }
+        };
+        let min_raise_to = current_bet
+            .saturating_add(hand.min_raise_increment)
+            .min(max_allowed);
+        if max_allowed <= current_bet {
+            return if to_call == 0 {
+                BetAction::Check
+            } else {
+                BetAction::Call
+            };
+        }
+        if max_allowed <= min_raise_to {
+            if max_allowed == max_stack_target {
+                return BetAction::RaiseTo(max_allowed);
+            }
+            return if to_call == 0 {
+                BetAction::Check
+            } else {
+                BetAction::Call
+            };
+        }
+        let span = max_allowed - min_raise_to + 1;
+        let target = min_raise_to + (u64::from(rng.next_u32()) % span);
+        BetAction::RaiseTo(target)
+    }
+}
+
+#[test]
+fn adjust_stack_deferred_standup_shift_deadlines_and_check_or_fold() {
+    let cfg = base_config(Variant::Nlh);
+    let mut state = TableState::new(TableId(12), None, cfg).unwrap();
+    seat_players(&mut state, 3, 1_000);
+
+    // AdjustStack works between hands (+250 and -100), rejects underflow
+    apply(
+        &mut state,
+        EngineCommand::AdjustStack {
+            seat: 0,
+            delta: 250,
+            reason: "Bonus".into(),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        EngineCommand::AdjustStack {
+            seat: 1,
+            delta: -100,
+            reason: "Correction".into(),
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.seats[0].as_ref().unwrap().stack, 1_250);
+    assert_eq!(state.seats[1].as_ref().unwrap().stack, 900);
+    assert!(state.is_chip_conserved());
+
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::AdjustStack {
+                seat: 1,
+                delta: -1_000,
+                reason: "Too much".into(),
+                now_ms: 1_300,
+            }
+        ),
+        Err(EngineError::InvalidAmount(_))
+    ));
+
+    // Start hand -> AdjustStack rejected mid-hand
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(2026),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::AdjustStack {
+                seat: 0,
+                delta: 10,
+                reason: "Mid-hand".into(),
+                now_ms: 2_100,
+            }
+        ),
+        Err(EngineError::HandInProgress)
+    ));
+
+    // shift_deadlines shifts active action_deadline_ms forward
+    let orig_dl = state.hand.as_ref().unwrap().timers.action_deadline_ms.unwrap();
+    state.shift_deadlines(5_000);
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.action_deadline_ms,
+        Some(orig_dl + 5_000)
+    );
+
+    // Seat 2 (BB) sets CheckOrFold, Seat 1 (SB) stands up mid-hand (deferred)
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: UserId(3),
+            pre_action: PreAction::CheckOrFold,
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    let evs = apply(
+        &mut state,
+        EngineCommand::StandUp {
+            player_id: UserId(2),
+            now_ms: 2_300,
+        },
+    )
+    .unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::StandUpDeferred { seat: 1, .. })));
+
+    // Dealer(0) raises to 60 -> SB(1) folds -> BB(2) auto-folds via CheckOrFold!
+    let (pid, tok, seat) = acting_info(&state);
+    assert_eq!(seat, 0);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(60),
+            now_ms: 2_400,
+        },
+    )
+    .unwrap();
+    let (pid, tok, seat) = acting_info(&state);
+    assert_eq!(seat, 1);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Fold,
+            now_ms: 2_500,
+        },
+    )
+    .unwrap();
+
+    // BB(2) auto-folded via CheckOrFold and SB(1) stood up at hand completion!
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 2,
+            action: BetAction::Fold,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::PlayerStoodUp { seat: 1, .. })));
+    assert!(state.seats[1].is_none());
+    assert!(state.is_chip_conserved());
+
+    // ShowMask::Second and ShowMask::Both reveal expected cards
+    apply(
+        &mut state,
+        EngineCommand::ShowCards {
+            player_id: UserId(1),
+            mask: ShowMask::Second,
+            now_ms: 2_600,
+        },
+    )
+    .unwrap();
+    let v = project_view(&state, None);
+    let c1 = state.seats[0].as_ref().unwrap().hole_cards[1];
+    assert_eq!(
+        v.seats[0].as_ref().unwrap().hole_cards,
+        ProjectedHoleCards::Cards(vec![None, Some(c1)])
+    );
+    apply(
+        &mut state,
+        EngineCommand::ShowCards {
+            player_id: UserId(1),
+            mask: ShowMask::Both,
+            now_ms: 2_700,
+        },
+    )
+    .unwrap();
+    let v2 = project_view(&state, None);
+    let c0 = state.seats[0].as_ref().unwrap().hole_cards[0];
+    assert_eq!(
+        v2.seats[0].as_ref().unwrap().hole_cards,
+        ProjectedHoleCards::Cards(vec![Some(c0), Some(c1)])
+    );
+}

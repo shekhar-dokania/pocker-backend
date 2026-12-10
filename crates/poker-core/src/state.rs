@@ -1,0 +1,480 @@
+//! Internal and public table state structures, conservation checks, and redacted view projection.
+
+use std::collections::{HashSet, VecDeque};
+
+use poker_eval::{Card, Deck};
+
+use crate::types::{
+    BetAction, ClubId, CompletedHandRecord, GrantId, HandId, HandTimelineEntry, PlayerView, Pot,
+    PreAction, ProjectedHoleCards, SeatView, StraddleKind, Street, TableConfig, TableId,
+    TablePhase, UserId, DEFAULT_RIT_OFFER_MS, DEFAULT_WAITLIST_CLAIM_MS,
+};
+
+/// State of an individual occupied seat at the table.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SeatState {
+    /// Occupying player ID.
+    pub player_id: UserId,
+    /// Display name snapshot.
+    pub display_name: String,
+    /// Available live chip stack.
+    pub stack: u64,
+    /// Mid-hand top-up chips queued for flush at the next hand boundary.
+    pub pending_topup: u64,
+    /// Chips committed by this seat on the current betting street.
+    pub street_bet: u64,
+    /// Total live chips committed by this seat across all streets of the current hand (excludes BBA dead money).
+    pub total_committed: u64,
+    /// Whether this player is sitting out.
+    pub sitting_out: bool,
+    /// Whether this player will be removed from the seat once the active hand finishes.
+    pub leaving_after_hand: bool,
+    /// Whether the player opted to straddle when eligible.
+    pub straddle_enabled: bool,
+    /// Current connection status for disconnect grace handling.
+    pub connected: bool,
+    /// Remaining personal timebank reserve in milliseconds.
+    pub timebank_ms: u64,
+    /// Whether this seat was dealt into the current/most recent hand.
+    pub in_hand: bool,
+    /// Stack at the beginning of the current/most recent hand.
+    pub hand_starting_stack: u64,
+    /// Whether this seat has folded in the current hand.
+    pub folded: bool,
+    /// Whether this seat is all-in (`stack == 0` while `in_hand && !folded`).
+    pub all_in: bool,
+    /// Whether this seat has acted in the current betting round.
+    pub acted_this_round: bool,
+    /// Whether this seat has already acted facing the latest full bet/raise level.
+    pub acted_on_full_raise: bool,
+    /// Dealt hole cards for the current/most recent hand (never exposed in `PlayerView` unless allowed).
+    pub hole_cards: Vec<Card>,
+    /// Bitmask of hole cards publicly revealed at showdown or via `ShowCards`.
+    pub revealed_mask: u8,
+    /// Queued pre-action for the upcoming turn.
+    pub pre_action: Option<PreAction>,
+}
+
+/// Waitlist queue entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WaitlistEntry {
+    /// Waiting player ID.
+    pub player_id: UserId,
+    /// Display name snapshot.
+    pub display_name: String,
+    /// Timestamp when the player joined the waitlist.
+    pub joined_at_ms: u64,
+    /// Timestamp when an open seat was offered (`None` while waiting in queue).
+    pub offered_at_ms: Option<u64>,
+    /// Claim expiration timestamp (`None` while waiting in queue).
+    pub claim_deadline_ms: Option<u64>,
+}
+
+/// Active Run It Twice mutual-consent tracking state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RitOfferState {
+    /// Seat indices required to consent (`all non-folded contenders`).
+    pub contenders: Vec<u8>,
+    /// Recorded response per contender (`None` = pending, `Some(true)` = accept, `Some(false)` = decline).
+    pub responses: Vec<(u8, Option<bool>)>,
+    /// Deadline timestamp in milliseconds.
+    pub deadline_ms: u64,
+    /// Remaining duration saved if table is paused during the RIT offer.
+    pub paused_remaining_ms: Option<u64>,
+}
+
+/// Active turn timer tracking for `ActionClock`, `Timebank`, and `DisconnectGraceTimer`.
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct TurnTimerState {
+    /// Active deadline for `ActionClock` or `Timebank` (if running).
+    pub action_deadline_ms: Option<u64>,
+    /// Remaining action clock/timebank ms saved while paused or disconnected.
+    pub saved_action_remaining_ms: Option<u64>,
+    /// Whether the acting player is currently consuming their `timebank_ms`.
+    pub using_timebank: bool,
+    /// Timestamp when the current timebank window started (used to deduct elapsed ms on action).
+    pub timebank_started_at_ms: Option<u64>,
+    /// Active deadline for `DisconnectGraceTimer` (if acting player is disconnected).
+    pub grace_deadline_ms: Option<u64>,
+    /// Remaining grace ms saved while table is paused.
+    pub saved_grace_remaining_ms: Option<u64>,
+}
+
+/// Active hand state (present during `Betting` and `AwaitingRitConsent`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HandState {
+    /// Hand identifier.
+    pub hand_id: HandId,
+    /// Hand start timestamp in milliseconds.
+    pub started_at_ms: u64,
+    /// Deterministic shuffled deck for this hand (never included in `PlayerView`).
+    pub deck: Deck,
+    /// Current betting street.
+    pub street: Street,
+    /// Dealer button seat index.
+    pub dealer_seat: u8,
+    /// Small blind seat (if posted).
+    pub sb_seat: Option<u8>,
+    /// Big blind seat (if posted).
+    pub bb_seat: Option<u8>,
+    /// Straddle seat and kind (if posted).
+    pub straddle: Option<(u8, StraddleKind)>,
+    /// Whether this hand is a bomb pot.
+    pub is_bomb_pot: bool,
+    /// Whether this hand uses two simultaneous boards (Double-Board Bomb Pot).
+    pub is_double_board: bool,
+    /// Whether Run It Twice was mutually accepted.
+    pub is_run_it_twice: bool,
+    /// Active seat index whose turn it is (`None` during RIT consent).
+    pub acting_seat: Option<u8>,
+    /// Active turn token for idempotent `PlayerAction`.
+    pub turn_token: u64,
+    /// Previously processed `(turn_token, player_id, action)` in this hand for deduplication.
+    pub processed_actions: Vec<(u64, UserId, BetAction)>,
+    /// Last aggressive bet/raise seat on the current street (for River showdown reveal order).
+    pub last_aggressor_seat: Option<u8>,
+    /// Current highest street bet.
+    pub current_bet: u64,
+    /// Minimum raise increment on the current street.
+    pub min_raise_increment: u64,
+    /// Primary community board (`board_a`).
+    pub board_a: Vec<Card>,
+    /// Secondary community board (`board_b` for Double-Board Bomb Pot or RIT Run 2).
+    pub board_b: Option<Vec<Card>>,
+    /// Built main and side pots (updated at street completion).
+    pub pots: Vec<Pot>,
+    /// Dead money (e.g. Big Blind Ante) waiting to be merged into main pot.
+    pub dead_pot: u64,
+    /// Active RIT consent state when in `AwaitingRitConsent`.
+    pub rit_offer: Option<RitOfferState>,
+    /// Turn timer state for the active turn.
+    pub timers: TurnTimerState,
+    /// Ordered timeline of hand events for `CompletedHandRecord`.
+    pub timeline: Vec<HandTimelineEntry>,
+}
+
+/// Queued manual bomb pot parameters for the next hand.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct QueuedBombPot {
+    /// Bomb pot ante per active seat.
+    pub ante: u64,
+    /// Whether to deal two independent boards.
+    pub double_board: bool,
+}
+
+/// Post-hand metadata retained until the next `StartHand` for `ShowCards` and `RabbitHunt`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LastHandContext {
+    /// Completed hand record.
+    pub record: CompletedHandRecord,
+    /// Remaining deck snapshot (only used if Rabbit Hunt is legal and requested).
+    pub deck: Deck,
+    /// Whether the hand ended before the River without showdown (`RabbitHunt` eligible).
+    pub ended_early_no_showdown: bool,
+    /// Whether Rabbit Hunt has already been revealed for this hand.
+    pub rabbit_hunt_cards: Option<Vec<Card>>,
+}
+
+/// Complete deterministic state of a poker table FSM.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableState {
+    /// Table identifier.
+    pub table_id: TableId,
+    /// Optional club identifier.
+    pub club_id: Option<ClubId>,
+    /// Active table configuration.
+    pub config: TableConfig,
+    /// Pending rules update deferred until the next hand boundary.
+    pub pending_config: Option<TableConfig>,
+    /// Current lifecycle phase.
+    pub phase: TablePhase,
+    /// Whether the table is paused.
+    pub paused: bool,
+    /// Optional pause reason.
+    pub pause_reason: Option<String>,
+    /// Seat slots (`len == config.max_seats`).
+    pub seats: Vec<Option<SeatState>>,
+    /// Ordered waitlist queue.
+    pub waitlist: VecDeque<WaitlistEntry>,
+    /// Most recent dealer button seat index.
+    pub dealer_seat: Option<u8>,
+    /// Monotonic hand sequence counter (`1`-based for first hand).
+    pub hand_counter: u64,
+    /// Monotonic turn token counter across hands.
+    pub next_turn_token: u64,
+    /// Active hand state (when `phase == Betting || phase == AwaitingRitConsent`).
+    pub hand: Option<HandState>,
+    /// Queued manual bomb pot for the next hand.
+    pub queued_bomb_pot: Option<QueuedBombPot>,
+    /// Post-hand state supporting `ShowCards`, `RequestRabbitHunt`, and `HandRecord` retrieval.
+    pub last_hand: Option<LastHandContext>,
+    /// Applied `GrantId` set for idempotent `ApplyStackGrant`.
+    pub applied_grants: HashSet<GrantId>,
+    /// Total chips added to the table (buy-ins + grants + positive adjustments).
+    pub total_in: u64,
+    /// Total chips removed from the table (stand-ups + negative adjustments).
+    pub total_out: u64,
+    /// Configurable RIT offer timeout in milliseconds (defaults to `DEFAULT_RIT_OFFER_MS`).
+    pub rit_offer_timeout_ms: u64,
+    /// Configurable waitlist claim timeout in milliseconds (defaults to `DEFAULT_WAITLIST_CLAIM_MS`).
+    pub waitlist_claim_timeout_ms: u64,
+}
+
+impl TableState {
+    /// Create a new table state after validating `config`.
+    pub fn new(
+        table_id: TableId,
+        club_id: Option<ClubId>,
+        config: TableConfig,
+    ) -> Result<Self, crate::types::EngineError> {
+        config.validate()?;
+        let max_seats = config.max_seats as usize;
+        Ok(Self {
+            table_id,
+            club_id,
+            config,
+            pending_config: None,
+            phase: TablePhase::WaitingForHand,
+            paused: false,
+            pause_reason: None,
+            seats: vec![None; max_seats],
+            waitlist: VecDeque::new(),
+            dealer_seat: None,
+            hand_counter: 0,
+            next_turn_token: 1,
+            hand: None,
+            queued_bomb_pot: None,
+            last_hand: None,
+            applied_grants: HashSet::new(),
+            total_in: 0,
+            total_out: 0,
+            rit_offer_timeout_ms: DEFAULT_RIT_OFFER_MS,
+            waitlist_claim_timeout_ms: DEFAULT_WAITLIST_CLAIM_MS,
+        })
+    }
+
+    /// Return the most recently completed hand record, if any.
+    pub fn last_hand_record(&self) -> Option<&CompletedHandRecord> {
+        self.last_hand.as_ref().map(|ctx| &ctx.record)
+    }
+
+    /// Shift active deadlines forward by `downtime_ms` (used by `poker-wal` failover rehydration).
+    pub fn shift_deadlines(&mut self, downtime_ms: u64) {
+        if let Some(hand) = self.hand.as_mut() {
+            if let Some(d) = hand.timers.action_deadline_ms.as_mut() {
+                *d = d.saturating_add(downtime_ms);
+            }
+            if let Some(d) = hand.timers.grace_deadline_ms.as_mut() {
+                *d = d.saturating_add(downtime_ms);
+            }
+            if let Some(t) = hand.timers.timebank_started_at_ms.as_mut() {
+                *t = t.saturating_add(downtime_ms);
+            }
+            if let Some(rit) = hand.rit_offer.as_mut() {
+                rit.deadline_ms = rit.deadline_ms.saturating_add(downtime_ms);
+            }
+        }
+        for entry in &mut self.waitlist {
+            if let Some(d) = entry.claim_deadline_ms.as_mut() {
+                *d = d.saturating_add(downtime_ms);
+            }
+        }
+    }
+
+    /// Compute the sum of all chips currently held on the table (`stacks + pending_topups + pots + street_bets`).
+    pub fn total_chips_on_table(&self) -> u64 {
+        let seat_chips: u64 = self
+            .seats
+            .iter()
+            .flatten()
+            .map(|s| s.stack + s.pending_topup + s.street_bet)
+            .sum();
+        let pot_chips: u64 = self
+            .hand
+            .as_ref()
+            .map(|h| h.pots.iter().map(|p| p.amount).sum::<u64>())
+            .unwrap_or(0);
+        seat_chips + pot_chips
+    }
+
+    /// Check the fundamental chip conservation invariant (`on_table == total_in - total_out`).
+    pub fn is_chip_conserved(&self) -> bool {
+        self.total_in >= self.total_out
+            && self.total_chips_on_table() == self.total_in - self.total_out
+    }
+
+    /// Project a strictly redacted [`PlayerView`] for `viewer` (no deck, no unrevealed opponent hole cards).
+    pub fn project_view(&self, viewer: Option<UserId>) -> PlayerView {
+        project_view(self, viewer)
+    }
+}
+
+/// Project a strictly redacted [`PlayerView`] from [`TableState`].
+///
+/// Guarantees:
+/// - `viewer == Some(seat.player_id)` sees all of their own dealt hole cards and queued pre-action.
+/// - Any other viewer (including `None` spectators or club admins/owners) sees only cards marked
+///   visible in `seat.revealed_mask` (from Showdown or voluntary `ShowCards`), with all hidden
+///   cards returned as `None`.
+/// - The undealt deck is never included anywhere in [`PlayerView`].
+pub fn project_view(state: &TableState, viewer: Option<UserId>) -> PlayerView {
+    let seats = state
+        .seats
+        .iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.as_ref().map(|s| {
+                let is_owner = viewer == Some(s.player_id);
+                let hole_cards = if !s.in_hand || s.hole_cards.is_empty() {
+                    ProjectedHoleCards::NotDealt
+                } else {
+                    let cards = s
+                        .hole_cards
+                        .iter()
+                        .enumerate()
+                        .map(|(card_idx, &card)| {
+                            let is_revealed = (s.revealed_mask & (1u8 << card_idx)) != 0;
+                            if is_owner || is_revealed {
+                                Some(card)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    ProjectedHoleCards::Cards(cards)
+                };
+
+                SeatView {
+                    seat: idx as u8,
+                    player_id: s.player_id,
+                    display_name: s.display_name.clone(),
+                    stack: s.stack,
+                    pending_topup: s.pending_topup,
+                    street_bet: s.street_bet,
+                    sitting_out: s.sitting_out,
+                    leaving_after_hand: s.leaving_after_hand,
+                    connected: s.connected,
+                    in_hand: s.in_hand,
+                    folded: s.folded,
+                    all_in: s.all_in,
+                    timebank_ms: s.timebank_ms,
+                    pre_action: if is_owner { s.pre_action } else { None },
+                    hole_cards,
+                }
+            })
+        })
+        .collect();
+
+    let (
+        current_hand_id,
+        street,
+        dealer_seat,
+        acting_seat,
+        turn_token,
+        current_bet,
+        min_raise_increment,
+        board_a,
+        board_b,
+        pots,
+        dead_pot,
+        action_deadline_ms,
+        using_timebank,
+        grace_deadline_ms,
+        rit_deadline_ms,
+        rit_responses,
+    ) = if let Some(h) = &state.hand {
+        let (rit_dl, rit_resp) = if let Some(rit) = &h.rit_offer {
+            (Some(rit.deadline_ms), rit.responses.clone())
+        } else {
+            (None, Vec::new())
+        };
+        (
+            Some(h.hand_id),
+            Some(h.street),
+            Some(h.dealer_seat),
+            h.acting_seat,
+            h.acting_seat.map(|_| h.turn_token),
+            h.current_bet,
+            h.min_raise_increment,
+            h.board_a.clone(),
+            h.board_b.clone(),
+            h.pots.clone(),
+            0,
+            h.timers.action_deadline_ms,
+            h.timers.using_timebank,
+            h.timers.grace_deadline_ms,
+            rit_dl,
+            rit_resp,
+        )
+    } else if let Some(last) = &state.last_hand {
+        (
+            Some(last.record.hand_id),
+            None,
+            Some(last.record.dealer_seat),
+            None,
+            None,
+            0,
+            0,
+            last.record.board_a.clone(),
+            last.record.board_b.clone(),
+            Vec::new(),
+            0,
+            None,
+            false,
+            None,
+            None,
+            Vec::new(),
+        )
+    } else {
+        (
+            None,
+            None,
+            state.dealer_seat,
+            None,
+            None,
+            0,
+            0,
+            Vec::new(),
+            None,
+            Vec::new(),
+            0,
+            None,
+            false,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+
+    PlayerView {
+        table_id: state.table_id,
+        club_id: state.club_id,
+        viewer,
+        config: state.config.clone(),
+        phase: state.phase,
+        paused: state.paused,
+        pause_reason: state.pause_reason.clone(),
+        current_hand_id,
+        street,
+        dealer_seat,
+        acting_seat,
+        turn_token,
+        current_bet,
+        min_raise_increment,
+        board_a,
+        board_b,
+        pots,
+        dead_pot,
+        action_deadline_ms,
+        using_timebank,
+        grace_deadline_ms,
+        rit_deadline_ms,
+        rit_responses,
+        rabbit_hunt_cards: state
+            .last_hand
+            .as_ref()
+            .and_then(|ctx| ctx.rabbit_hunt_cards.clone()),
+        waitlist: state.waitlist.iter().map(|w| w.player_id).collect(),
+        seats,
+    }
+}

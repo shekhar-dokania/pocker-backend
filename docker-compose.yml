@@ -1,0 +1,86 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: poker
+      POSTGRES_PASSWORD: poker_dev_password
+      POSTGRES_DB: poker
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poker -d poker"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - nats_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  poker-serverd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    environment:
+      POKER_BIND_ADDR: "0.0.0.0:8443"
+      POKER_REGION: "mumbai"
+      POKER_NODE_ID: "mumbai-node-1"
+      DATABASE_URL: "postgres://poker:poker_dev_password@postgres:5432/poker"
+      REDIS_URL: "redis://redis:6379"
+      NATS_URL: "nats://nats:4222"
+      POKER_JWT_SECRET: "local-compose-jwt-secret-replace-for-prod"
+      POKER_WAL_MASTER_KEY_HEX: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      POKER_ALLOW_INSECURE_PLAINTEXT: "true"
+      POKER_CORS_ORIGINS: "*"
+      POKER_RATE_LIMIT_RPM: "300"
+      POKER_LOG_JSON: "true"
+      POKER_RUN_MIGRATIONS: "true"
+      # Mount certs and remove POKER_ALLOW_INSECURE_PLAINTEXT for TLS:
+      # POKER_TLS_CERT_PATH: "/certs/fullchain.pem"
+      # POKER_TLS_KEY_PATH: "/certs/privkey.pem"
+    ports:
+      - "8443:8443"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    depends_on:
+      - poker-serverd
+    volumes:
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+volumes:
+  pg_data:
+  nats_data:

@@ -1,0 +1,203 @@
+//! `poker-serverd`: Production binary entrypoint for Club Poker regional nodes.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use poker_auth::JwtConfig;
+use poker_billing::InMemoryBillingService;
+use poker_history::{InMemoryHistoryStore, RetentionPolicy};
+use poker_infra::{
+    EnvMasterKeyProvider, NatsClusterBus, NatsWalConfig, NatsWalStore, ProductionReceiptVerifier,
+    ReceiptVerifierConfig, RedisLeaseCoordinator,
+};
+use poker_ledger::InMemoryClubLedger;
+use poker_pg::{
+    connect_and_migrate, PgAuthRepo, PgBillingRepo, PgClubRepo, PgHistoryRepo, PgLedgerRepo,
+    PgPoolConfig,
+};
+use poker_server::{
+    init_prometheus, init_tracing, now_ms, PokerServer, ProductionExtras, ReadinessProbe,
+    RegionDirectory, ServerConfig, ServerServices,
+};
+use poker_wal::{InMemoryWalStore, KeyId, WalStore};
+
+#[tokio::main]
+async fn main() {
+    let config = match ServerConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("fatal configuration error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    init_tracing(config.json_logs);
+    let prometheus = init_prometheus();
+
+    tracing::info!(
+        region = %config.region,
+        node_id = %config.node_id,
+        bind_addr = %config.bind_addr,
+        tls_mode = config.tls_mode.as_str(),
+        tls = config.tls_enabled(),
+        "starting poker-serverd"
+    );
+
+    let (services, mut extras) = match build_production_services(&config).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to initialize backing infrastructure");
+            std::process::exit(1);
+        }
+    };
+    extras.prometheus = Some(prometheus);
+
+    let grace_secs = config.shutdown_grace_secs;
+    let handle = match PokerServer::start_production(config, services, extras) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to start PokerServer");
+            std::process::exit(1);
+        }
+    };
+
+    tracing::info!(http = %handle.http_url(), ws = %handle.ws_url(), "poker-serverd listening");
+
+    wait_for_shutdown_signal().await;
+    tracing::info!(grace_secs, "shutdown signal received; draining tables");
+    handle
+        .shutdown_gracefully(Duration::from_secs(grace_secs))
+        .await;
+    tracing::info!("poker-serverd shutdown complete");
+}
+
+async fn build_production_services(
+    config: &ServerConfig,
+) -> Result<(ServerServices, ProductionExtras), String> {
+    let directory = Arc::new(RegionDirectory::default());
+    directory.register_node(&config.node_id, &config.region, now_ms());
+
+    if let Some(hex) = &config.wal_master_key_hex {
+        let _kms = EnvMasterKeyProvider::from_hex(KeyId(config.wal_key_id), hex)
+            .map_err(|e| format!("WAL master key: {e}"))?;
+    }
+
+    let wal: Arc<dyn WalStore> = match &config.nats_url {
+        Some(nats_url) => {
+            let nats_wal = NatsWalStore::connect(nats_url, NatsWalConfig::default())
+                .await
+                .map_err(|e| format!("NATS JetStream WAL connect failed: {e:?}"))?;
+            let _bus = NatsClusterBus::connect(nats_url, "poker.cluster.events")
+                .await
+                .map_err(|e| format!("NATS Core cluster bus failed: {e}"))?;
+            Arc::new(nats_wal)
+        }
+        None => Arc::new(InMemoryWalStore::new()),
+    };
+
+    let redis_leases = if let Some(redis_url) = &config.redis_url {
+        let coord = RedisLeaseCoordinator::connect(redis_url, 15_000)
+            .await
+            .map_err(|e| format!("Redis coordinator connect failed: {e}"))?;
+        tracing::info!("connected Redis distributed lease coordinator");
+        Some(Arc::new(coord))
+    } else {
+        None
+    };
+
+    if let Some(db_url) = &config.database_url {
+        let pg_cfg = PgPoolConfig::new(db_url);
+        let pool = connect_and_migrate(&pg_cfg)
+            .await
+            .map_err(|e| format!("PostgreSQL connect/migrate failed: {e}"))?;
+
+        let jwt_cfg = JwtConfig {
+            issuer: config.jwt_issuer.clone(),
+            secret: config.jwt_secret.clone().into_bytes(),
+            ..JwtConfig::default()
+        };
+        let pg_auth = Arc::new(PgAuthRepo::new(pool.clone(), jwt_cfg));
+        let pg_club = Arc::new(PgClubRepo::new(pool.clone(), pg_auth.clone()));
+        let pg_ledger = Arc::new(PgLedgerRepo::new(pool.clone()));
+        let verifier = Arc::new(ProductionReceiptVerifier::new(
+            ReceiptVerifierConfig::default(),
+        ));
+        let pg_billing = Arc::new(PgBillingRepo::new(pool.clone(), verifier));
+        let pg_history = Arc::new(PgHistoryRepo::new(pool.clone(), RetentionPolicy::default()));
+
+        let services = ServerServices::from_ports(
+            pg_auth.clone(),
+            pg_club.clone(),
+            pg_ledger.clone(),
+            Some(pg_ledger),
+            pg_billing,
+            wal,
+            pg_history.clone(),
+            pg_history,
+            directory,
+            config.region.clone(),
+            config.node_id.clone(),
+        );
+
+        let readiness: ReadinessProbe = Arc::new(move || {
+            let p = pool.clone();
+            Box::pin(async move { p.acquire().await.is_ok() })
+        });
+
+        let extras = ProductionExtras {
+            prometheus: None,
+            pg_auth: Some(pg_auth),
+            pg_club: Some(pg_club),
+            readiness_probe: Some(readiness),
+            redis_leases,
+        };
+        Ok((services, extras))
+    } else {
+        let (mut services, _, _, _, _, _, _) = ServerServices::in_memory();
+        services.wal = poker_server::SharedWalStore(wal);
+        services.default_region = config.region.clone();
+        services.primary_node_id = config.node_id.clone();
+        services
+            .directory
+            .register_node(&config.node_id, &config.region, now_ms());
+        // If PostgreSQL is omitted (local smoke mode), fall back to InMemory services with WAL override.
+        let _unused = (
+            std::any::type_name::<InMemoryBillingService>(),
+            std::any::type_name::<InMemoryClubLedger>(),
+            std::any::type_name::<InMemoryHistoryStore>(),
+        );
+        let extras = ProductionExtras {
+            redis_leases,
+            ..ProductionExtras::default()
+        };
+        Ok((services, extras))
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

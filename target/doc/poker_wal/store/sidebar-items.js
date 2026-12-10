@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["WalFault"],"struct":["FaultInjectingWalStore","InMemoryWalStore"],"trait":["WalStore"]};

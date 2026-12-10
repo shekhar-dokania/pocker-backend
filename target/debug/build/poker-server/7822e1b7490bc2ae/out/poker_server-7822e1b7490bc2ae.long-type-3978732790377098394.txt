@@ -1,0 +1,6 @@
+axum::serve::IncomingStream<'a, http_api::TlsStreamListener>
+for<'a> std::net::SocketAddr: axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, http_api::TlsStreamListener>>
+axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+axum::extract::connect_info::Connected<std::net::SocketAddr>
+axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, std::net::SocketAddr>
+for<'a> tower_service::Service<axum::serve::IncomingStream<'a, http_api::TlsStreamListener>>

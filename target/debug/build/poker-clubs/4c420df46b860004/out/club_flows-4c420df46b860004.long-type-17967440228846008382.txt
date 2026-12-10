@@ -1,0 +1,1 @@
+std::sync::Arc<poker_auth::InMemoryAuthService<poker_auth::MockSmsProvider, poker_auth::MockOidcVerifier>>

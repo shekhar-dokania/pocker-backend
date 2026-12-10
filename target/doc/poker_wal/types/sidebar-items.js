@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SNAPSHOT_EVERY_N_HANDS","DEFAULT_SNAPSHOT_INTERVAL_MS"],"enum":["WalError","WalPayload"],"struct":["RecoveredTable","RecoveryBundle","SnapshotPolicy","TransferId","WalEntry","WalSnapshotRecord"],"type":["BoxFuture"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["compress_bytes","crc32","decode_sealed_snapshot","decode_snapshot","decode_wal_frames","decompress_bytes","encode_sealed_snapshot","encode_snapshot","encode_wal_frame"],"struct":["WalSnapshotData"]};

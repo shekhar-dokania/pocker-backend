@@ -1,0 +1,11 @@
+[package]
+name = "poker-eval"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-allocation no_std poker hand evaluator (NLH & PLO4), deterministic ChaCha20 deck, and PLO pot-limit bet math"
+
+[dependencies]
+
+[lints]
+workspace = true

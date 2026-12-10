@@ -1,0 +1,430 @@
+//! Deterministic WAL crash recovery (`rehydrate`) and live table WAL session management.
+
+use std::collections::BTreeSet;
+
+use poker_core::{
+    apply, ClubId, EngineCommand, EngineError, EngineEvent, TableConfig, TableId, TableState,
+};
+
+use crate::codec::{
+    decode_sealed_snapshot, decode_snapshot, encode_sealed_snapshot, encode_snapshot,
+    WalSnapshotData,
+};
+use crate::crypto::WalCipher;
+use crate::store::WalStore;
+use crate::types::{
+    RecoveredTable, RecoveryBundle, SnapshotPolicy, TransferId, WalEntry, WalError, WalPayload,
+};
+
+/// Reconstructs an exact [`TableState`] from a [`RecoveryBundle`] at recovery time `now_ms`.
+///
+/// Replays the latest snapshot (if present) followed by all subsequent WAL entries,
+/// enforces idempotent tracking of [`WalPayload::BillingTick`] and [`WalPayload::LedgerGrant`],
+/// and shifts all active turn, disconnect-grace, RIT-offer, and waitlist-claim deadlines
+/// forward by `downtime_ms = now_ms.saturating_sub(last_wal_timestamp_ms)`.
+pub fn rehydrate(bundle: &RecoveryBundle, now_ms: u64) -> Result<RecoveredTable, WalError> {
+    rehydrate_inner(bundle, now_ms, None).map(|(recovered, _, _)| recovered)
+}
+
+/// Reconstructs an exact [`TableState`] from a [`RecoveryBundle`] whose snapshot was
+/// encrypted at rest with `cipher`.
+pub fn rehydrate_encrypted(
+    bundle: &RecoveryBundle,
+    now_ms: u64,
+    cipher: &dyn WalCipher,
+) -> Result<RecoveredTable, WalError> {
+    rehydrate_inner(bundle, now_ms, Some(cipher)).map(|(recovered, _, _)| recovered)
+}
+
+fn rehydrate_inner(
+    bundle: &RecoveryBundle,
+    now_ms: u64,
+    cipher: Option<&dyn WalCipher>,
+) -> Result<(RecoveredTable, TableState, Vec<EngineCommand>), WalError> {
+    let mut state_opt: Option<TableState> = None;
+    let mut pre_hand_state: Option<TableState> = None;
+    let mut hand_commands: Vec<EngineCommand> = Vec::new();
+    let mut wal_seq: u64 = 0;
+    let mut last_ts: u64 = 0;
+    let mut applied_billing_ticks = BTreeSet::new();
+    let mut applied_ledger_grants = BTreeSet::new();
+
+    if let Some(snap) = &bundle.snapshot {
+        let snap_data = match cipher {
+            Some(c) => decode_sealed_snapshot(snap.table_id, snap.wal_seq, &snap.data, c)?,
+            None => decode_snapshot(&snap.data)?,
+        };
+        let materialized = snap_data.materialize_state()?;
+        pre_hand_state = Some(snap_data.base_state);
+        hand_commands = snap_data.hand_commands;
+        applied_billing_ticks = snap_data.applied_billing_ticks;
+        applied_ledger_grants = snap_data.applied_ledger_grants;
+        wal_seq = snap.wal_seq;
+        last_ts = snap.timestamp_ms.max(snap_data.timestamp_ms);
+        state_opt = Some(materialized);
+    }
+
+    for entry in &bundle.entries {
+        if entry.wal_seq <= wal_seq {
+            continue;
+        }
+        if entry.wal_seq != wal_seq + 1 {
+            return Err(WalError::NonContiguousSeq {
+                expected: wal_seq + 1,
+                actual: entry.wal_seq,
+            });
+        }
+        wal_seq = entry.wal_seq;
+        last_ts = last_ts.max(entry.timestamp_ms);
+
+        match &entry.payload {
+            WalPayload::TableCreated { club_id, config } => {
+                if state_opt.is_none() {
+                    let s = TableState::new(bundle.table_id, *club_id, config.clone())?;
+                    pre_hand_state = Some(s.clone());
+                    state_opt = Some(s);
+                }
+            }
+            WalPayload::CommandWithSeed(cmd) => {
+                let state = state_opt.as_mut().ok_or(WalError::MissingBaseState)?;
+                let is_start_hand = matches!(cmd, EngineCommand::StartHand { .. });
+                let prev_for_hand = if is_start_hand {
+                    let mut p = state.clone();
+                    p.last_hand = None;
+                    Some(p)
+                } else {
+                    None
+                };
+
+                apply(state, cmd.clone())?;
+
+                if let Some(p) = prev_for_hand {
+                    pre_hand_state = Some(p);
+                    hand_commands.clear();
+                    hand_commands.push(cmd.clone());
+                } else if state.hand.is_some() || state.last_hand.is_some() {
+                    hand_commands.push(cmd.clone());
+                } else {
+                    pre_hand_state = Some(state.clone());
+                    hand_commands.clear();
+                }
+            }
+            WalPayload::BillingTick(tick_idx) => {
+                applied_billing_ticks.insert(*tick_idx);
+            }
+            WalPayload::LedgerGrant(tx_id) => {
+                applied_ledger_grants.insert(*tx_id);
+            }
+            WalPayload::Scrubbed => {
+                return Err(WalError::CorruptedPayload(format!(
+                    "encountered scrubbed entry at active tail seq {}",
+                    entry.wal_seq
+                )));
+            }
+        }
+    }
+
+    let mut state = state_opt.ok_or(WalError::MissingBaseState)?;
+    let pre_hand = pre_hand_state.ok_or(WalError::MissingBaseState)?;
+    let last_wal_timestamp_ms = last_ts.max(bundle.last_wal_timestamp_ms);
+    let downtime_ms = now_ms.saturating_sub(last_wal_timestamp_ms);
+    state.shift_deadlines(downtime_ms);
+
+    let recovered = RecoveredTable {
+        state,
+        wal_seq,
+        last_wal_timestamp_ms,
+        downtime_ms,
+        applied_billing_ticks,
+        applied_ledger_grants,
+    };
+
+    Ok((recovered, pre_hand, hand_commands))
+}
+
+/// Coordinates a live [`TableState`] with a [`WalStore`], tracking periodic snapshots,
+/// encrypted-at-rest sealing, scrubbing, and idempotent billing/ledger checkpoints.
+pub struct WalTableSession<S: WalStore> {
+    store: S,
+    state: TableState,
+    pre_hand_state: TableState,
+    current_hand_commands: Vec<EngineCommand>,
+    wal_seq: u64,
+    last_wal_timestamp_ms: u64,
+    last_snapshot_seq: u64,
+    last_snapshot_ts_ms: u64,
+    hands_since_snapshot: u64,
+    policy: SnapshotPolicy,
+    applied_billing_ticks: BTreeSet<u64>,
+    applied_ledger_grants: BTreeSet<TransferId>,
+}
+
+impl<S: WalStore> WalTableSession<S> {
+    /// Initializes a new table, persists `WalPayload::TableCreated` at `wal_seq = 1`,
+    /// and returns the live session.
+    pub async fn create(
+        store: S,
+        table_id: TableId,
+        club_id: Option<ClubId>,
+        config: TableConfig,
+        now_ms: u64,
+        policy: SnapshotPolicy,
+    ) -> Result<Self, WalError> {
+        let state = TableState::new(table_id, club_id, config.clone())?;
+        let entry = WalEntry {
+            table_id,
+            wal_seq: 1,
+            timestamp_ms: now_ms,
+            payload: WalPayload::TableCreated { club_id, config },
+        };
+        store.append(entry).await?;
+
+        Ok(Self {
+            store,
+            pre_hand_state: state.clone(),
+            state,
+            current_hand_commands: Vec::new(),
+            wal_seq: 1,
+            last_wal_timestamp_ms: now_ms,
+            last_snapshot_seq: 0,
+            last_snapshot_ts_ms: now_ms,
+            hands_since_snapshot: 0,
+            policy,
+            applied_billing_ticks: BTreeSet::new(),
+            applied_ledger_grants: BTreeSet::new(),
+        })
+    }
+
+    /// Recovers a session from `store` at `now_ms`, applying deterministic deadline shifting.
+    pub async fn recover(
+        store: S,
+        table_id: TableId,
+        now_ms: u64,
+        policy: SnapshotPolicy,
+        cipher: Option<&dyn WalCipher>,
+    ) -> Result<(Self, u64), WalError> {
+        let bundle = store.load_recovery_stream(table_id).await?;
+        let snap_seq = bundle.snapshot.as_ref().map_or(0, |s| s.wal_seq);
+        let snap_ts = bundle.snapshot.as_ref().map_or(0, |s| s.timestamp_ms);
+        let (recovered, pre_hand_state, current_hand_commands) =
+            rehydrate_inner(&bundle, now_ms, cipher)?;
+        let downtime_ms = recovered.downtime_ms;
+
+        let session = Self {
+            store,
+            state: recovered.state,
+            pre_hand_state,
+            current_hand_commands,
+            wal_seq: recovered.wal_seq,
+            last_wal_timestamp_ms: recovered.last_wal_timestamp_ms,
+            last_snapshot_seq: snap_seq,
+            last_snapshot_ts_ms: snap_ts.max(recovered.last_wal_timestamp_ms),
+            hands_since_snapshot: 0,
+            policy,
+            applied_billing_ticks: recovered.applied_billing_ticks,
+            applied_ledger_grants: recovered.applied_ledger_grants,
+        };
+        Ok((session, downtime_ms))
+    }
+
+    /// Returns a reference to the live [`TableState`].
+    #[inline]
+    pub const fn state(&self) -> &TableState {
+        &self.state
+    }
+
+    /// Returns a reference to the underlying [`WalStore`].
+    #[inline]
+    pub const fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Current highest WAL sequence number.
+    #[inline]
+    pub const fn wal_seq(&self) -> u64 {
+        self.wal_seq
+    }
+
+    /// Idempotent set of already-recorded billing tick indices.
+    #[inline]
+    pub const fn applied_billing_ticks(&self) -> &BTreeSet<u64> {
+        &self.applied_billing_ticks
+    }
+
+    /// Idempotent set of already-recorded ledger grants.
+    #[inline]
+    pub const fn applied_ledger_grants(&self) -> &BTreeSet<TransferId> {
+        &self.applied_ledger_grants
+    }
+
+    /// Applies an [`EngineCommand`] deterministically, appends it to the WAL on success,
+    /// and triggers a periodic snapshot if configured thresholds are reached.
+    pub async fn apply_command(
+        &mut self,
+        cmd: EngineCommand,
+        timestamp_ms: u64,
+    ) -> Result<Vec<EngineEvent>, WalError> {
+        self.apply_command_with_cipher(cmd, timestamp_ms, None).await
+    }
+
+    /// Applies an [`EngineCommand`] with optional snapshot sealing via `cipher`.
+    pub async fn apply_command_with_cipher(
+        &mut self,
+        cmd: EngineCommand,
+        timestamp_ms: u64,
+        cipher: Option<&dyn WalCipher>,
+    ) -> Result<Vec<EngineEvent>, WalError> {
+        let mut candidate = self.state.clone();
+        let events = apply(&mut candidate, cmd.clone())?;
+
+        let next_seq = self.wal_seq + 1;
+        let entry = WalEntry {
+            table_id: self.state.table_id,
+            wal_seq: next_seq,
+            timestamp_ms,
+            payload: WalPayload::CommandWithSeed(cmd.clone()),
+        };
+        self.store.append(entry).await?;
+
+        self.wal_seq = next_seq;
+        self.last_wal_timestamp_ms = self.last_wal_timestamp_ms.max(timestamp_ms);
+
+        if matches!(cmd, EngineCommand::StartHand { .. }) {
+            let mut pre = self.state.clone();
+            pre.last_hand = None;
+            self.pre_hand_state = pre;
+            self.current_hand_commands.clear();
+            self.current_hand_commands.push(cmd);
+        } else if candidate.hand.is_some() || candidate.last_hand.is_some() {
+            self.current_hand_commands.push(cmd);
+        } else {
+            self.pre_hand_state = candidate.clone();
+            self.current_hand_commands.clear();
+        }
+
+        self.state = candidate;
+
+        if events
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::HandCompleted(_)))
+        {
+            self.hands_since_snapshot += 1;
+        }
+
+        if self.should_snapshot(timestamp_ms) {
+            self.save_snapshot(timestamp_ms, cipher).await?;
+        }
+
+        Ok(events)
+    }
+
+    /// Records a 15-minute billing tick idempotently (`Ok(true)` if newly recorded, `Ok(false)` if duplicate).
+    pub async fn record_billing_tick(
+        &mut self,
+        tick_index: u64,
+        timestamp_ms: u64,
+    ) -> Result<bool, WalError> {
+        if self.applied_billing_ticks.contains(&tick_index) {
+            return Ok(false);
+        }
+        let next_seq = self.wal_seq + 1;
+        let entry = WalEntry {
+            table_id: self.state.table_id,
+            wal_seq: next_seq,
+            timestamp_ms,
+            payload: WalPayload::BillingTick(tick_index),
+        };
+        self.store.append(entry).await?;
+        self.wal_seq = next_seq;
+        self.last_wal_timestamp_ms = self.last_wal_timestamp_ms.max(timestamp_ms);
+        self.applied_billing_ticks.insert(tick_index);
+        Ok(true)
+    }
+
+    /// Records a ledger grant checkpoint idempotently (`Ok(true)` if newly recorded, `Ok(false)` if duplicate).
+    pub async fn record_ledger_grant(
+        &mut self,
+        transfer_id: TransferId,
+        timestamp_ms: u64,
+    ) -> Result<bool, WalError> {
+        if self.applied_ledger_grants.contains(&transfer_id) {
+            return Ok(false);
+        }
+        let next_seq = self.wal_seq + 1;
+        let entry = WalEntry {
+            table_id: self.state.table_id,
+            wal_seq: next_seq,
+            timestamp_ms,
+            payload: WalPayload::LedgerGrant(transfer_id),
+        };
+        self.store.append(entry).await?;
+        self.wal_seq = next_seq;
+        self.last_wal_timestamp_ms = self.last_wal_timestamp_ms.max(timestamp_ms);
+        self.applied_ledger_grants.insert(transfer_id);
+        Ok(true)
+    }
+
+    /// Persists a compressed (and optionally encrypted) snapshot at the current `wal_seq`.
+    pub async fn save_snapshot(
+        &mut self,
+        timestamp_ms: u64,
+        cipher: Option<&dyn WalCipher>,
+    ) -> Result<(), WalError> {
+        let data = WalSnapshotData {
+            wal_seq: self.wal_seq,
+            timestamp_ms,
+            base_state: self.pre_hand_state.clone(),
+            hand_commands: self.current_hand_commands.clone(),
+            applied_billing_ticks: self.applied_billing_ticks.clone(),
+            applied_ledger_grants: self.applied_ledger_grants.clone(),
+        };
+        let bytes = match cipher {
+            Some(c) => {
+                let mut nonce = [0u8; 12];
+                nonce[..8].copy_from_slice(&self.wal_seq.to_le_bytes());
+                nonce[8..].copy_from_slice(&(self.state.table_id.0 as u32).to_le_bytes());
+                encode_sealed_snapshot(&data, c, nonce)?
+            }
+            None => encode_snapshot(&data)?,
+        };
+        self.store
+            .save_snapshot(self.state.table_id, self.wal_seq, &bytes)
+            .await?;
+        self.last_snapshot_seq = self.wal_seq;
+        self.last_snapshot_ts_ms = timestamp_ms;
+        self.hands_since_snapshot = 0;
+        Ok(())
+    }
+
+    /// Scrubs sensitive seed payloads in WAL entries already covered by the latest durable snapshot.
+    pub async fn scrub_superseded_entries(&self) -> Result<usize, WalError> {
+        if self.last_snapshot_seq == 0 {
+            return Ok(0);
+        }
+        self.store
+            .scrub_expired_entries(self.state.table_id, self.last_snapshot_seq)
+            .await
+    }
+
+    fn should_snapshot(&self, now_ms: u64) -> bool {
+        if self.wal_seq == self.last_snapshot_seq {
+            return false;
+        }
+        let by_hands = self.policy.every_n_hands > 0
+            && self.hands_since_snapshot >= self.policy.every_n_hands;
+        let by_time = self.policy.interval_ms > 0
+            && now_ms.saturating_sub(self.last_snapshot_ts_ms) >= self.policy.interval_ms;
+        by_hands || by_time
+    }
+}
+
+/// Validates that a recovered state satisfies [`TableState::is_chip_conserved`] and returns [`EngineError`] if violated.
+pub fn assert_recovered_conservation(state: &TableState) -> Result<(), WalError> {
+    if state.is_chip_conserved() {
+        Ok(())
+    } else {
+        Err(WalError::Engine(EngineError::InvalidAmount(
+            "chip conservation violated after recovery",
+        )))
+    }
+}

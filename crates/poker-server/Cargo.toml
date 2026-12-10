@@ -1,0 +1,35 @@
+[package]
+name = "poker-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Single-writer TableActor runtime, pure-Rust RFC 6455 binary WebSocket & HTTP server, regional lease routing, and WAL failover"
+
+[dependencies]
+poker-eval = { path = "../poker-eval" }
+poker-core = { path = "../poker-core" }
+poker-proto = { path = "../poker-proto" }
+poker-wal = { path = "../poker-wal" }
+poker-auth = { path = "../poker-auth" }
+poker-clubs = { path = "../poker-clubs" }
+poker-ledger = { path = "../poker-ledger" }
+poker-billing = { path = "../poker-billing" }
+poker-history = { path = "../poker-history" }
+poker-pg = { path = "../poker-pg" }
+poker-infra = { path = "../poker-infra" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+
+[lints]
+workspace = true

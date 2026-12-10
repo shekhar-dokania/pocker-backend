@@ -1,0 +1,765 @@
+//! Module 04: `poker-wal` — Write-Ahead Log, Compressed/Encrypted Snapshots & Crash Recovery.
+//!
+//! Persists deterministic `poker-core` transitions (`EngineCommand` + `rng_seed`),
+//! idempotent `BillingTick` and `LedgerGrant` checkpoints, periodic compressed/encrypted
+//! `TableState` snapshots, and provides deterministic [`rehydrate`] failover reconstruction
+//! with fair timer deadline extension (`downtime_ms`).
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod codec;
+pub mod crypto;
+pub mod recovery;
+pub mod store;
+pub mod types;
+
+pub use codec::{
+    compress_bytes, crc32, decode_sealed_snapshot, decode_snapshot, decode_wal_frames,
+    decompress_bytes, encode_sealed_snapshot, encode_snapshot, encode_wal_frame, WalSnapshotData,
+};
+pub use crypto::{
+    is_sensitive_entry, scrub_entry, ChaCha20HmacCipher, InMemoryKmsKeyProvider, KeyId,
+    KmsKeyProvider, WalCipher,
+};
+pub use recovery::{assert_recovered_conservation, rehydrate, rehydrate_encrypted, WalTableSession};
+pub use store::{FaultInjectingWalStore, InMemoryWalStore, WalFault, WalStore};
+pub use types::{
+    BoxFuture, RecoveredTable, RecoveryBundle, SnapshotPolicy, TransferId, WalEntry, WalError,
+    WalPayload, WalSnapshotRecord, DEFAULT_SNAPSHOT_EVERY_N_HANDS, DEFAULT_SNAPSHOT_INTERVAL_MS,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poker_core::{
+        BetAction, ClubId, EngineCommand, GrantId, ShowMask, TableConfig, TableId, TablePhase,
+        TableState, UserId, Variant,
+    };
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pinned = Box::pin(fut);
+        loop {
+            match pinned.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    fn test_config(allow_rit: bool) -> TableConfig {
+        TableConfig {
+            variant: Variant::Nlh,
+            max_seats: 6,
+            small_blind: 50,
+            big_blind: 100,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 1_000,
+            max_buyin: 20_000,
+            action_clock_ms: Some(15_000),
+            timebank_initial_ms: 30_000,
+            timebank_replenish_hands: 10,
+            disconnect_grace_ms: 25_000,
+            allow_utg_straddle: false,
+            allow_mississippi_straddle: false,
+            allow_run_it_twice: allow_rit,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: true,
+        }
+    }
+
+    fn setup_two_player_session(
+        store: FaultInjectingWalStore,
+        allow_rit: bool,
+        policy: SnapshotPolicy,
+    ) -> WalTableSession<FaultInjectingWalStore> {
+        block_on(async {
+            let mut session = WalTableSession::create(
+                store,
+                TableId(42),
+                Some(ClubId(7)),
+                test_config(allow_rit),
+                1_000,
+                policy,
+            )
+            .await
+            .unwrap();
+
+            session
+                .apply_command(
+                    EngineCommand::SeatPlayer {
+                        player_id: UserId(1),
+                        display_name: "Alice".into(),
+                        seat: 0,
+                        buyin: 5_000,
+                        now_ms: 1_010,
+                    },
+                    1_010,
+                )
+                .await
+                .unwrap();
+
+            session
+                .apply_command(
+                    EngineCommand::SeatPlayer {
+                        player_id: UserId(2),
+                        display_name: "Bob".into(),
+                        seat: 1,
+                        buyin: 5_000,
+                        now_ms: 1_020,
+                    },
+                    1_020,
+                )
+                .await
+                .unwrap();
+
+            session
+        })
+    }
+
+    fn assert_crash_recovery_equals(
+        pre_crash_state: &TableState,
+        store: &FaultInjectingWalStore,
+        table_id: TableId,
+        downtime_ms: u64,
+        last_ts_ms: u64,
+        cipher: Option<&dyn WalCipher>,
+    ) -> RecoveredTable {
+        let recovery_now = last_ts_ms + downtime_ms;
+        let bundle = block_on(store.load_recovery_stream(table_id)).unwrap();
+        let recovered = match cipher {
+            Some(c) => rehydrate_encrypted(&bundle, recovery_now, c).unwrap(),
+            None => rehydrate(&bundle, recovery_now).unwrap(),
+        };
+
+        let mut expected = pre_crash_state.clone();
+        expected.shift_deadlines(downtime_ms);
+
+        assert_eq!(recovered.downtime_ms, downtime_ms);
+        assert_eq!(recovered.state, expected);
+        assert_recovered_conservation(&recovered.state).unwrap();
+        recovered
+    }
+
+    #[test]
+    fn crash_and_rehydrate_at_preflop_flop_turn_and_showdown() {
+        let store = FaultInjectingWalStore::new();
+        let mut session =
+            setup_two_player_session(store.clone(), false, SnapshotPolicy::default());
+
+        // Start Hand 1 (Preflop)
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0xAB; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+            2_000,
+        ))
+        .unwrap();
+
+        // Crash at Preflop after 4_500ms downtime
+        let preflop_state = session.state().clone();
+        assert!(preflop_state.hand.is_some());
+        let preflop_rec =
+            assert_crash_recovery_equals(&preflop_state, &store, TableId(42), 4_500, 2_000, None);
+        assert_eq!(
+            preflop_rec.state.hand.as_ref().unwrap().timers.action_deadline_ms,
+            preflop_state
+                .hand
+                .as_ref()
+                .unwrap()
+                .timers
+                .action_deadline_ms
+                .map(|d| d + 4_500)
+        );
+
+        // Complete Preflop -> Flop (heads-up: dealer/SB acts first preflop)
+        let actor_pf1 = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+        let p_pf1 = session.state().seats[actor_pf1 as usize]
+            .as_ref()
+            .unwrap()
+            .player_id;
+        let tok_pf1 = session.state().hand.as_ref().unwrap().turn_token;
+        block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: p_pf1,
+                turn_token: tok_pf1,
+                action: BetAction::Call,
+                now_ms: 2_500,
+            },
+            2_500,
+        ))
+        .unwrap();
+
+        let actor_pf2 = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+        let p_pf2 = session.state().seats[actor_pf2 as usize]
+            .as_ref()
+            .unwrap()
+            .player_id;
+        let tok_pf2 = session.state().hand.as_ref().unwrap().turn_token;
+        block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: p_pf2,
+                turn_token: tok_pf2,
+                action: BetAction::Check,
+                now_ms: 3_000,
+            },
+            3_000,
+        ))
+        .unwrap();
+
+        // Crash at Flop (including snapshot mid-hand + partial tail write!)
+        let flop_state = session.state().clone();
+        assert_eq!(
+            flop_state.hand.as_ref().unwrap().street,
+            poker_core::Street::Flop
+        );
+        block_on(session.save_snapshot(3_000, None)).unwrap();
+
+        // Inject a partial tail write crash right after Flop snapshot
+        store.arm_fault(WalFault::PartialTailWriteNext { keep_bytes: 7 });
+        let actor_fl1 = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+        let p_fl1 = session.state().seats[actor_fl1 as usize]
+            .as_ref()
+            .unwrap()
+            .player_id;
+        let tok_fl1 = session.state().hand.as_ref().unwrap().turn_token;
+        let err = block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: p_fl1,
+                turn_token: tok_fl1,
+                action: BetAction::Check,
+                now_ms: 3_500,
+            },
+            3_500,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, WalError::FaultInjected(_)));
+
+        // Recovery truncates partial tail cleanly and matches Flop state exactly!
+        assert_crash_recovery_equals(&flop_state, &store, TableId(42), 2_200, 3_000, None);
+
+        // Now play through Flop -> Turn
+        block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: p_fl1,
+                turn_token: tok_fl1,
+                action: BetAction::Check,
+                now_ms: 3_600,
+            },
+            3_600,
+        ))
+        .unwrap();
+        let actor_fl2 = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+        let p_fl2 = session.state().seats[actor_fl2 as usize]
+            .as_ref()
+            .unwrap()
+            .player_id;
+        let tok_fl2 = session.state().hand.as_ref().unwrap().turn_token;
+        block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: p_fl2,
+                turn_token: tok_fl2,
+                action: BetAction::Check,
+                now_ms: 3_800,
+            },
+            3_800,
+        ))
+        .unwrap();
+
+        // Crash at Turn
+        let turn_state = session.state().clone();
+        assert_eq!(
+            turn_state.hand.as_ref().unwrap().street,
+            poker_core::Street::Turn
+        );
+        assert_crash_recovery_equals(&turn_state, &store, TableId(42), 1_750, 3_800, None);
+
+        // Check down Turn & River -> Showdown (BetweenHands)
+        for t in [4_000u64, 4_200, 4_400, 4_600] {
+            let actor = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+            let pid = session.state().seats[actor as usize]
+                .as_ref()
+                .unwrap()
+                .player_id;
+            let tok = session.state().hand.as_ref().unwrap().turn_token;
+            block_on(session.apply_command(
+                EngineCommand::PlayerAction {
+                    player_id: pid,
+                    turn_token: tok,
+                    action: BetAction::Check,
+                    now_ms: t,
+                },
+                t,
+            ))
+            .unwrap();
+        }
+
+        // Optionally show cards at Showdown/BetweenHands
+        block_on(session.apply_command(
+            EngineCommand::ShowCards {
+                player_id: UserId(1),
+                mask: ShowMask::First,
+                now_ms: 4_800,
+            },
+            4_800,
+        ))
+        .unwrap();
+
+        let showdown_state = session.state().clone();
+        assert_eq!(showdown_state.phase, TablePhase::BetweenHands);
+        assert!(showdown_state.last_hand.is_some());
+        assert_crash_recovery_equals(&showdown_state, &store, TableId(42), 5_000, 4_800, None);
+    }
+
+    #[test]
+    fn crash_and_rehydrate_at_rit_offer_and_disconnect_grace() {
+        let store = FaultInjectingWalStore::new();
+        let mut session = setup_two_player_session(store.clone(), true, SnapshotPolicy::default());
+
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0x55; 32],
+                force_bomb_pot: false,
+                now_ms: 10_000,
+            },
+            10_000,
+        ))
+        .unwrap();
+
+        // Acting player disconnects -> DisconnectGraceTimer starts
+        let actor = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+        let actor_id = session.state().seats[actor as usize]
+            .as_ref()
+            .unwrap()
+            .player_id;
+        block_on(session.apply_command(
+            EngineCommand::SetConnectionState {
+                player_id: actor_id,
+                connected: false,
+                now_ms: 11_000,
+            },
+            11_000,
+        ))
+        .unwrap();
+
+        let grace_state = session.state().clone();
+        let orig_grace = grace_state
+            .hand
+            .as_ref()
+            .unwrap()
+            .timers
+            .grace_deadline_ms
+            .expect("grace timer should be active");
+        let rec_grace =
+            assert_crash_recovery_equals(&grace_state, &store, TableId(42), 8_000, 11_000, None);
+        assert_eq!(
+            rec_grace
+                .state
+                .hand
+                .as_ref()
+                .unwrap()
+                .timers
+                .grace_deadline_ms,
+            Some(orig_grace + 8_000)
+        );
+
+        // Reconnect and go all-in preflop to trigger RIT Offer
+        block_on(session.apply_command(
+            EngineCommand::SetConnectionState {
+                player_id: actor_id,
+                connected: true,
+                now_ms: 12_000,
+            },
+            12_000,
+        ))
+        .unwrap();
+        let tok1 = session.state().hand.as_ref().unwrap().turn_token;
+        block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: actor_id,
+                turn_token: tok1,
+                action: BetAction::RaiseTo(5_000),
+                now_ms: 12_100,
+            },
+            12_100,
+        ))
+        .unwrap();
+
+        let other = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+        let other_id = session.state().seats[other as usize]
+            .as_ref()
+            .unwrap()
+            .player_id;
+        let tok2 = session.state().hand.as_ref().unwrap().turn_token;
+        block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: other_id,
+                turn_token: tok2,
+                action: BetAction::Call,
+                now_ms: 12_200,
+            },
+            12_200,
+        ))
+        .unwrap();
+
+        let rit_state = session.state().clone();
+        assert_eq!(rit_state.phase, TablePhase::AwaitingRitConsent);
+        let orig_rit_dl = rit_state
+            .hand
+            .as_ref()
+            .unwrap()
+            .rit_offer
+            .as_ref()
+            .unwrap()
+            .deadline_ms;
+
+        let rec_rit =
+            assert_crash_recovery_equals(&rit_state, &store, TableId(42), 3_500, 12_200, None);
+        assert_eq!(
+            rec_rit
+                .state
+                .hand
+                .as_ref()
+                .unwrap()
+                .rit_offer
+                .as_ref()
+                .unwrap()
+                .deadline_ms,
+            orig_rit_dl + 3_500
+        );
+    }
+
+    #[test]
+    fn encrypted_snapshots_scrubbing_and_idempotent_checkpoints() {
+        let mut kms = InMemoryKmsKeyProvider::new(KeyId(1), [0x42; 32]);
+        kms.rotate_key(KeyId(2), [0x99; 32]);
+        let cipher = ChaCha20HmacCipher::new(kms);
+
+        let store = FaultInjectingWalStore::new();
+        let policy = SnapshotPolicy {
+            every_n_hands: 1,
+            interval_ms: 300_000,
+        };
+        let mut session = setup_two_player_session(store.clone(), false, policy);
+
+        // Record idempotent billing ticks and ledger grants
+        assert!(block_on(session.record_billing_tick(0, 1_500)).unwrap());
+        assert!(!block_on(session.record_billing_tick(0, 1_501)).unwrap()); // duplicate suppressed
+        assert!(block_on(session.record_ledger_grant(TransferId(700), 1_510)).unwrap());
+        assert!(!block_on(session.record_ledger_grant(TransferId(700), 1_511)).unwrap());
+
+        block_on(session.apply_command_with_cipher(
+            EngineCommand::ApplyStackGrant {
+                player_id: UserId(1),
+                amount: 1_000,
+                grant_id: GrantId(700),
+                now_ms: 1_600,
+            },
+            1_600,
+            Some(&cipher),
+        ))
+        .unwrap();
+
+        // Play a fast fold hand to trigger encrypted snapshot at HandCompleted
+        block_on(session.apply_command_with_cipher(
+            EngineCommand::StartHand {
+                rng_seed: [0xDE; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+            2_000,
+            Some(&cipher),
+        ))
+        .unwrap();
+
+        let actor = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+        let pid = session.state().seats[actor as usize]
+            .as_ref()
+            .unwrap()
+            .player_id;
+        let tok = session.state().hand.as_ref().unwrap().turn_token;
+        block_on(session.apply_command_with_cipher(
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 2_100,
+            },
+            2_100,
+            Some(&cipher),
+        ))
+        .unwrap();
+
+        // Snapshot was automatically persisted and encrypted; verify raw snapshot fails plaintext decode
+        let bundle_before_scrub = block_on(store.load_recovery_stream(TableId(42))).unwrap();
+        let snap = bundle_before_scrub.snapshot.as_ref().unwrap();
+        assert!(decode_snapshot(&snap.data).is_err());
+
+        // Scrub superseded WAL entries and verify StartHand seed was zeroed/scrubbed
+        let scrubbed_count = block_on(session.scrub_superseded_entries()).unwrap();
+        assert_eq!(scrubbed_count, 1);
+        let all = store.inner().all_entries(TableId(42)).unwrap();
+        assert!(all
+            .iter()
+            .any(|e| matches!(e.payload, WalPayload::Scrubbed)));
+        assert!(!all.iter().any(|e| matches!(
+            e.payload,
+            WalPayload::CommandWithSeed(EngineCommand::StartHand { .. })
+        )));
+
+        // Append one more billing tick AFTER snapshot, then recover using cipher
+        assert!(block_on(session.record_billing_tick(1, 2_500)).unwrap());
+        let recovered =
+            assert_crash_recovery_equals(session.state(), &store, TableId(42), 1_000, 2_500, Some(&cipher));
+        assert!(recovered.applied_billing_ticks.contains(&0));
+        assert!(recovered.applied_billing_ticks.contains(&1));
+        assert_eq!(recovered.applied_billing_ticks.len(), 2);
+        assert!(recovered.applied_ledger_grants.contains(&TransferId(700)));
+
+        // Tampered ciphertext must be rejected by HMAC
+        let mut tampered_bundle = block_on(store.load_recovery_stream(TableId(42))).unwrap();
+        let last = tampered_bundle
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .data
+            .last_mut()
+            .unwrap();
+        *last ^= 0xFF;
+        assert!(matches!(
+            rehydrate_encrypted(&tampered_bundle, 4_000, &cipher),
+            Err(WalError::Encryption(_))
+        ));
+    }
+
+    #[test]
+    fn fault_injection_and_compression_crc_guards() {
+        let store = FaultInjectingWalStore::new();
+        let mut session =
+            setup_two_player_session(store.clone(), false, SnapshotPolicy::default());
+
+        // FailNextSnapshot leaves state intact
+        store.arm_fault(WalFault::FailNextSnapshot);
+        assert!(matches!(
+            block_on(session.save_snapshot(1_500, None)),
+            Err(WalError::FaultInjected(_))
+        ));
+
+        // FailAfterAppends(1): first succeeds, second fails
+        store.arm_fault(WalFault::FailAfterAppends(1));
+        block_on(session.apply_command(
+            EngineCommand::PauseTable {
+                reason: "break".into(),
+                now_ms: 1_600,
+            },
+            1_600,
+        ))
+        .unwrap();
+        assert!(matches!(
+            block_on(session.apply_command(EngineCommand::ResumeTable { now_ms: 1_700 }, 1_700)),
+            Err(WalError::FaultInjected(_))
+        ));
+
+        // Compression round-trip on repetitive data actually shrinks payload
+        let repetitive = vec![0xAA; 2048];
+        let compressed = compress_bytes(&repetitive);
+        assert!(compressed.len() < 128);
+        assert_eq!(decompress_bytes(&compressed).unwrap(), repetitive);
+
+        // Strict WAL frame decoder rejects truncated/corrupted frames when truncate_partial_tail=false
+        let entry = WalEntry {
+            table_id: TableId(1),
+            wal_seq: 1,
+            timestamp_ms: 100,
+            payload: WalPayload::BillingTick(5),
+        };
+        let frame = encode_wal_frame(&entry);
+        assert!(decode_wal_frames(&frame[..frame.len() - 3], false).is_err());
+        assert!(decode_wal_frames(&frame[..frame.len() - 3], true)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn plo4_bomb_pot_periodic_snapshot_and_session_recover_continuation() {
+        let store = FaultInjectingWalStore::new();
+        let plo_cfg = TableConfig {
+            variant: Variant::Plo4,
+            max_seats: 6,
+            small_blind: 50,
+            big_blind: 100,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 1_000,
+            max_buyin: 50_000,
+            action_clock_ms: Some(15_000),
+            timebank_initial_ms: 30_000,
+            timebank_replenish_hands: 5,
+            disconnect_grace_ms: 25_000,
+            allow_utg_straddle: true,
+            allow_mississippi_straddle: true,
+            allow_run_it_twice: true,
+            bomb_pot_rule: Some(poker_core::BombPotRule::EveryNHands {
+                n: 2,
+                ante: 200,
+                double_board: true,
+            }),
+            allow_rabbit_hunt: true,
+        };
+
+        let policy = SnapshotPolicy {
+            every_n_hands: 2,
+            interval_ms: 300_000,
+        };
+
+        let mut session = block_on(async {
+            let mut s = WalTableSession::create(
+                store.clone(),
+                TableId(99),
+                None,
+                plo_cfg,
+                1_000,
+                policy,
+            )
+            .await
+            .unwrap();
+            for (seat, uid, name) in [(0u8, 1u64, "A"), (1, 2, "B"), (2, 3, "C")] {
+                s.apply_command(
+                    EngineCommand::SeatPlayer {
+                        player_id: UserId(uid),
+                        display_name: name.into(),
+                        seat,
+                        buyin: 10_000,
+                        now_ms: 1_000 + u64::from(seat),
+                    },
+                    1_000 + u64::from(seat),
+                )
+                .await
+                .unwrap();
+            }
+            // Add a waitlisted player to test waitlist deadline shifting on recovery
+            s.apply_command(
+                EngineCommand::JoinWaitlist {
+                    player_id: UserId(4),
+                    display_name: "D".into(),
+                    now_ms: 1_100,
+                },
+                1_100,
+            )
+            .await
+            .unwrap();
+            s
+        });
+
+        // Hand 1: fast fold to complete hand 1
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0x11; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+            2_000,
+        ))
+        .unwrap();
+        while session.state().hand.is_some() {
+            let actor = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+            let pid = session.state().seats[actor as usize]
+                .as_ref()
+                .unwrap()
+                .player_id;
+            let tok = session.state().hand.as_ref().unwrap().turn_token;
+            block_on(session.apply_command(
+                EngineCommand::PlayerAction {
+                    player_id: pid,
+                    turn_token: tok,
+                    action: BetAction::Fold,
+                    now_ms: 2_100,
+                },
+                2_100,
+            ))
+            .unwrap();
+        }
+
+        // Hand 2: automatic Double-Board PLO4 Bomb Pot (every 2 hands) -> starts on Flop!
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0x22; 32],
+                force_bomb_pot: false,
+                now_ms: 3_000,
+            },
+            3_000,
+        ))
+        .unwrap();
+        assert!(session.state().hand.as_ref().unwrap().is_double_board);
+        assert!(session.state().hand.as_ref().unwrap().board_b.is_some());
+
+        // Arm partial tail crash after 1 more action, then recover full WalTableSession & continue playing!
+        store.arm_fault(WalFault::PartialTailAfterAppends {
+            remaining: 1,
+            keep_bytes: 5,
+        });
+        let a1 = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+        let p1 = session.state().seats[a1 as usize].as_ref().unwrap().player_id;
+        let t1 = session.state().hand.as_ref().unwrap().turn_token;
+        block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: p1,
+                turn_token: t1,
+                action: BetAction::Check,
+                now_ms: 3_100,
+            },
+            3_100,
+        ))
+        .unwrap();
+
+        let pre_crash_state = session.state().clone();
+        let a2 = pre_crash_state.hand.as_ref().unwrap().acting_seat.unwrap();
+        let p2 = pre_crash_state.seats[a2 as usize].as_ref().unwrap().player_id;
+        let t2 = pre_crash_state.hand.as_ref().unwrap().turn_token;
+        let err = block_on(session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: p2,
+                turn_token: t2,
+                action: BetAction::Check,
+                now_ms: 3_200,
+            },
+            3_200,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, WalError::FaultInjected(_)));
+
+        // Recover live WalTableSession on standby node 2_500ms later and continue the hand!
+        let (mut recovered_session, downtime_ms) = block_on(WalTableSession::recover(
+            store.clone(),
+            TableId(99),
+            3_100 + 2_500,
+            policy,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(downtime_ms, 2_500);
+
+        let mut expected = pre_crash_state;
+        expected.shift_deadlines(2_500);
+        assert_eq!(recovered_session.state(), &expected);
+
+        // Continue applying p2's Check on the recovered standby session cleanly!
+        block_on(recovered_session.apply_command(
+            EngineCommand::PlayerAction {
+                player_id: p2,
+                turn_token: t2,
+                action: BetAction::Check,
+                now_ms: 5_700,
+            },
+            5_700,
+        ))
+        .unwrap();
+        assert_recovered_conservation(recovered_session.state()).unwrap();
+    }
+}

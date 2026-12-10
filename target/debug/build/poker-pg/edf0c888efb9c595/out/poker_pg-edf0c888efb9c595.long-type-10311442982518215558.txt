@@ -1,0 +1,1 @@
+fn(poker_auth::UserId) -> poker_clubs::ClubError {poker_clubs::ClubError::NotAMember}
