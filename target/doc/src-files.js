@@ -1,2 +1,0 @@
-createSrcSidebar('[["poker_auth",["",[],["account.rs","compliance.rs","crypto.rs","deep_link.rs","jwt.rs","lib.rs","moderation.rs","otp.rs","providers.rs","service.rs","types.rs"]]],["poker_clubs",["",[],["guardrails.rs","invite.rs","lib.rs","lobby.rs","rbac.rs","service.rs","types.rs"]]],["poker_wal",["",[],["codec.rs","crypto.rs","lib.rs","recovery.rs","store.rs","types.rs"]]]]');
-//{"start":19,"fragment_lengths":[162,108,92]}

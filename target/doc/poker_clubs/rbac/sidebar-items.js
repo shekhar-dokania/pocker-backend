@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"enum":["ClubRole","FloorPermission","MembershipStatus"],"fn":["check_floor_permission"],"struct":["ClubMemberBanned","ClubMemberProfile","ClubMembership","ManagerPermissions"]};

@@ -86,6 +86,31 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "history",
                     include_str!("../../../migrations/0005_history.sql"),
                 ),
+                (
+                    6,
+                    "history_hand_number",
+                    include_str!("../../../migrations/0006_history_hand_number.sql"),
+                ),
+                (
+                    7,
+                    "active_tables",
+                    include_str!("../../../migrations/0007_active_tables.sql"),
+                ),
+                (
+                    8,
+                    "table_ledger",
+                    include_str!("../../../migrations/0008_table_ledger.sql"),
+                ),
+                (
+                    9,
+                    "wal",
+                    include_str!("../../../migrations/0009_wal.sql"),
+                ),
+                (
+                    10,
+                    "user_avatars",
+                    include_str!("../../../migrations/0010_user_avatars.sql"),
+                ),
             ];
             Ok(files
                 .iter()

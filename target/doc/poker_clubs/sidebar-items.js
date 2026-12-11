@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"enum":["BombPotRule","Variant"],"mod":["guardrails","invite","lobby","rbac","service","types"],"struct":["ClubId","MockClock","SystemClock","TableConfig","TableId","Timestamp","UserId"],"trait":["Clock"],"type":["BoxFuture"]};

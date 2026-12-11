@@ -253,6 +253,7 @@ message SeatView {
   SignalQuality signal = 9;
   uint32 timebank_remaining_ms = 10;
   bool is_straddling = 11;
+  string avatar_id = 12;
 }
 
 // Incremental redacted table state update for low-bandwidth delta sync.
@@ -317,6 +318,7 @@ message BoardPotAward {
   uint64 amount_each = 4;
   optional uint32 odd_chip_seat = 5;
   string hand_description = 6;
+  bytes winning_cards = 7;
 }
 
 // Revealed hole cards for a seat at showdown or voluntary show.

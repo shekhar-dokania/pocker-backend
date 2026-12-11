@@ -1562,6 +1562,8 @@ pub struct SeatView {
     pub timebank_remaining_ms: u32,
     /// Whether this seat posted a live straddle this hand.
     pub is_straddling: bool,
+    /// Optional preset avatar identifier (e.g. "shark"). Empty falls back to initials.
+    pub avatar_id: String,
 }
 
 impl ProtoMessage for SeatView {
@@ -1577,6 +1579,7 @@ impl ProtoMessage for SeatView {
         encode_enum_field(buf, 9, self.signal as i32);
         encode_u32_field(buf, 10, self.timebank_remaining_ms);
         encode_bool_field(buf, 11, self.is_straddling);
+        encode_string_field(buf, 12, &self.avatar_id);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1632,6 +1635,11 @@ impl ProtoMessage for SeatView {
             11 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.is_straddling = r.read_bool()?;
+                Ok(true)
+            }
+            12 => {
+                expect_wire_type(wt, WireType::LengthDelimited)?;
+                self.avatar_id = r.read_string()?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -2033,6 +2041,8 @@ pub struct BoardPotAward {
     pub odd_chip_seat: Option<u32>,
     /// Human-readable hand evaluation summary (e.g. `"Full House, Aces full of Tens"`).
     pub hand_description: String,
+    /// Best-5 card IDs forming the winning hand on this board (empty if won without showdown).
+    pub winning_cards: Vec<u8>,
 }
 
 impl ProtoMessage for BoardPotAward {
@@ -2043,6 +2053,7 @@ impl ProtoMessage for BoardPotAward {
         encode_u64_field(buf, 4, self.amount_each);
         encode_opt_u32_field(buf, 5, self.odd_chip_seat);
         encode_string_field(buf, 6, &self.hand_description);
+        encode_bytes_field(buf, 7, &self.winning_cards);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -2074,6 +2085,11 @@ impl ProtoMessage for BoardPotAward {
             6 => {
                 expect_wire_type(wt, WireType::LengthDelimited)?;
                 self.hand_description = r.read_string()?;
+                Ok(true)
+            }
+            7 => {
+                expect_wire_type(wt, WireType::LengthDelimited)?;
+                self.winning_cards = r.read_bytes()?.to_vec();
                 Ok(true)
             }
             _ => Ok(false),

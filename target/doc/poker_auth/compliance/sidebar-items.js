@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"constant":["GRIEVANCE_ACK_SLA_SECS","GRIEVANCE_RESOLUTION_SLA_SECS"],"enum":["GrievanceCategory","GrievanceSlaStatus"],"struct":["GrievanceOfficerContact","GrievanceRegistry","GrievanceTicket","GrievanceTicketId","PlayTimeReminderConfig","PlayTimeReminderStatus","SessionPlayTracker","SubmitGrievanceRequest"]};

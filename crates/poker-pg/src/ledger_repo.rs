@@ -11,6 +11,42 @@ use poker_ledger::{
 };
 use sqlx::{PgPool, Row};
 
+/// Summary of a club settlement cycle (`Active` or `Archived`).
+#[derive(Clone, Debug)]
+pub struct ClubLedgerCycleSummary {
+    /// Monotonic cycle / period number for this club (`1, 2, 3...`).
+    pub period_id: u64,
+    /// `"Active"` or `"Archived"`.
+    pub status: String,
+    /// Cycle start timestamp in milliseconds.
+    pub opened_at_ms: u64,
+    /// Cycle close timestamp in milliseconds (`None` for active cycle).
+    pub closed_at_ms: Option<u64>,
+    /// Number of recorded player sessions in this cycle.
+    pub session_count: i64,
+}
+
+/// Per-table reconciliation summary for tables contributing sessions to a club settlement cycle.
+#[derive(Clone, Debug)]
+pub struct ClubCycleTableEntry {
+    /// Table ID.
+    pub table_id: u64,
+    /// Table name (from `active_tables` or fallback `"Table #<id>"`).
+    pub table_name: String,
+    /// Table lifecycle status (`"Active"` or `"Terminated"`).
+    pub status: String,
+    /// Distinct players with settled sessions on this table in this cycle.
+    pub player_count: i64,
+    /// Total sessions recorded on this table in this cycle.
+    pub session_count: i64,
+    /// Total buy-ins settled on this table in this cycle.
+    pub total_buy_in: u64,
+    /// Total cash-outs settled on this table in this cycle.
+    pub total_cash_out: u64,
+    /// Most recent session close timestamp in ms.
+    pub last_activity_ms: u64,
+}
+
 /// PostgreSQL-backed zero-fiat Club & Session virtual chip ledger repository.
 pub struct PgLedgerRepo {
     pool: PgPool,
@@ -91,8 +127,38 @@ impl PgLedgerRepo {
             .fetch_optional(&self.pool)
             .await,
         }
-        .map_err(|_| LedgerError::NotFound)?
-        .ok_or(LedgerError::NotFound)?;
+        .map_err(|_| LedgerError::NotFound)?;
+
+        let Some(row) = row else {
+            if period_id.is_none() {
+                let club_row = sqlx::query("SELECT created_at_secs FROM clubs WHERE club_id = $1")
+                    .bind(club_id.0 as i64)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|_| LedgerError::NotFound)?;
+                if let Some(c_row) = club_row {
+                    let opened_at_ms = c_row
+                        .try_get::<i64, _>("created_at_secs")
+                        .map(|s| (s as u64).saturating_mul(1_000))
+                        .unwrap_or(0);
+                    return Ok(ClubPeriodLedger {
+                        period: LedgerPeriod {
+                            period_id: PeriodId::new(1),
+                            club_id,
+                            status: PeriodStatus::Active,
+                            opened_at: opened_at_ms,
+                            closed_at: None,
+                            retain_until: None,
+                        },
+                        member_summaries: Vec::new(),
+                        sessions: Vec::new(),
+                        manual_adjustments: Vec::new(),
+                        stack_adjustments: Vec::new(),
+                    });
+                }
+            }
+            return Err(LedgerError::NotFound);
+        };
 
         let pid = PeriodId::new(
             row.try_get::<i64, _>("period_id")
@@ -309,6 +375,159 @@ impl PgLedgerRepo {
             manual_adjustments,
             stack_adjustments,
         })
+    }
+
+    /// List all settlement cycles (active + archived) for `club_id`, newest first.
+    pub async fn list_club_cycles(
+        &self,
+        club_id: ClubId,
+    ) -> Result<Vec<ClubLedgerCycleSummary>, String> {
+        let rows = sqlx::query(
+            "SELECT p.period_id, p.status, p.opened_at_ms, p.closed_at_ms,
+                    (SELECT COUNT(*) FROM session_chip_records s
+                      WHERE s.club_id = p.club_id AND s.period_id = p.period_id) AS session_count
+             FROM ledger_periods p
+             WHERE p.club_id = $1
+             ORDER BY p.period_id DESC",
+        )
+        .bind(club_id.0 as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list_club_cycles: {e}"))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let pid: i64 = row.try_get("period_id").map_err(|e| format!("{e}"))?;
+            let status: String = row.try_get("status").map_err(|e| format!("{e}"))?;
+            let opened_at_ms: i64 = row.try_get("opened_at_ms").map_err(|e| format!("{e}"))?;
+            let closed_at_ms: Option<i64> = row.try_get("closed_at_ms").ok().flatten();
+            let session_count: i64 = row.try_get("session_count").unwrap_or(0);
+            out.push(ClubLedgerCycleSummary {
+                period_id: pid as u64,
+                status,
+                opened_at_ms: opened_at_ms.max(0) as u64,
+                closed_at_ms: closed_at_ms.map(|v| v.max(0) as u64),
+                session_count,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Archive the current active settlement cycle for `club_id` and immediately open a fresh one.
+    /// Returns `(archived_period_id, new_active_period_id)`.
+    pub async fn close_and_start_new_cycle(
+        &self,
+        club_id: ClubId,
+        now_ms: u64,
+    ) -> Result<(u64, u64), String> {
+        const RETENTION_90_DAYS_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("pg begin cycle close: {e}"))?;
+
+        let active_pid = Self::ensure_active_period(&mut tx, club_id, now_ms)
+            .await
+            .map_err(|e| format!("ensure active cycle: {e:?}"))?;
+
+        let retain_until_ms = now_ms.saturating_add(RETENTION_90_DAYS_MS);
+        sqlx::query(
+            "UPDATE ledger_periods
+             SET status = 'Archived', closed_at_ms = $3, retain_until_ms = $4
+             WHERE club_id = $1 AND period_id = $2",
+        )
+        .bind(club_id.0 as i64)
+        .bind(active_pid.0 as i64)
+        .bind(now_ms as i64)
+        .bind(retain_until_ms as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("pg archive cycle: {e}"))?;
+
+        let next_pid = active_pid.0.saturating_add(1);
+        sqlx::query(
+            "INSERT INTO ledger_periods (period_id, club_id, status, opened_at_ms)
+             VALUES ($1, $2, 'Active', $3)",
+        )
+        .bind(next_pid as i64)
+        .bind(club_id.0 as i64)
+        .bind(now_ms as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("pg open next cycle: {e}"))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| format!("pg commit cycle close: {e}"))?;
+
+        Ok((active_pid.0, next_pid))
+    }
+
+    /// List all tables that contributed sessions to `club_id`'s specified (or active) cycle.
+    pub async fn list_cycle_tables(
+        &self,
+        club_id: ClubId,
+        period_id: Option<PeriodId>,
+    ) -> Result<Vec<ClubCycleTableEntry>, String> {
+        let resolved_pid: Option<i64> = match period_id {
+            Some(pid) => Some(pid.0 as i64),
+            None => sqlx::query_scalar(
+                "SELECT period_id FROM ledger_periods WHERE club_id = $1 AND status = 'Active'",
+            )
+            .bind(club_id.0 as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("pg resolve active period: {e}"))?,
+        };
+
+        let Some(pid) = resolved_pid else {
+            return Ok(Vec::new());
+        };
+
+        let rows = sqlx::query(
+            "SELECT s.table_id,
+                    COALESCE(t.table_name, 'Table #' || s.table_id::text) AS table_name,
+                    COALESCE(t.status, 'Terminated') AS status,
+                    COUNT(DISTINCT s.user_id) AS player_count,
+                    COUNT(*) AS session_count,
+                    COALESCE(SUM(s.chips_in), 0)::BIGINT AS total_buy_in,
+                    COALESCE(SUM(s.chips_out), 0)::BIGINT AS total_cash_out,
+                    COALESCE(MAX(s.closed_at_ms), 0)::BIGINT AS last_activity_ms
+             FROM session_chip_records s
+             LEFT JOIN active_tables t ON t.table_id = s.table_id
+             WHERE s.club_id = $1 AND s.period_id = $2
+             GROUP BY s.table_id, t.table_name, t.status
+             ORDER BY last_activity_ms DESC",
+        )
+        .bind(club_id.0 as i64)
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list_cycle_tables: {e}"))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let tid: i64 = row.try_get("table_id").map_err(|e| format!("{e}"))?;
+            let table_name: String = row.try_get("table_name").unwrap_or_else(|_| format!("Table #{tid}"));
+            let status: String = row.try_get("status").unwrap_or_else(|_| "Terminated".to_owned());
+            let player_count: i64 = row.try_get("player_count").unwrap_or(0);
+            let session_count: i64 = row.try_get("session_count").unwrap_or(0);
+            let total_buy_in: i64 = row.try_get("total_buy_in").unwrap_or(0);
+            let total_cash_out: i64 = row.try_get("total_cash_out").unwrap_or(0);
+            let last_activity_ms: i64 = row.try_get("last_activity_ms").unwrap_or(0);
+            out.push(ClubCycleTableEntry {
+                table_id: tid as u64,
+                table_name,
+                status,
+                player_count,
+                session_count,
+                total_buy_in: total_buy_in.max(0) as u64,
+                total_cash_out: total_cash_out.max(0) as u64,
+                last_activity_ms: last_activity_ms.max(0) as u64,
+            });
+        }
+        Ok(out)
     }
 }
 

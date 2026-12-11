@@ -4,13 +4,74 @@ use std::sync::Arc;
 
 use poker_auth::{AuthPort, BoxFuture, ClubId, Timestamp, UserId};
 use poker_clubs::{
-    check_floor_permission, ClubError, ClubGuardrails, ClubLaunchPermit, ClubMemberProfile,
-    ClubMembership, ClubPort, ClubRole, FloorPermission, ManagerPermissions, MembershipStatus,
+    check_floor_permission, generate_club_code, normalize_club_code, ClubError, ClubGuardrails,
+    ClubLaunchPermit, ClubMemberProfile, ClubMembership, ClubPort, ClubRole, FloorPermission,
+    ManagerPermissions, MembershipStatus,
 };
 use poker_core::TableConfig;
 use sqlx::{PgPool, Row};
 
 use crate::codec::{ClubGuardrailsDto, ManagerPermissionsDto};
+
+/// Summary of a club membership returned by [`PgClubRepo::list_user_clubs`] and join flows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserClubSummary {
+    /// Club identifier.
+    pub club_id: ClubId,
+    /// Club display name.
+    pub name: String,
+    /// Club owner's user ID.
+    pub owner_id: UserId,
+    /// User's role in the club (`"Owner"`, `"Manager"`, or `"Member"`).
+    pub role: String,
+    /// User's club nickname.
+    pub nickname: String,
+    /// Membership status (`"Active"` or `"Pending"`).
+    pub status: String,
+}
+
+/// Member or pending applicant entry returned by [`PgClubRepo::list_club_members`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClubMemberEntry {
+    /// Member user ID.
+    pub user_id: UserId,
+    /// Club nickname.
+    pub nickname: String,
+    /// Role (`"Owner"`, `"Manager"`, or `"Member"`).
+    pub role: String,
+    /// Status (`"Active"` or `"Pending"`).
+    pub status: String,
+    /// Unix timestamp in seconds when the member joined or requested to join.
+    pub joined_at_secs: u64,
+}
+
+/// Active invite link / 8-character club code summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClubInviteSummary {
+    /// Invite record identifier.
+    pub invite_id: u64,
+    /// Target club identifier.
+    pub club_id: ClubId,
+    /// 8-character uppercase invite code.
+    pub club_code: String,
+    /// Number of redemptions recorded.
+    pub uses_count: u32,
+    /// Whether revoked.
+    pub revoked: bool,
+    /// Creation timestamp in seconds.
+    pub created_at_secs: u64,
+}
+
+/// Public preview metadata for an invite code landing page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClubInvitePreview {
+    /// Target club identifier.
+    pub club_id: ClubId,
+    /// Club display name.
+    pub club_name: String,
+    /// Normalized 8-character invite code.
+    pub club_code: String,
+}
 
 /// PostgreSQL-backed private Club governance and RBAC repository.
 pub struct PgClubRepo {
@@ -29,7 +90,7 @@ impl PgClubRepo {
         }
     }
 
-    /// Create a new invite-only Club with `owner_id` as `Owner`.
+    /// Create a new invite-only Club with `owner_id` as `Owner` and an initial Active ledger period.
     pub async fn create_club(
         &self,
         club_id: ClubId,
@@ -38,6 +99,24 @@ impl PgClubRepo {
         owner_nickname: &str,
         now_secs: Timestamp,
     ) -> Result<(), ClubError> {
+        if club_id.0 == 0 || club_id.0 > i64::MAX as u64 {
+            return Err(ClubError::InvalidOperation(
+                "club_id must be between 1 and i64::MAX".to_owned(),
+            ));
+        }
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.len() > 64 {
+            return Err(ClubError::InvalidOperation(
+                "club name must be 1..=64 characters".to_owned(),
+            ));
+        }
+        let trimmed_nick = owner_nickname.trim();
+        if trimmed_nick.is_empty() || trimmed_nick.len() > 32 {
+            return Err(ClubError::InvalidOperation(
+                "owner_nickname must be 1..=32 characters".to_owned(),
+            ));
+        }
+
         let guardrails = ClubGuardrails::default();
         let guardrails_val = serde_json::to_value(ClubGuardrailsDto::from(&guardrails))
             .map_err(|e| ClubError::InvalidOperation(format!("serialize guardrails: {e}")))?;
@@ -53,13 +132,23 @@ impl PgClubRepo {
              VALUES ($1, $2, $3, FALSE, $4, $5)",
         )
         .bind(club_id.0 as i64)
-        .bind(name)
+        .bind(trimmed_name)
         .bind(owner_id.0 as i64)
         .bind(guardrails_val)
         .bind(now_secs.as_secs() as i64)
         .execute(&mut *tx)
         .await
-        .map_err(|e| ClubError::InvalidOperation(format!("pg insert club: {e}")))?;
+        .map_err(|e| {
+            if let sqlx::Error::Database(db_err) = &e {
+                if db_err.code().as_deref() == Some("23505") {
+                    return ClubError::InvalidOperation(format!(
+                        "conflict: club_id {} already exists",
+                        club_id.0
+                    ));
+                }
+            }
+            ClubError::InvalidOperation(format!("pg insert club: {e}"))
+        })?;
 
         sqlx::query(
             "INSERT INTO club_memberships
@@ -68,15 +157,589 @@ impl PgClubRepo {
         )
         .bind(club_id.0 as i64)
         .bind(owner_id.0 as i64)
-        .bind(owner_nickname)
+        .bind(trimmed_nick)
         .bind(now_secs.as_secs() as i64)
         .execute(&mut *tx)
         .await
         .map_err(|e| ClubError::InvalidOperation(format!("pg insert owner membership: {e}")))?;
 
+        let opened_at_ms = (now_secs.as_secs() as i64).saturating_mul(1_000);
+        sqlx::query(
+            "INSERT INTO ledger_periods (period_id, club_id, status, opened_at_ms)
+             VALUES (1, $1, 'Active', $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(club_id.0 as i64)
+        .bind(opened_at_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg insert initial ledger period: {e}")))?;
+
         tx.commit()
             .await
             .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+        Ok(())
+    }
+
+    /// List all clubs where `user_id` holds an `Active` or `Pending` membership.
+    pub async fn list_user_clubs(&self, user_id: UserId) -> Result<Vec<UserClubSummary>, ClubError> {
+        let rows = sqlx::query(
+            "SELECT c.club_id, c.name, c.owner_id, m.role, m.club_nickname, m.status
+             FROM club_memberships m
+             INNER JOIN clubs c ON c.club_id = m.club_id
+             WHERE m.user_id = $1 AND m.status IN ('Active', 'Pending')
+             ORDER BY CASE WHEN m.status = 'Active' THEN 0 ELSE 1 END, c.club_id ASC",
+        )
+        .bind(user_id.0 as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg list user clubs: {e}")))?;
+
+        let mut clubs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let cid = row
+                .try_get::<i64, _>("club_id")
+                .map_err(|e| ClubError::InvalidOperation(format!("club_id col: {e}")))?
+                as u64;
+            let name: String = row
+                .try_get("name")
+                .map_err(|e| ClubError::InvalidOperation(format!("name col: {e}")))?;
+            let owner_id = row
+                .try_get::<i64, _>("owner_id")
+                .map_err(|e| ClubError::InvalidOperation(format!("owner_id col: {e}")))?
+                as u64;
+            let role: String = row
+                .try_get("role")
+                .map_err(|e| ClubError::InvalidOperation(format!("role col: {e}")))?;
+            let nickname: String = row
+                .try_get("club_nickname")
+                .map_err(|e| ClubError::InvalidOperation(format!("club_nickname col: {e}")))?;
+            let status: String = row
+                .try_get("status")
+                .map_err(|e| ClubError::InvalidOperation(format!("status col: {e}")))?;
+            clubs.push(UserClubSummary {
+                club_id: ClubId(cid),
+                name,
+                owner_id: UserId(owner_id),
+                role,
+                nickname,
+                status,
+            });
+        }
+        Ok(clubs)
+    }
+
+    /// Request to join an existing club by `club_id`.
+    ///
+    /// Creates a `Pending` membership awaiting Owner/Manager approval (preserving existing `Active`
+    /// memberships and rejecting `Banned` users).
+    pub async fn join_club(
+        &self,
+        club_id: ClubId,
+        user_id: UserId,
+        nickname: Option<&str>,
+        now_secs: Timestamp,
+    ) -> Result<UserClubSummary, ClubError> {
+        if club_id.0 == 0 || club_id.0 > i64::MAX as u64 {
+            return Err(ClubError::ClubNotFound(club_id));
+        }
+
+        let requested_nick = match nickname {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.len() > 32 {
+                    return Err(ClubError::InvalidOperation(
+                        "nickname must be 1..=32 characters".to_owned(),
+                    ));
+                }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            }
+            None => None,
+        };
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
+
+        let club_row = sqlx::query("SELECT name, owner_id FROM clubs WHERE club_id = $1")
+            .bind(club_id.0 as i64)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club: {e}")))?
+            .ok_or(ClubError::ClubNotFound(club_id))?;
+
+        let club_name: String = club_row
+            .try_get("name")
+            .map_err(|e| ClubError::InvalidOperation(format!("name col: {e}")))?;
+        let owner_id = UserId(
+            club_row
+                .try_get::<i64, _>("owner_id")
+                .map_err(|e| ClubError::InvalidOperation(format!("owner_id col: {e}")))?
+                as u64,
+        );
+
+        let existing = sqlx::query(
+            "SELECT role, club_nickname, status
+             FROM club_memberships
+             WHERE club_id = $1 AND user_id = $2
+             FOR UPDATE",
+        )
+        .bind(club_id.0 as i64)
+        .bind(user_id.0 as i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg fetch membership: {e}")))?;
+
+        if let Some(row) = existing {
+            let role: String = row
+                .try_get("role")
+                .map_err(|e| ClubError::InvalidOperation(format!("role col: {e}")))?;
+            let existing_nick: String = row
+                .try_get("club_nickname")
+                .map_err(|e| ClubError::InvalidOperation(format!("nick col: {e}")))?;
+            let status: String = row
+                .try_get("status")
+                .map_err(|e| ClubError::InvalidOperation(format!("status col: {e}")))?;
+
+            if status == "Banned" {
+                return Err(ClubError::MemberBanned(user_id));
+            }
+            if status == "Active" {
+                tx.commit()
+                    .await
+                    .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+                return Ok(UserClubSummary {
+                    club_id,
+                    name: club_name,
+                    owner_id,
+                    role,
+                    nickname: existing_nick,
+                    status: "Active".to_owned(),
+                });
+            }
+
+            let resolved_nick = requested_nick.unwrap_or(existing_nick);
+            sqlx::query(
+                "UPDATE club_memberships
+                 SET club_nickname = $3
+                 WHERE club_id = $1 AND user_id = $2",
+            )
+            .bind(club_id.0 as i64)
+            .bind(user_id.0 as i64)
+            .bind(&resolved_nick)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg update pending membership: {e}")))?;
+
+            tx.commit()
+                .await
+                .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+            return Ok(UserClubSummary {
+                club_id,
+                name: club_name,
+                owner_id,
+                role,
+                nickname: resolved_nick,
+                status: "Pending".to_owned(),
+            });
+        }
+
+        let resolved_nick = match requested_nick {
+            Some(n) => n,
+            None => {
+                let db_name: Option<String> =
+                    sqlx::query_scalar("SELECT display_name FROM users WHERE user_id = $1")
+                        .bind(user_id.0 as i64)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| {
+                            ClubError::InvalidOperation(format!("pg fetch user display_name: {e}"))
+                        })?;
+                let candidate = db_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Player {}", user_id.0));
+                if candidate.len() > 32 {
+                    candidate.chars().take(32).collect()
+                } else {
+                    candidate
+                }
+            }
+        };
+
+        sqlx::query(
+            "INSERT INTO club_memberships
+             (club_id, user_id, role, club_nickname, nickname_locked, status, joined_at_secs)
+             VALUES ($1, $2, 'Member', $3, FALSE, 'Pending', $4)",
+        )
+        .bind(club_id.0 as i64)
+        .bind(user_id.0 as i64)
+        .bind(&resolved_nick)
+        .bind(now_secs.as_secs() as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg insert membership: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+
+        Ok(UserClubSummary {
+            club_id,
+            name: club_name,
+            owner_id,
+            role: "Member".to_owned(),
+            nickname: resolved_nick,
+            status: "Pending".to_owned(),
+        })
+    }
+
+    /// Permanently delete a club (Owner only). Cascades memberships, invites, templates, and ledger rows.
+    pub async fn delete_club(&self, club_id: ClubId, actor_id: UserId) -> Result<(), ClubError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
+
+        let row = sqlx::query("SELECT owner_id FROM clubs WHERE club_id = $1 FOR UPDATE")
+            .bind(club_id.0 as i64)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club: {e}")))?
+            .ok_or(ClubError::ClubNotFound(club_id))?;
+
+        let owner_id = UserId(
+            row.try_get::<i64, _>("owner_id")
+                .map_err(|e| ClubError::InvalidOperation(format!("owner_id col: {e}")))?
+                as u64,
+        );
+        if owner_id != actor_id {
+            return Err(ClubError::Unauthorized(
+                "only the club owner can delete a club".to_owned(),
+            ));
+        }
+
+        sqlx::query("DELETE FROM clubs WHERE club_id = $1")
+            .bind(club_id.0 as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg delete club: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+        Ok(())
+    }
+
+    /// Reuse an active `ApprovalQueue` invite code for `club_id` or generate a new 8-char code.
+    pub async fn create_or_get_active_invite(
+        &self,
+        club_id: ClubId,
+        actor_id: UserId,
+        now_secs: Timestamp,
+    ) -> Result<ClubInviteSummary, ClubError> {
+        let (membership, perms) = self.fetch_membership(club_id, actor_id).await?;
+        check_floor_permission(&membership, perms.as_ref(), FloorPermission::ManageMembers)?;
+
+        if let Some(row) = sqlx::query(
+            "SELECT invite_id, club_code, uses_count, revoked, created_at_secs
+             FROM club_invites
+             WHERE club_id = $1 AND revoked = FALSE AND approval_mode = 'ApprovalQueue'
+             ORDER BY invite_id DESC
+             LIMIT 1",
+        )
+        .bind(club_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg fetch invite: {e}")))?
+        {
+            return Ok(ClubInviteSummary {
+                invite_id: row
+                    .try_get::<i64, _>("invite_id")
+                    .map_err(|e| ClubError::InvalidOperation(format!("invite_id col: {e}")))?
+                    as u64,
+                club_id,
+                club_code: row
+                    .try_get("club_code")
+                    .map_err(|e| ClubError::InvalidOperation(format!("club_code col: {e}")))?,
+                uses_count: row
+                    .try_get::<i32, _>("uses_count")
+                    .map_err(|e| ClubError::InvalidOperation(format!("uses_count col: {e}")))?
+                    as u32,
+                revoked: row
+                    .try_get("revoked")
+                    .map_err(|e| ClubError::InvalidOperation(format!("revoked col: {e}")))?,
+                created_at_secs: row
+                    .try_get::<i64, _>("created_at_secs")
+                    .map_err(|e| ClubError::InvalidOperation(format!("created_at col: {e}")))?
+                    as u64,
+            });
+        }
+
+        for _ in 0..5 {
+            let code = generate_club_code();
+            let inserted = sqlx::query(
+                "INSERT INTO club_invites
+                 (club_id, club_code, approval_mode, uses_count, revoked, created_by_user_id, created_at_secs)
+                 VALUES ($1, $2, 'ApprovalQueue', 0, FALSE, $3, $4)
+                 RETURNING invite_id",
+            )
+            .bind(club_id.0 as i64)
+            .bind(&code)
+            .bind(actor_id.0 as i64)
+            .bind(now_secs.as_secs() as i64)
+            .fetch_one(&self.pool)
+            .await;
+
+            match inserted {
+                Ok(row) => {
+                    let invite_id = row
+                        .try_get::<i64, _>("invite_id")
+                        .map_err(|e| ClubError::InvalidOperation(format!("invite_id col: {e}")))?
+                        as u64;
+                    return Ok(ClubInviteSummary {
+                        invite_id,
+                        club_id,
+                        club_code: code,
+                        uses_count: 0,
+                        revoked: false,
+                        created_at_secs: now_secs.as_secs(),
+                    });
+                }
+                Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(ClubError::InvalidOperation(format!(
+                        "pg insert invite: {e}"
+                    )));
+                }
+            }
+        }
+        Err(ClubError::InvalidOperation(
+            "failed to allocate unique club invite code".to_owned(),
+        ))
+    }
+
+    /// Public preview lookup for an 8-character club invite code.
+    pub async fn get_invite_preview(&self, raw_code: &str) -> Result<ClubInvitePreview, ClubError> {
+        let code = normalize_club_code(raw_code)?;
+        let row = sqlx::query(
+            "SELECT i.club_id, c.name, i.club_code
+             FROM club_invites i
+             INNER JOIN clubs c ON c.club_id = i.club_id
+             WHERE i.club_code = $1 AND i.revoked = FALSE",
+        )
+        .bind(&code)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg fetch invite preview: {e}")))?
+        .ok_or(ClubError::InviteNotFound)?;
+
+        Ok(ClubInvitePreview {
+            club_id: ClubId(
+                row.try_get::<i64, _>("club_id")
+                    .map_err(|e| ClubError::InvalidOperation(format!("club_id col: {e}")))?
+                    as u64,
+            ),
+            club_name: row
+                .try_get("name")
+                .map_err(|e| ClubError::InvalidOperation(format!("name col: {e}")))?,
+            club_code: row
+                .try_get("club_code")
+                .map_err(|e| ClubError::InvalidOperation(format!("club_code col: {e}")))?,
+        })
+    }
+
+    /// Submit a `Pending` join request using an 8-character invite code.
+    pub async fn request_join_by_code(
+        &self,
+        raw_code: &str,
+        user_id: UserId,
+        nickname: Option<&str>,
+        now_secs: Timestamp,
+    ) -> Result<UserClubSummary, ClubError> {
+        let code = normalize_club_code(raw_code)?;
+        let row = sqlx::query(
+            "SELECT invite_id, club_id, expires_at_secs, max_uses, uses_count
+             FROM club_invites
+             WHERE club_code = $1 AND revoked = FALSE",
+        )
+        .bind(&code)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg fetch invite: {e}")))?
+        .ok_or(ClubError::InviteNotFound)?;
+
+        let invite_id: i64 = row
+            .try_get("invite_id")
+            .map_err(|e| ClubError::InvalidOperation(format!("invite_id col: {e}")))?;
+        let club_id = ClubId(
+            row.try_get::<i64, _>("club_id")
+                .map_err(|e| ClubError::InvalidOperation(format!("club_id col: {e}")))?
+                as u64,
+        );
+        let expires_at: Option<i64> = row
+            .try_get("expires_at_secs")
+            .map_err(|e| ClubError::InvalidOperation(format!("expires col: {e}")))?;
+        if let Some(exp) = expires_at {
+            if now_secs.as_secs() as i64 > exp {
+                return Err(ClubError::InviteExpired);
+            }
+        }
+        let max_uses: Option<i32> = row
+            .try_get("max_uses")
+            .map_err(|e| ClubError::InvalidOperation(format!("max_uses col: {e}")))?;
+        let uses_count: i32 = row
+            .try_get("uses_count")
+            .map_err(|e| ClubError::InvalidOperation(format!("uses_count col: {e}")))?;
+        if let Some(max) = max_uses {
+            if uses_count >= max {
+                return Err(ClubError::InviteExhausted);
+            }
+        }
+
+        let summary = self.join_club(club_id, user_id, nickname, now_secs).await?;
+        let _ = sqlx::query("UPDATE club_invites SET uses_count = uses_count + 1 WHERE invite_id = $1")
+            .bind(invite_id)
+            .execute(&self.pool)
+            .await;
+        Ok(summary)
+    }
+
+    /// List all `Active` members and `Pending` join requests for `club_id` (Owner or Manager).
+    pub async fn list_club_members(
+        &self,
+        club_id: ClubId,
+        actor_id: UserId,
+    ) -> Result<Vec<ClubMemberEntry>, ClubError> {
+        let (membership, perms) = self.fetch_membership(club_id, actor_id).await?;
+        check_floor_permission(&membership, perms.as_ref(), FloorPermission::ManageMembers)?;
+
+        let rows = sqlx::query(
+            "SELECT user_id, club_nickname, role, status, joined_at_secs
+             FROM club_memberships
+             WHERE club_id = $1 AND status IN ('Active', 'Pending')
+             ORDER BY
+               CASE status WHEN 'Pending' THEN 0 ELSE 1 END,
+               CASE role WHEN 'Owner' THEN 0 WHEN 'Manager' THEN 1 ELSE 2 END,
+               joined_at_secs ASC",
+        )
+        .bind(club_id.0 as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg list club members: {e}")))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ClubMemberEntry {
+                user_id: UserId(
+                    row.try_get::<i64, _>("user_id")
+                        .map_err(|e| ClubError::InvalidOperation(format!("user_id col: {e}")))?
+                        as u64,
+                ),
+                nickname: row
+                    .try_get("club_nickname")
+                    .map_err(|e| ClubError::InvalidOperation(format!("nick col: {e}")))?,
+                role: row
+                    .try_get("role")
+                    .map_err(|e| ClubError::InvalidOperation(format!("role col: {e}")))?,
+                status: row
+                    .try_get("status")
+                    .map_err(|e| ClubError::InvalidOperation(format!("status col: {e}")))?,
+                joined_at_secs: row
+                    .try_get::<i64, _>("joined_at_secs")
+                    .map_err(|e| ClubError::InvalidOperation(format!("joined col: {e}")))?
+                    as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Approve (`Pending` -> `Active`) or reject (delete `Pending` row) a club join request.
+    pub async fn decide_join_request(
+        &self,
+        club_id: ClubId,
+        actor_id: UserId,
+        target_user_id: UserId,
+        approve: bool,
+    ) -> Result<(), ClubError> {
+        let (membership, perms) = self.fetch_membership(club_id, actor_id).await?;
+        check_floor_permission(&membership, perms.as_ref(), FloorPermission::ManageMembers)?;
+
+        let affected = if approve {
+            sqlx::query(
+                "UPDATE club_memberships
+                 SET status = 'Active'
+                 WHERE club_id = $1 AND user_id = $2 AND status = 'Pending'",
+            )
+            .bind(club_id.0 as i64)
+            .bind(target_user_id.0 as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg approve request: {e}")))?
+            .rows_affected()
+        } else {
+            sqlx::query(
+                "DELETE FROM club_memberships
+                 WHERE club_id = $1 AND user_id = $2 AND status = 'Pending'",
+            )
+            .bind(club_id.0 as i64)
+            .bind(target_user_id.0 as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg reject request: {e}")))?
+            .rows_affected()
+        };
+
+        if affected == 0 {
+            return Err(ClubError::NotAMember(target_user_id));
+        }
+        Ok(())
+    }
+
+    /// Remove an active member from `club_id` (Owner or Manager with role hierarchy enforcement).
+    pub async fn remove_member(
+        &self,
+        club_id: ClubId,
+        actor_id: UserId,
+        target_user_id: UserId,
+    ) -> Result<(), ClubError> {
+        if actor_id == target_user_id {
+            return Err(ClubError::InvalidOperation(
+                "cannot remove yourself from the club".to_owned(),
+            ));
+        }
+        let (actor_m, actor_perms) = self.fetch_membership(club_id, actor_id).await?;
+        check_floor_permission(&actor_m, actor_perms.as_ref(), FloorPermission::ManageMembers)?;
+
+        let (target_m, _) = self.fetch_membership(club_id, target_user_id).await?;
+        if target_m.role == ClubRole::Owner {
+            return Err(ClubError::Unauthorized(
+                "cannot remove the club owner".to_owned(),
+            ));
+        }
+        if actor_m.role == ClubRole::Manager && target_m.role != ClubRole::Member {
+            return Err(ClubError::Unauthorized(
+                "managers can only remove regular members".to_owned(),
+            ));
+        }
+
+        sqlx::query("DELETE FROM club_memberships WHERE club_id = $1 AND user_id = $2")
+            .bind(club_id.0 as i64)
+            .bind(target_user_id.0 as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg remove member: {e}")))?;
         Ok(())
     }
 

@@ -297,6 +297,7 @@ mod tests {
                     signal: SignalQuality::Poor,
                     timebank_remaining_ms: 45_000,
                     is_straddling: false,
+                    avatar_id: "shark".into(),
                 },
                 SeatView {
                     seat: 1,
@@ -310,6 +311,7 @@ mod tests {
                     signal: SignalQuality::Good,
                     timebank_remaining_ms: 60_000,
                     is_straddling: true,
+                    avatar_id: String::new(),
                 },
             ],
             current_bet: 2_400,
@@ -386,6 +388,7 @@ mod tests {
                                 amount_each: 3_000,
                                 odd_chip_seat: Some(0),
                                 hand_description: "Full House, Aces full of Tens".into(),
+                                winning_cards: vec![12, 25, 38, 8, 21],
                             },
                             BoardPotAward {
                                 board_index: 1,
@@ -394,6 +397,7 @@ mod tests {
                                 amount_each: 6_000,
                                 odd_chip_seat: None,
                                 hand_description: "Nut Flush".into(),
+                                winning_cards: vec![0, 4, 7, 10, 12],
                             },
                         ],
                         revealed_hands: vec![RevealedHand {

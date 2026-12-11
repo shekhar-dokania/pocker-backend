@@ -780,7 +780,7 @@ fn rabbit_hunt_and_show_one_show_both_muck() {
     );
     assert_no_hole_card_leaks(&state);
 
-    // Rabbit hunt reveals 3-card flop strictly marked not_dealt: true
+    // Rabbit hunt reveals all remaining cards through the river (5 from preflop), marked not_dealt: true
     let evs = apply(
         &mut state,
         EngineCommand::RequestRabbitHunt {
@@ -794,7 +794,7 @@ fn rabbit_hunt_and_show_one_show_both_muck() {
         EngineEvent::RabbitHuntRevealed {
             cards,
             not_dealt: true
-        } if cards.len() == 3
+        } if cards.len() == 5
     )));
     // Second rabbit hunt request fails
     assert!(matches!(

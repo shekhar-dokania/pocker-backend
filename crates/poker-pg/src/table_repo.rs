@@ -1,0 +1,387 @@
+//! PostgreSQL persistence for active hosted tables so tables survive server restarts.
+
+use poker_billing::TableTier;
+use poker_core::{ClubId, TableConfig, TableId, UserId, Variant};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row};
+
+/// Persisted table record loaded on startup to restore live `TableActor` instances.
+#[derive(Clone, Debug)]
+pub struct PersistedTableRecord {
+    /// Numeric table ID.
+    pub table_id: TableId,
+    /// Table display name.
+    pub table_name: String,
+    /// Owning club ID (`None` for standalone tables).
+    pub club_id: Option<ClubId>,
+    /// Owner/host user ID.
+    pub owner_id: UserId,
+    /// Launching user ID.
+    pub launched_by: UserId,
+    /// Billing tier (`Standard` or `Pro`).
+    pub tier: TableTier,
+    /// Region identifier.
+    pub region: String,
+    /// Optional 6-char standalone room code.
+    pub room_code: Option<String>,
+    /// Table rules and configuration.
+    pub config: TableConfig,
+    /// Creation timestamp in milliseconds.
+    pub created_at_ms: u64,
+    /// Lifecycle status (`"Active"` or `"Terminated"`).
+    pub status: String,
+    /// Termination timestamp in milliseconds (if terminated).
+    pub terminated_at_ms: Option<u64>,
+}
+
+/// Durable per-table player session accounting record.
+#[derive(Clone, Debug)]
+pub struct TableLedgerSessionRecord {
+    /// Table ID.
+    pub table_id: TableId,
+    /// Optional club ID (`None` for standalone tables).
+    pub club_id: Option<ClubId>,
+    /// Player user ID.
+    pub user_id: UserId,
+    /// Player display name at session close (or from `users` table).
+    pub display_name: String,
+    /// Total chips bought in during this sit-down session.
+    pub chips_in: u64,
+    /// Total chips cashed out at stand-up or table termination.
+    pub chips_out: u64,
+    /// Net delta (`chips_out - chips_in`).
+    pub net_delta: i64,
+    /// Number of hands played during this session.
+    pub hands_played: u32,
+    /// Session close timestamp in milliseconds.
+    pub closed_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TableConfigDto {
+    variant: String,
+    max_seats: u8,
+    small_blind: u64,
+    big_blind: u64,
+    ante: u64,
+    big_blind_ante: bool,
+    min_buyin: u64,
+    max_buyin: u64,
+    action_clock_ms: Option<u64>,
+    timebank_initial_ms: u64,
+    timebank_replenish_hands: u32,
+    disconnect_grace_ms: u64,
+    allow_utg_straddle: bool,
+    allow_mississippi_straddle: bool,
+    allow_run_it_twice: bool,
+    allow_rabbit_hunt: bool,
+}
+
+impl From<&TableConfig> for TableConfigDto {
+    fn from(c: &TableConfig) -> Self {
+        Self {
+            variant: match c.variant {
+                Variant::Plo4 => "Plo4".to_owned(),
+                Variant::Nlh => "Nlh".to_owned(),
+            },
+            max_seats: c.max_seats,
+            small_blind: c.small_blind,
+            big_blind: c.big_blind,
+            ante: c.ante,
+            big_blind_ante: c.big_blind_ante,
+            min_buyin: c.min_buyin,
+            max_buyin: c.max_buyin,
+            action_clock_ms: c.action_clock_ms,
+            timebank_initial_ms: c.timebank_initial_ms,
+            timebank_replenish_hands: c.timebank_replenish_hands,
+            disconnect_grace_ms: c.disconnect_grace_ms,
+            allow_utg_straddle: c.allow_utg_straddle,
+            allow_mississippi_straddle: c.allow_mississippi_straddle,
+            allow_run_it_twice: c.allow_run_it_twice,
+            allow_rabbit_hunt: c.allow_rabbit_hunt,
+        }
+    }
+}
+
+impl From<TableConfigDto> for TableConfig {
+    fn from(d: TableConfigDto) -> Self {
+        Self {
+            variant: if d.variant.eq_ignore_ascii_case("plo4") {
+                Variant::Plo4
+            } else {
+                Variant::Nlh
+            },
+            max_seats: d.max_seats,
+            small_blind: d.small_blind,
+            big_blind: d.big_blind,
+            ante: d.ante,
+            big_blind_ante: d.big_blind_ante,
+            min_buyin: d.min_buyin,
+            max_buyin: d.max_buyin,
+            action_clock_ms: d.action_clock_ms,
+            timebank_initial_ms: d.timebank_initial_ms,
+            timebank_replenish_hands: d.timebank_replenish_hands,
+            disconnect_grace_ms: d.disconnect_grace_ms,
+            allow_utg_straddle: d.allow_utg_straddle,
+            allow_mississippi_straddle: d.allow_mississippi_straddle,
+            allow_run_it_twice: d.allow_run_it_twice,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: d.allow_rabbit_hunt,
+        }
+    }
+}
+
+/// PostgreSQL repository for durable active table metadata.
+pub struct PgTableRepo {
+    pool: PgPool,
+}
+
+impl PgTableRepo {
+    /// Construct a new [`PgTableRepo`].
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Persist a newly launched table so it is restored automatically on server restart.
+    pub async fn save_table(&self, rec: &PersistedTableRecord) -> Result<(), String> {
+        let cfg_val = serde_json::to_value(TableConfigDto::from(&rec.config))
+            .map_err(|e| format!("serialize table config: {e}"))?;
+        let tier_str = match rec.tier {
+            TableTier::Pro => "Pro",
+            TableTier::Standard => "Standard",
+        };
+        sqlx::query(
+            "INSERT INTO active_tables
+             (table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (table_id) DO NOTHING",
+        )
+        .bind(rec.table_id.0 as i64)
+        .bind(&rec.table_name)
+        .bind(rec.club_id.map(|c| c.0 as i64))
+        .bind(rec.owner_id.0 as i64)
+        .bind(rec.launched_by.0 as i64)
+        .bind(tier_str)
+        .bind(&rec.region)
+        .bind(rec.room_code.as_deref())
+        .bind(cfg_val)
+        .bind(rec.created_at_ms as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg save active_table: {e}"))?;
+        Ok(())
+    }
+
+    /// List all persisted active tables ordered by creation time (used on server boot).
+    pub async fn list_tables(&self) -> Result<Vec<PersistedTableRecord>, String> {
+        let rows = sqlx::query(
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms
+             FROM active_tables
+             WHERE status = 'Active'
+             ORDER BY created_at_ms ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list active_tables: {e}"))?;
+
+        Self::decode_table_rows(rows)
+    }
+
+    /// List recently terminated tables ordered by termination time descending.
+    pub async fn list_terminated_tables(&self, limit: i64) -> Result<Vec<PersistedTableRecord>, String> {
+        let rows = sqlx::query(
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms
+             FROM active_tables
+             WHERE status = 'Terminated'
+             ORDER BY COALESCE(terminated_at_ms, created_at_ms) DESC
+             LIMIT $1",
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list terminated tables: {e}"))?;
+
+        Self::decode_table_rows(rows)
+    }
+
+    /// Fetch a single table record (active or terminated) by `table_id`.
+    pub async fn get_table_record(&self, table_id: TableId) -> Result<Option<PersistedTableRecord>, String> {
+        let row = sqlx::query(
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms
+             FROM active_tables
+             WHERE table_id = $1",
+        )
+        .bind(table_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("pg get active_table: {e}"))?;
+
+        match row {
+            Some(r) => Ok(Self::decode_table_rows(vec![r])?.into_iter().next()),
+            None => Ok(None),
+        }
+    }
+
+    fn decode_table_rows(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<PersistedTableRecord>, String> {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let tid: i64 = row.try_get("table_id").map_err(|e| format!("{e}"))?;
+            let table_name: String = row.try_get("table_name").map_err(|e| format!("{e}"))?;
+            let club_id: Option<i64> = row.try_get("club_id").map_err(|e| format!("{e}"))?;
+            let owner_id: i64 = row.try_get("owner_id").map_err(|e| format!("{e}"))?;
+            let launched_by: i64 = row.try_get("launched_by").map_err(|e| format!("{e}"))?;
+            let tier_str: String = row.try_get("tier").map_err(|e| format!("{e}"))?;
+            let region: String = row.try_get("region").map_err(|e| format!("{e}"))?;
+            let room_code: Option<String> = row.try_get("room_code").map_err(|e| format!("{e}"))?;
+            let cfg_val: serde_json::Value = row.try_get("config_json").map_err(|e| format!("{e}"))?;
+            let created_at_ms: i64 = row.try_get("created_at_ms").map_err(|e| format!("{e}"))?;
+            let status: String = row
+                .try_get("status")
+                .unwrap_or_else(|_| "Active".to_owned());
+            let terminated_at_ms: Option<i64> = row.try_get("terminated_at_ms").ok().flatten();
+
+            let cfg_dto: TableConfigDto =
+                serde_json::from_value(cfg_val).map_err(|e| format!("decode config_json: {e}"))?;
+            out.push(PersistedTableRecord {
+                table_id: TableId(tid as u64),
+                table_name,
+                club_id: club_id.map(|c| ClubId(c as u64)),
+                owner_id: UserId(owner_id as u64),
+                launched_by: UserId(launched_by as u64),
+                tier: if tier_str == "Pro" {
+                    TableTier::Pro
+                } else {
+                    TableTier::Standard
+                },
+                region,
+                room_code,
+                config: cfg_dto.into(),
+                created_at_ms: created_at_ms as u64,
+                status,
+                terminated_at_ms: terminated_at_ms.map(|v| v as u64),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Mark a table as `Terminated` so it is not restored on boot while keeping its ledger queryable.
+    pub async fn mark_table_terminated(
+        &self,
+        table_id: TableId,
+        terminated_at_ms: u64,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE active_tables SET status = 'Terminated', terminated_at_ms = $2 WHERE table_id = $1",
+        )
+        .bind(table_id.0 as i64)
+        .bind(terminated_at_ms as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg mark_table_terminated: {e}"))?;
+        Ok(())
+    }
+
+    /// Delete a terminated table row completely.
+    pub async fn delete_table(&self, table_id: TableId) -> Result<(), String> {
+        sqlx::query("DELETE FROM active_tables WHERE table_id = $1")
+            .bind(table_id.0 as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("pg delete active_table: {e}"))?;
+        Ok(())
+    }
+
+    /// Delete all persisted active tables belonging to `club_id`.
+    pub async fn delete_club_tables(&self, club_id: ClubId) -> Result<(), String> {
+        sqlx::query("DELETE FROM active_tables WHERE club_id = $1")
+            .bind(club_id.0 as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("pg delete club active_tables: {e}"))?;
+        Ok(())
+    }
+
+    /// Persist a closed player sit-down session for table-level ledger accounting.
+    pub async fn record_table_session(&self, rec: &TableLedgerSessionRecord) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO table_ledger_sessions
+             (table_id, club_id, user_id, display_name, chips_in, chips_out, net_delta, hands_played, closed_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(rec.table_id.0 as i64)
+        .bind(rec.club_id.map(|c| c.0 as i64))
+        .bind(rec.user_id.0 as i64)
+        .bind(&rec.display_name)
+        .bind(rec.chips_in as i64)
+        .bind(rec.chips_out as i64)
+        .bind(rec.net_delta)
+        .bind(rec.hands_played as i32)
+        .bind(rec.closed_at_ms as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg record_table_session: {e}"))?;
+        Ok(())
+    }
+
+    /// List all closed player sessions recorded for `table_id`.
+    pub async fn list_table_sessions(
+        &self,
+        table_id: TableId,
+    ) -> Result<Vec<TableLedgerSessionRecord>, String> {
+        let rows = sqlx::query(
+            "SELECT s.table_id, s.club_id, s.user_id,
+                    COALESCE(NULLIF(s.display_name, ''), u.display_name, '') AS display_name,
+                    s.chips_in, s.chips_out, s.net_delta, s.hands_played, s.closed_at_ms
+             FROM table_ledger_sessions s
+             LEFT JOIN users u ON u.user_id = s.user_id
+             WHERE s.table_id = $1
+             ORDER BY s.closed_at_ms ASC",
+        )
+        .bind(table_id.0 as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list_table_sessions: {e}"))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let tid: i64 = row.try_get("table_id").map_err(|e| format!("{e}"))?;
+            let cid: Option<i64> = row.try_get("club_id").map_err(|e| format!("{e}"))?;
+            let uid: i64 = row.try_get("user_id").map_err(|e| format!("{e}"))?;
+            let display_name: String = row.try_get("display_name").unwrap_or_default();
+            let chips_in: i64 = row.try_get("chips_in").map_err(|e| format!("{e}"))?;
+            let chips_out: i64 = row.try_get("chips_out").map_err(|e| format!("{e}"))?;
+            let net_delta: i64 = row.try_get("net_delta").map_err(|e| format!("{e}"))?;
+            let hands_played: i32 = row.try_get("hands_played").unwrap_or(0);
+            let closed_at_ms: i64 = row.try_get("closed_at_ms").map_err(|e| format!("{e}"))?;
+            out.push(TableLedgerSessionRecord {
+                table_id: TableId(tid as u64),
+                club_id: cid.map(|c| ClubId(c as u64)),
+                user_id: UserId(uid as u64),
+                display_name,
+                chips_in: chips_in.max(0) as u64,
+                chips_out: chips_out.max(0) as u64,
+                net_delta,
+                hands_played: hands_played.max(0) as u32,
+                closed_at_ms: closed_at_ms.max(0) as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Check whether `user_id` participated in any recorded session on `table_id`.
+    pub async fn user_participated_in_table(
+        &self,
+        table_id: TableId,
+        user_id: UserId,
+    ) -> Result<bool, String> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM table_ledger_sessions WHERE table_id = $1 AND user_id = $2)",
+        )
+        .bind(table_id.0 as i64)
+        .bind(user_id.0 as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("pg user_participated_in_table: {e}"))?;
+        Ok(exists)
+    }
+}

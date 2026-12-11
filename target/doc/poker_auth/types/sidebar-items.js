@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"enum":["AuthError"],"struct":["ClubId","ConnId","MockClock","SystemClock","TableId","Timestamp","UserId"],"trait":["Clock"],"type":["BoxFuture"]};

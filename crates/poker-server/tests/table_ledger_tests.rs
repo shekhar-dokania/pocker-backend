@@ -1,0 +1,406 @@
+//! Integration tests for Table-Level Ledger (running & terminated) and graceful end-of-hand termination.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+
+use poker_auth::{
+    AuthPort, AuthServiceConfig, InMemoryAuthService, MockOidcVerifier, MockSmsProvider,
+};
+use poker_billing::{BillingPort, InMemoryBillingService};
+use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
+use poker_history::InMemoryHistoryStore;
+use poker_ledger::InMemoryClubLedger;
+use poker_server::{block_on, PokerServer, ProductionExtras, ServerConfig, ServerServices};
+use poker_wal::{InMemoryWalStore, WalStore};
+
+fn http_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    let body_bytes = body
+        .map(|v| serde_json::to_vec(&v).unwrap())
+        .unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body_bytes.len()
+    );
+    if !body_bytes.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(&body_bytes).unwrap();
+    stream.flush().unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let parsed = serde_json::from_str(resp_body.trim()).unwrap_or(serde_json::Value::Null);
+    (status, parsed)
+}
+
+#[test]
+fn table_ledger_and_graceful_end_of_hand_termination() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::default());
+    let wal = Arc::new(InMemoryWalStore::default());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let login = |phone: &str| -> (u64, String) {
+        block_on(auth.request_phone_otp(phone, "127.0.0.1")).unwrap();
+        let code = sms.last_otp_for(phone).unwrap();
+        let sess = auth.verify_phone_otp(phone, &code, None).unwrap();
+        auth.confirm_age_18_plus(sess.account.user_id).unwrap();
+        let refreshed = auth.refresh_session(&sess.tokens.refresh_token).unwrap();
+        (sess.account.user_id.0, refreshed.access_token)
+    };
+    let (u1, jwt1) = login("+14155550101");
+    let (_u2, jwt2) = login("+14155550102");
+    block_on(billing.grant_starter_credits(poker_billing::UserId::from(u1.to_string()), 1_700_000_000))
+        .unwrap();
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        clubs as Arc<dyn ClubPort>,
+        ledger,
+        billing as Arc<dyn BillingPort>,
+        wal as Arc<dyn WalStore>,
+        history,
+    );
+    let cfg = ServerConfig::local_dev("127.0.0.1:0");
+    let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
+    let addr = handle.local_addr();
+
+    // 1. Create standalone table & seat 2 players
+    let (st, created) = http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&jwt1),
+        Some(serde_json::json!({
+            "table_name": "Ledger Test Table",
+            "variant": "nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000,
+            "allow_rabbit_hunt": true
+        })),
+    );
+    assert_eq!(st, 201, "create table failed: {created}");
+    let tid = created["table_id"].as_u64().unwrap();
+
+    assert_eq!(
+        http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{tid}/seat"),
+            Some(&jwt1),
+            Some(serde_json::json!({ "seat": 0, "buyin": 1000, "display_name": "Alice" })),
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{tid}/seat"),
+            Some(&jwt2),
+            Some(serde_json::json!({ "seat": 1, "buyin": 1000, "display_name": "Bob" })),
+        )
+        .0,
+        200
+    );
+
+    // Live table ledger before hand starts
+    let (st_l1, ledger_live) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid}/ledger"),
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_l1, 200);
+    assert_eq!(ledger_live["status"], "Running");
+    assert_eq!(ledger_live["total_buy_in"], 2000);
+    assert_eq!(ledger_live["total_chips_out"], 2000);
+    assert_eq!(ledger_live["net_check"], 0);
+    assert_eq!(ledger_live["rows"].as_array().unwrap().len(), 2);
+
+    // 2. Start a hand -> DELETE returns 202 (scheduled after hand), NOT immediate termination
+    assert_eq!(
+        http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{tid}/start-hand"),
+            Some(&jwt1),
+            None,
+        )
+        .0,
+        200
+    );
+    let (st_term_mid, term_mid) = http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/tables/{tid}"),
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_term_mid, 202);
+    assert_eq!(term_mid["terminated"], false);
+    assert_eq!(term_mid["status"], "terminating_after_hand");
+
+    let (st_l2, ledger_terminating) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid}/ledger"),
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_l2, 200);
+    assert_eq!(ledger_terminating["status"], "Terminating");
+
+    // 3. Idle table -> DELETE terminates immediately (200) and moves to /v1/tables/terminated
+    let (st2, created2) = http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&jwt1),
+        Some(serde_json::json!({
+            "table_name": "Idle Terminate Table",
+            "variant": "nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000
+        })),
+    );
+    assert_eq!(st2, 201);
+    let tid2 = created2["table_id"].as_u64().unwrap();
+    assert_eq!(
+        http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{tid2}/seat"),
+            Some(&jwt1),
+            Some(serde_json::json!({ "seat": 0, "buyin": 600, "display_name": "Alice" })),
+        )
+        .0,
+        200
+    );
+    let (st_term_now, term_now) = http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/tables/{tid2}"),
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_term_now, 200);
+    assert_eq!(term_now["terminated"], true);
+
+    let (st_list_term, term_list) = http_json(
+        addr,
+        "GET",
+        "/v1/tables/terminated",
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_list_term, 200);
+    assert!(term_list["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["table_id"] == tid2));
+
+    let (st_l3, ledger_term) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid2}/ledger"),
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_l3, 200);
+    assert_eq!(ledger_term["status"], "Terminated");
+    assert_eq!(ledger_term["total_buy_in"], 600);
+    assert_eq!(ledger_term["total_chips_out"], 600);
+    assert_eq!(ledger_term["rows"][0]["display_name"], "Alice");
+
+    handle.shutdown();
+}
+
+#[test]
+fn table_topup_between_hands_mid_hand_and_max_buyin_cap() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let login = |phone: &str| -> (u64, String) {
+        block_on(auth.request_phone_otp(phone, "127.0.0.1")).unwrap();
+        let code = sms.last_otp_for(phone).unwrap();
+        let sess = auth.verify_phone_otp(phone, &code, None).unwrap();
+        auth.confirm_age_18_plus(sess.account.user_id).unwrap();
+        let refreshed = auth.refresh_session(&sess.tokens.refresh_token).unwrap();
+        (sess.account.user_id.0, refreshed.access_token)
+    };
+    let (u1, jwt1) = login("+14155550201");
+    let (_u2, jwt2) = login("+14155550202");
+    block_on(billing.grant_starter_credits(
+        poker_billing::UserId::from(u1.to_string()),
+        1_700_000_000,
+    ))
+    .unwrap();
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        Arc::clone(&ledger),
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        Arc::clone(&wal) as Arc<dyn WalStore>,
+        Arc::clone(&history),
+    );
+    let cfg = ServerConfig::local_dev("127.0.0.1:0");
+    let handle = PokerServer::start_production(cfg, services, ProductionExtras::default())
+        .expect("start server");
+    let addr = handle.local_addr();
+
+    // Launch a table with min_buyin=400, max_buyin=2000
+    let (st_create, created) = http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&jwt1),
+        Some(serde_json::json!({
+            "table_name": "TopUp Test",
+            "variant": "nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000
+        })),
+    );
+    assert_eq!(st_create, 201, "created={created}");
+    let tid = created["table_id"].as_u64().unwrap();
+
+    // Seat Alice with 1000 and Bob with 1000
+    let (s1, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/seat"),
+        Some(&jwt1),
+        Some(serde_json::json!({ "seat": 0, "buyin": 1000, "display_name": "Alice" })),
+    );
+    assert_eq!(s1, 200);
+    let (s2, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/seat"),
+        Some(&jwt2),
+        Some(serde_json::json!({ "seat": 1, "buyin": 1000, "display_name": "Bob" })),
+    );
+    assert_eq!(s2, 200);
+
+    // 1. Top up between hands (+400 -> stack immediately 1400, pending=false)
+    let (st_top1, top1) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/topup"),
+        Some(&jwt1),
+        Some(serde_json::json!({ "amount": 400, "grant_id": 101 })),
+    );
+    assert_eq!(st_top1, 200, "top1={top1}");
+    assert_eq!(top1["pending"], false);
+    assert_eq!(top1["stack"], 1400);
+    assert_eq!(top1["pending_topup"], 0);
+
+    // 2. Exceeding max_buyin (1400 + 700 > 2000) -> 400 Bad Request
+    let (st_over, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/topup"),
+        Some(&jwt1),
+        Some(serde_json::json!({ "amount": 700 })),
+    );
+    assert_eq!(st_over, 400);
+
+    // 3. Start a hand and top up MID-HAND (+500 -> queued as pending_topup)
+    let (st_deal, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/start-hand"),
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_deal, 200);
+
+    let (st_top2, top2) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/topup"),
+        Some(&jwt1),
+        Some(serde_json::json!({ "amount": 500, "grant_id": 102 })),
+    );
+    assert_eq!(st_top2, 200, "top2={top2}");
+    assert_eq!(top2["pending"], true);
+    assert_eq!(top2["pending_topup"], 500);
+
+    // 4. Ledger reflects total buy-in = 1000 + 400 + 500 = 1900 for Alice
+    let (st_led, led) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid}/ledger"),
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_led, 200);
+    let alice_row = led["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["user_id"] == u1)
+        .unwrap();
+    assert_eq!(alice_row["chips_in"], 1900);
+
+    handle.shutdown();
+}

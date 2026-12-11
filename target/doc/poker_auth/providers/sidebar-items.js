@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"enum":["OidcProvider"],"struct":["MockOidcVerifier","MockSmsProvider","OidcClaims","SentSms","SmsDeliveryReceipt"],"trait":["OidcVerifierPort","SmsProviderPort"]};

@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"enum":["AppleRevocationEventType","AuthBinding"],"fn":["is_india_phone","validate_e164_phone"],"struct":["AppleRevocationEvent","DltConfig","UserAccount"]};

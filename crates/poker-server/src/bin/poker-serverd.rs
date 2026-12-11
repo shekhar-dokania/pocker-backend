@@ -16,7 +16,7 @@ use poker_infra::{
 use poker_ledger::InMemoryClubLedger;
 use poker_pg::{
     connect_and_migrate, PgAuthRepo, PgBillingRepo, PgClubRepo, PgHistoryRepo, PgLedgerRepo,
-    PgPoolConfig,
+    PgPoolConfig, PgTableRepo, PgWalStore,
 };
 use poker_server::{
     init_prometheus, init_tracing, now_ms, PokerServer, ProductionExtras, ReadinessProbe,
@@ -55,6 +55,7 @@ async fn main() {
     };
     extras.prometheus = Some(prometheus);
 
+    let pg_tables_for_restore = extras.pg_tables.clone();
     let grace_secs = config.shutdown_grace_secs;
     let handle = match PokerServer::start_production(config, services, extras) {
         Ok(h) => h,
@@ -63,6 +64,23 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    if let Some(pg_tables) = pg_tables_for_restore {
+        match pg_tables.list_tables().await {
+            Ok(records) => {
+                let mut restored = 0usize;
+                for rec in records {
+                    if handle.restore_persisted_table(rec).is_ok() {
+                        restored += 1;
+                    }
+                }
+                if restored > 0 {
+                    tracing::info!(restored, "restored persisted active tables from PostgreSQL");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "failed to load persisted active tables"),
+        }
+    }
 
     tracing::info!(http = %handle.http_url(), ws = %handle.ws_url(), "poker-serverd listening");
 
@@ -85,7 +103,7 @@ async fn build_production_services(
             .map_err(|e| format!("WAL master key: {e}"))?;
     }
 
-    let wal: Arc<dyn WalStore> = match &config.nats_url {
+    let nats_wal_opt: Option<Arc<dyn WalStore>> = match &config.nats_url {
         Some(nats_url) => {
             let nats_wal = NatsWalStore::connect(nats_url, NatsWalConfig::default())
                 .await
@@ -93,9 +111,9 @@ async fn build_production_services(
             let _bus = NatsClusterBus::connect(nats_url, "poker.cluster.events")
                 .await
                 .map_err(|e| format!("NATS Core cluster bus failed: {e}"))?;
-            Arc::new(nats_wal)
+            Some(Arc::new(nats_wal))
         }
-        None => Arc::new(InMemoryWalStore::new()),
+        None => None,
     };
 
     let redis_leases = if let Some(redis_url) = &config.redis_url {
@@ -114,6 +132,14 @@ async fn build_production_services(
             .await
             .map_err(|e| format!("PostgreSQL connect/migrate failed: {e}"))?;
 
+        let wal: Arc<dyn WalStore> = match nats_wal_opt {
+            Some(w) => w,
+            None => {
+                tracing::info!("using PostgreSQL-backed durable WAL store");
+                Arc::new(PgWalStore::new(pool.clone()))
+            }
+        };
+
         let jwt_cfg = JwtConfig {
             issuer: config.jwt_issuer.clone(),
             secret: config.jwt_secret.clone().into_bytes(),
@@ -121,6 +147,7 @@ async fn build_production_services(
         };
         let pg_auth = Arc::new(PgAuthRepo::new(pool.clone(), jwt_cfg));
         let pg_club = Arc::new(PgClubRepo::new(pool.clone(), pg_auth.clone()));
+        let pg_tables = Arc::new(PgTableRepo::new(pool.clone()));
         let pg_ledger = Arc::new(PgLedgerRepo::new(pool.clone()));
         let verifier = Arc::new(ProductionReceiptVerifier::new(
             ReceiptVerifierConfig::default(),
@@ -132,7 +159,7 @@ async fn build_production_services(
             pg_auth.clone(),
             pg_club.clone(),
             pg_ledger.clone(),
-            Some(pg_ledger),
+            Some(pg_ledger.clone()),
             pg_billing,
             wal,
             pg_history.clone(),
@@ -141,6 +168,14 @@ async fn build_production_services(
             config.region.clone(),
             config.node_id.clone(),
         );
+
+        if let Ok(saved_avatars) = pg_auth.list_user_avatars().await {
+            if let Ok(mut map) = services.avatars.write() {
+                for (uid, avatar) in saved_avatars {
+                    map.insert(poker_core::UserId(uid.0), avatar);
+                }
+            }
+        }
 
         let readiness: ReadinessProbe = Arc::new(move || {
             let p = pool.clone();
@@ -151,11 +186,14 @@ async fn build_production_services(
             prometheus: None,
             pg_auth: Some(pg_auth),
             pg_club: Some(pg_club),
+            pg_tables: Some(pg_tables),
+            pg_ledger: Some(pg_ledger),
             readiness_probe: Some(readiness),
             redis_leases,
         };
         Ok((services, extras))
     } else {
+        let wal: Arc<dyn WalStore> = nats_wal_opt.unwrap_or_else(|| Arc::new(InMemoryWalStore::new()));
         let (mut services, _, _, _, _, _, _) = ServerServices::in_memory();
         services.wal = poker_server::SharedWalStore(wal);
         services.default_region = config.region.clone();

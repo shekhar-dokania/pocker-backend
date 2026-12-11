@@ -1,5 +1,5 @@
 app = "club-poker-backend"
-primary_region = "bom"
+primary_region = "sin"
 kill_signal = "SIGTERM"
 kill_timeout = "20s"
 
@@ -9,7 +9,8 @@ kill_timeout = "20s"
 [env]
   POKER_BIND_ADDR = "0.0.0.0:8443"
   POKER_TLS_MODE = "proxy"
-  POKER_REGION = "bom"
+  POKER_ALLOW_DEV_LOGIN = "true"
+  POKER_REGION = "sin"
   POKER_LOG_JSON = "true"
   POKER_RUN_MIGRATIONS = "true"
   POKER_SHUTDOWN_GRACE_SECS = "15"

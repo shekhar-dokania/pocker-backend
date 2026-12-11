@@ -1058,3 +1058,217 @@ fn mid_hand_zero_balance_completes_hand_before_pausing() {
 
     handle.shutdown();
 }
+
+#[test]
+fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+15550009001");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+15550009002");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 500);
+
+    let mut cfg = default_cfg(Variant::Nlh);
+    cfg.action_clock_ms = Some(5_000);
+    cfg.disconnect_grace_ms = 5_000;
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+    let (table_id, _room_code) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "AFK Pause Table".into(),
+            tier: TableTier::Standard,
+            config: cfg,
+            region: None,
+        })
+        .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "Host".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "Guest".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    // Hand 1: deal and let the acting player time out with zero human actions -> still unpaused (1/2 AFK hands).
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [7u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::Tick {
+                now_ms: 100_000,
+            },
+        )
+        .unwrap();
+    assert!(
+        !handle.project_table_view(table_id, None).unwrap().paused,
+        "table should not pause after only 1 AFK hand"
+    );
+
+    // Hand 2: deal and let the acting player time out again -> 2 consecutive AFK hands -> auto-pause!
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [8u8; 32],
+                force_bomb_pot: false,
+                now_ms: 105_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::Tick {
+                now_ms: 200_000,
+            },
+        )
+        .unwrap();
+
+    let pause_notice = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(
+                    n.notice,
+                    Some(SessionNoticeKind::TablePaused(ref p))
+                        if p.reason.contains("inactivity")
+                )
+        )
+    });
+    assert!(matches!(
+        pause_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
+    assert!(
+        handle.project_table_view(table_id, None).unwrap().paused,
+        "table must auto-pause after 2 consecutive AFK hands"
+    );
+
+    // Seated non-host player (c2) CAN resume an inactivity-paused table!
+    c2.pending.clear();
+    c2.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: false,
+            reason: String::new(),
+        })),
+    }));
+    let _ = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s)) if !s.is_paused
+        )
+    });
+    assert!(!handle.project_table_view(table_id, None).unwrap().paused);
+
+    // Manual floor pause by host CANNOT be resumed by non-host seated player (c2).
+    c2.pending.clear();
+    c1.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Host break".into(),
+        })),
+    }));
+    let _ = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s)) if s.is_paused
+        )
+    });
+    c2.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: false,
+            reason: String::new(),
+        })),
+    }));
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        handle.project_table_view(table_id, None).unwrap().paused,
+        "non-host must not be able to resume a manual floor pause"
+    );
+
+    // Host CAN resume the manual floor pause.
+    c2.pending.clear();
+    c1.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: false,
+            reason: String::new(),
+        })),
+    }));
+    let _ = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s)) if !s.is_paused
+        )
+    });
+    assert!(!handle.project_table_view(table_id, None).unwrap().paused);
+
+    handle.shutdown();
+}

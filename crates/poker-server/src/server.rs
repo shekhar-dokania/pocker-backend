@@ -29,8 +29,9 @@ use poker_proto::{ClientEnvelope, ClientPayload, ProtoMessage};
 use poker_wal::{InMemoryWalStore, WalStore};
 
 use crate::actor::{
-    spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, SharedWalStore,
-    TableActorHandle, TableMetadata,
+    spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, AvatarRegistry,
+    SharedWalStore, TableActorHandle, TableFinalizedHook, TableLedgerSessionEntry,
+    TableLedgerSnapshot, TableMetadata, TableSessionClosedHook, TerminateTableOutcome,
 };
 use crate::executor::{block_on, now_ms, now_secs, spawn_task};
 use crate::routing::{RegionDirectory, REGION_HYDERABAD, REGION_MUMBAI};
@@ -96,6 +97,8 @@ pub struct ServerServices {
     pub primary_node_id: String,
     /// Region directory & lease coordinator.
     pub directory: Arc<RegionDirectory>,
+    /// Live user avatar registry (`UserId -> preset avatar_id`).
+    pub avatars: AvatarRegistry,
 }
 
 /// Concrete in-memory [`InMemoryClubService`] alias used by [`ServerServices::in_memory`].
@@ -169,6 +172,7 @@ impl ServerServices {
             default_region: default_region.into(),
             primary_node_id: primary_node_id.into(),
             directory,
+            avatars: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -199,6 +203,7 @@ impl ServerServices {
             default_region: REGION_MUMBAI.to_owned(),
             primary_node_id: "mumbai-node-1".to_owned(),
             directory,
+            avatars: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 }
@@ -237,11 +242,25 @@ pub struct LaunchStandaloneTableRequest {
     pub region: Option<String>,
 }
 
+/// Snapshot of a terminated table retained in memory (and mirrored in PostgreSQL when configured).
+#[derive(Clone, Debug)]
+pub struct TerminatedTableRecord {
+    /// Static table metadata.
+    pub meta: TableMetadata,
+    /// Table rules/config at termination.
+    pub config: TableConfig,
+    /// All player sessions (both prior stand-ups and players flushed at termination).
+    pub sessions: Vec<TableLedgerSessionEntry>,
+    /// Termination timestamp in milliseconds.
+    pub terminated_at_ms: u64,
+}
+
 #[derive(Default)]
 struct ServerRegistry {
     tables: HashMap<TableId, TableActorHandle>,
     room_codes: HashMap<String, TableId>,
     table_meta: HashMap<TableId, TableMetadata>,
+    terminated_tables: HashMap<TableId, TerminatedTableRecord>,
 }
 
 /// Running poker server handle supporting HTTP/WebSocket connections and programmatic control.
@@ -254,6 +273,7 @@ pub struct ServerHandle {
     tls_enabled: bool,
     services: ServerServices,
     redis_leases: Option<Arc<RedisLeaseCoordinator>>,
+    pg_tables: Option<Arc<poker_pg::PgTableRepo>>,
     registry: Arc<RwLock<ServerRegistry>>,
     next_table_id: Arc<AtomicU64>,
     next_conn_id: Arc<AtomicU64>,
@@ -273,7 +293,8 @@ impl PokerServer {
 
         let registry = Arc::new(RwLock::new(ServerRegistry::default()));
         let running = Arc::new(AtomicBool::new(true));
-        let next_table_id = Arc::new(AtomicU64::new(1));
+        // Seed table IDs from epoch ms so restarts never collide with prior WAL subjects.
+        let next_table_id = Arc::new(AtomicU64::new(now_ms().max(1)));
         let next_conn_id = Arc::new(AtomicU64::new(1));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -282,6 +303,7 @@ impl PokerServer {
             tls_enabled: false,
             services: services.clone(),
             redis_leases: None,
+            pg_tables: None,
             registry: Arc::clone(&registry),
             next_table_id,
             next_conn_id: Arc::clone(&next_conn_id),
@@ -351,7 +373,8 @@ impl PokerServer {
 
         let registry = Arc::new(RwLock::new(ServerRegistry::default()));
         let running = Arc::new(AtomicBool::new(true));
-        let next_table_id = Arc::new(AtomicU64::new(1));
+        // Seed table IDs from epoch ms so restarts never collide with prior WAL subjects.
+        let next_table_id = Arc::new(AtomicU64::new(now_ms().max(1)));
         let next_conn_id = Arc::new(AtomicU64::new(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -360,6 +383,7 @@ impl PokerServer {
             tls_enabled: tls.is_some(),
             services,
             redis_leases: extras.redis_leases.clone(),
+            pg_tables: extras.pg_tables.clone(),
             registry,
             next_table_id,
             next_conn_id,
@@ -475,6 +499,16 @@ impl ServerHandle {
         &self.services.directory
     }
 
+    /// Broadcast a fresh redacted snapshot to all connected clients on every active table
+    /// (used when a user's profile avatar changes mid-session).
+    pub fn refresh_all_table_snapshots(&self) {
+        if let Ok(guard) = self.registry.read() {
+            for handle in guard.tables.values() {
+                let _ = handle.tx.send(ActorInput::RefreshSnapshots);
+            }
+        }
+    }
+
     /// Launch a Club table synchronously (blocking wrapper over [`Self::launch_club_table_async`]).
     pub fn launch_club_table(&self, req: LaunchClubTableRequest) -> Result<TableId, ServerError> {
         block_on(self.launch_club_table_async(req))
@@ -485,7 +519,8 @@ impl ServerHandle {
         &self,
         req: LaunchClubTableRequest,
     ) -> Result<TableId, ServerError> {
-        self.services
+        let permit = self
+            .services
             .clubs
             .authorize_table_launch(
                 poker_auth::ClubId(req.club_id.0),
@@ -494,6 +529,7 @@ impl ServerHandle {
             )
             .await
             .map_err(|e| ServerError::Club(format!("{e:?}")))?;
+        let funding_owner_id = UserId(permit.funding_owner_id.0);
 
         let table_id = TableId(self.next_table_id.fetch_add(1, Ordering::SeqCst));
         let region = req
@@ -504,7 +540,7 @@ impl ServerHandle {
         self.services
             .billing
             .preflight_table_launch(LaunchBillingCheck {
-                owner_id: poker_billing::UserId::from(req.owner_id.0.to_string()),
+                owner_id: poker_billing::UserId::from(funding_owner_id.0.to_string()),
                 launched_by: poker_billing::UserId::from(req.actor_id.0.to_string()),
                 club_id: Some(poker_billing::ClubId::from(req.club_id.0.to_string())),
                 table_id: poker_billing::TableId::from(table_id.0.to_string()),
@@ -538,7 +574,7 @@ impl ServerHandle {
             table_id,
             table_name: req.table_name,
             club_id: Some(req.club_id),
-            owner_id: req.owner_id,
+            owner_id: funding_owner_id,
             launched_by: req.actor_id,
             tier: req.tier,
             region,
@@ -690,6 +726,283 @@ impl ServerHandle {
             .map_err(ServerError::Engine)
     }
 
+    /// Apply an [`EngineCommand`] asynchronously on a table's single-writer actor.
+    pub async fn apply_table_command_async(
+        &self,
+        table_id: TableId,
+        cmd: EngineCommand,
+    ) -> Result<Vec<EngineEvent>, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .apply_command_async(cmd, now_ms())
+            .await
+            .map_err(ServerError::Engine)
+    }
+
+    /// List metadata for all active tables hosted on this node.
+    pub fn list_active_tables(&self) -> Vec<crate::actor::TableMetadata> {
+        let guard = self.registry.read().expect("registry rwlock poisoned");
+        let mut list: Vec<_> = guard.table_meta.values().cloned().collect();
+        list.sort_by_key(|m| m.table_id.0);
+        list
+    }
+
+    /// Retrieve metadata for a specific active table hosted on this node.
+    pub fn table_metadata(&self, table_id: TableId) -> Option<TableMetadata> {
+        self.registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .table_meta
+            .get(&table_id)
+            .cloned()
+    }
+
+    /// Restore a previously persisted active table on server startup (preserving `table_id` & `room_code`).
+    pub fn restore_persisted_table(
+        &self,
+        rec: poker_pg::PersistedTableRecord,
+    ) -> Result<(), ServerError> {
+        let t_ms = now_ms();
+        let _ = self.services.directory.acquire_lease(
+            rec.table_id,
+            &rec.region,
+            &self.services.primary_node_id,
+            t_ms,
+        );
+        if let Some(code) = &rec.room_code {
+            self.services
+                .directory
+                .register_room_code(code, rec.table_id);
+        }
+        let meta = TableMetadata {
+            table_id: rec.table_id,
+            table_name: rec.table_name,
+            club_id: rec.club_id,
+            owner_id: rec.owner_id,
+            launched_by: rec.launched_by,
+            tier: rec.tier,
+            region: rec.region,
+            room_code: rec.room_code.clone(),
+            created_at_ms: rec.created_at_ms,
+        };
+        let actor_handle = match spawn_recovered_table_actor(
+            self.services.wal.clone(),
+            meta.clone(),
+            self.services.primary_node_id.clone(),
+            self.actor_ports(),
+            t_ms,
+            0,
+        ) {
+            Ok((recovered, downtime_ms)) => {
+                tracing::info!(
+                    table_id = rec.table_id.0,
+                    downtime_ms,
+                    "recovered live table state from WAL"
+                );
+                recovered
+            }
+            Err(_) => spawn_new_table_actor(
+                self.services.wal.clone(),
+                meta.clone(),
+                rec.config,
+                self.services.primary_node_id.clone(),
+                self.actor_ports(),
+            )
+            .map_err(ServerError::Wal)?,
+        };
+
+        let mut guard = self.registry.write().expect("registry rwlock poisoned");
+        if let Some(code) = rec.room_code {
+            guard.room_codes.insert(code, rec.table_id);
+        }
+        guard.table_meta.insert(rec.table_id, meta);
+        guard.tables.insert(rec.table_id, actor_handle);
+        drop(guard);
+        self.spawn_lease_heartbeat(rec.table_id);
+        Ok(())
+    }
+
+    /// Fetch the live table ledger snapshot (closed sessions + currently seated players).
+    pub async fn snapshot_table_ledger_async(
+        &self,
+        table_id: TableId,
+    ) -> Result<TableLedgerSnapshot, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .snapshot_ledger_async()
+            .await
+            .map_err(ServerError::Engine)
+    }
+
+    /// List terminated tables recorded in memory on this node (most recent first).
+    pub fn list_terminated_tables_in_memory(&self) -> Vec<TerminatedTableRecord> {
+        let mut out: Vec<TerminatedTableRecord> = self
+            .registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .terminated_tables
+            .values()
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.terminated_at_ms.cmp(&a.terminated_at_ms));
+        out
+    }
+
+    /// Fetch a terminated table record from memory on this node.
+    pub fn get_terminated_table_in_memory(&self, table_id: TableId) -> Option<TerminatedTableRecord> {
+        self.registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .terminated_tables
+            .get(&table_id)
+            .cloned()
+    }
+
+    /// Request graceful table termination:
+    /// - If no hand is in progress, flushes seated stacks and terminates immediately.
+    /// - If a hand is in progress, schedules termination right after the hand settles.
+    pub async fn request_terminate_table_async(
+        &self,
+        table_id: TableId,
+    ) -> Result<TerminateTableOutcome, ServerError> {
+        let actor = self.get_actor(table_id)?;
+        let config = actor
+            .project_view_async(None)
+            .await
+            .map(|v| v.config)
+            .map_err(ServerError::Engine)?;
+        let meta = self
+            .table_metadata(table_id)
+            .ok_or_else(|| ServerError::NotFound(format!("table {}", table_id.0)))?;
+
+        let registry = Arc::clone(&self.registry);
+        let billing = Arc::clone(&self.services.billing);
+        let pg_tables = self.pg_tables.clone();
+        let on_finalized: TableFinalizedHook = Arc::new(
+            move |tid, newly_flushed, all_sessions, terminated_at_ms| {
+                let registry = Arc::clone(&registry);
+                let billing = Arc::clone(&billing);
+                let pg_tables = pg_tables.clone();
+                let meta = meta.clone();
+                let config = config.clone();
+                Box::pin(async move {
+                    let remaining = {
+                        let mut guard = registry.write().expect("registry rwlock poisoned");
+                        if let Some(m) = guard.table_meta.remove(&tid) {
+                            if let Some(code) = m.room_code {
+                                guard.room_codes.remove(&code);
+                            }
+                        }
+                        guard.tables.remove(&tid);
+                        guard.terminated_tables.insert(
+                            tid,
+                            TerminatedTableRecord {
+                                meta: meta.clone(),
+                                config,
+                                sessions: all_sessions,
+                                terminated_at_ms,
+                            },
+                        );
+                        guard.tables.len()
+                    };
+                    crate::telemetry::record_tables_active(remaining);
+                    let _ = billing
+                        .close_table_billing(poker_billing::TableId::from(tid.0.to_string()))
+                        .await;
+                    if let Some(pg) = pg_tables {
+                        for entry in newly_flushed {
+                            let _ = pg
+                                .record_table_session(&poker_pg::TableLedgerSessionRecord {
+                                    table_id: tid,
+                                    club_id: meta.club_id,
+                                    user_id: entry.user_id,
+                                    display_name: entry.display_name,
+                                    chips_in: entry.chips_in,
+                                    chips_out: entry.chips_out,
+                                    net_delta: entry.net_delta,
+                                    hands_played: entry.hands_played,
+                                    closed_at_ms: entry.closed_at_ms.unwrap_or(terminated_at_ms),
+                                })
+                                .await;
+                        }
+                        let _ = pg.mark_table_terminated(tid, terminated_at_ms).await;
+                    }
+                })
+            },
+        );
+
+        actor
+            .request_terminate_async(on_finalized)
+            .await
+            .map_err(ServerError::Engine)
+    }
+
+    /// Shut down and remove a single active table by `table_id`.
+    /// Returns `true` if the table existed and was terminated.
+    pub fn close_table(&self, table_id: TableId) -> bool {
+        let mut guard = self.registry.write().expect("registry rwlock poisoned");
+        let removed_meta = guard.table_meta.remove(&table_id);
+        if let Some(meta) = &removed_meta {
+            if let Some(code) = &meta.room_code {
+                guard.room_codes.remove(code);
+            }
+        }
+        let removed_actor = guard.tables.remove(&table_id);
+        drop(guard);
+        if let Some(actor) = &removed_actor {
+            let _ = actor.tx.send(ActorInput::Shutdown);
+        }
+        removed_meta.is_some() || removed_actor.is_some()
+    }
+
+    /// Shut down and remove all active tables belonging to `club_id` (used when deleting a club).
+    pub fn close_club_tables(&self, club_id: ClubId) -> usize {
+        let mut guard = self.registry.write().expect("registry rwlock poisoned");
+        let matching_ids: Vec<TableId> = guard
+            .table_meta
+            .iter()
+            .filter_map(|(&tid, meta)| (meta.club_id == Some(club_id)).then_some(tid))
+            .collect();
+        for tid in &matching_ids {
+            if let Some(meta) = guard.table_meta.remove(tid) {
+                if let Some(code) = meta.room_code {
+                    guard.room_codes.remove(&code);
+                }
+            }
+            if let Some(actor) = guard.tables.remove(tid) {
+                let _ = actor.tx.send(ActorInput::Shutdown);
+            }
+        }
+        matching_ids.len()
+    }
+
+    /// Stand `user_id` up from any active tables hosted by `club_id` (used when removing a member).
+    pub async fn kick_user_from_club_tables(&self, club_id: ClubId, user_id: UserId) {
+        let actors: Vec<TableActorHandle> = {
+            let guard = self.registry.read().expect("registry rwlock poisoned");
+            guard
+                .table_meta
+                .iter()
+                .filter_map(|(&tid, meta)| {
+                    (meta.club_id == Some(club_id))
+                        .then(|| guard.tables.get(&tid).cloned())
+                        .flatten()
+                })
+                .collect()
+        };
+        for actor in actors {
+            let _ = actor
+                .apply_command_async(
+                    EngineCommand::StandUp {
+                        player_id: user_id,
+                        now_ms: now_ms(),
+                    },
+                    now_ms(),
+                )
+                .await;
+        }
+    }
+
     /// Fetch a strictly redacted [`PlayerView`] from the table actor.
     pub fn project_table_view(
         &self,
@@ -838,6 +1151,29 @@ impl ServerHandle {
     }
 
     fn actor_ports(&self) -> ActorPorts {
+        let on_session_closed: Option<TableSessionClosedHook> =
+            self.pg_tables.as_ref().map(|pg| {
+                let pg = Arc::clone(pg);
+                let hook: TableSessionClosedHook = Arc::new(move |tid, club_id, entry| {
+                    let pg = Arc::clone(&pg);
+                    Box::pin(async move {
+                        let _ = pg
+                            .record_table_session(&poker_pg::TableLedgerSessionRecord {
+                                table_id: tid,
+                                club_id,
+                                user_id: entry.user_id,
+                                display_name: entry.display_name,
+                                chips_in: entry.chips_in,
+                                chips_out: entry.chips_out,
+                                net_delta: entry.net_delta,
+                                hands_played: entry.hands_played,
+                                closed_at_ms: entry.closed_at_ms.unwrap_or_else(now_ms),
+                            })
+                            .await;
+                    })
+                });
+                hook
+            });
         ActorPorts {
             clubs: Arc::clone(&self.services.clubs),
             ledger: Arc::clone(&self.services.ledger),
@@ -845,6 +1181,8 @@ impl ServerHandle {
             history_sink: Arc::clone(&self.services.history_sink),
             directory: Arc::clone(&self.services.directory),
             moderation: self.services.moderation.clone(),
+            on_session_closed,
+            avatars: Arc::clone(&self.services.avatars),
         }
     }
 }

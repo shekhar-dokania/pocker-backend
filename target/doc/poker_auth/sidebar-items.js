@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"mod":["account","compliance","crypto","deep_link","jwt","moderation","otp","providers","service","types"]};

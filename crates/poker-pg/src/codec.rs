@@ -2,8 +2,9 @@
 
 use poker_clubs::{ClubGuardrails, ManagerPermissions};
 use poker_core::{
-    BombPotRule, Card, ClubId, CompletedHandRecord, HandId, HandParticipantRecord,
-    HandTimelineEntry, StraddleKind, TableConfig, TableId, UserId, Variant,
+    BetAction, BombPotRule, Card, ClubId, CompletedHandRecord, HandCategory, HandId,
+    HandParticipantRecord, HandTimelineEntry, StraddleKind, Street, TableConfig, TableId,
+    TimelineEventKind, UserId, Variant,
 };
 use poker_history::{RedactedHandReplay, RedactedParticipant};
 use serde::{Deserialize, Serialize};
@@ -249,6 +250,426 @@ pub(crate) struct HandParticipantDto {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) enum StreetDto {
+    Preflop,
+    Flop,
+    Turn,
+    River,
+}
+
+impl From<Street> for StreetDto {
+    fn from(s: Street) -> Self {
+        match s {
+            Street::Preflop => Self::Preflop,
+            Street::Flop => Self::Flop,
+            Street::Turn => Self::Turn,
+            Street::River => Self::River,
+        }
+    }
+}
+
+impl From<StreetDto> for Street {
+    fn from(s: StreetDto) -> Self {
+        match s {
+            StreetDto::Preflop => Self::Preflop,
+            StreetDto::Flop => Self::Flop,
+            StreetDto::Turn => Self::Turn,
+            StreetDto::River => Self::River,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum StraddleKindDto {
+    Utg,
+    Mississippi,
+}
+
+impl From<StraddleKind> for StraddleKindDto {
+    fn from(k: StraddleKind) -> Self {
+        match k {
+            StraddleKind::Utg => Self::Utg,
+            StraddleKind::Mississippi => Self::Mississippi,
+        }
+    }
+}
+
+impl From<StraddleKindDto> for StraddleKind {
+    fn from(k: StraddleKindDto) -> Self {
+        match k {
+            StraddleKindDto::Utg => Self::Utg,
+            StraddleKindDto::Mississippi => Self::Mississippi,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum BetActionDto {
+    Fold,
+    Check,
+    Call,
+    Bet(u64),
+    RaiseTo(u64),
+}
+
+impl From<BetAction> for BetActionDto {
+    fn from(a: BetAction) -> Self {
+        match a {
+            BetAction::Fold => Self::Fold,
+            BetAction::Check => Self::Check,
+            BetAction::Call => Self::Call,
+            BetAction::Bet(v) => Self::Bet(v),
+            BetAction::RaiseTo(v) => Self::RaiseTo(v),
+        }
+    }
+}
+
+impl From<BetActionDto> for BetAction {
+    fn from(a: BetActionDto) -> Self {
+        match a {
+            BetActionDto::Fold => Self::Fold,
+            BetActionDto::Check => Self::Check,
+            BetActionDto::Call => Self::Call,
+            BetActionDto::Bet(v) => Self::Bet(v),
+            BetActionDto::RaiseTo(v) => Self::RaiseTo(v),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum HandCategoryDto {
+    HighCard,
+    OnePair,
+    TwoPair,
+    ThreeOfAKind,
+    Straight,
+    Flush,
+    FullHouse,
+    FourOfAKind,
+    StraightFlush,
+}
+
+impl From<HandCategory> for HandCategoryDto {
+    fn from(c: HandCategory) -> Self {
+        match c {
+            HandCategory::HighCard => Self::HighCard,
+            HandCategory::OnePair => Self::OnePair,
+            HandCategory::TwoPair => Self::TwoPair,
+            HandCategory::ThreeOfAKind => Self::ThreeOfAKind,
+            HandCategory::Straight => Self::Straight,
+            HandCategory::Flush => Self::Flush,
+            HandCategory::FullHouse => Self::FullHouse,
+            HandCategory::FourOfAKind => Self::FourOfAKind,
+            HandCategory::StraightFlush => Self::StraightFlush,
+        }
+    }
+}
+
+impl From<HandCategoryDto> for HandCategory {
+    fn from(c: HandCategoryDto) -> Self {
+        match c {
+            HandCategoryDto::HighCard => Self::HighCard,
+            HandCategoryDto::OnePair => Self::OnePair,
+            HandCategoryDto::TwoPair => Self::TwoPair,
+            HandCategoryDto::ThreeOfAKind => Self::ThreeOfAKind,
+            HandCategoryDto::Straight => Self::Straight,
+            HandCategoryDto::Flush => Self::Flush,
+            HandCategoryDto::FullHouse => Self::FullHouse,
+            HandCategoryDto::FourOfAKind => Self::FourOfAKind,
+            HandCategoryDto::StraightFlush => Self::StraightFlush,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum TimelineEventKindDto {
+    PostBlind {
+        seat: u8,
+        amount: u64,
+        is_small_blind: bool,
+    },
+    PostAnte {
+        seat: u8,
+        amount: u64,
+        is_big_blind_ante: bool,
+    },
+    Straddle {
+        seat: u8,
+        kind: StraddleKindDto,
+        amount: u64,
+    },
+    BombPotAnte {
+        seat: u8,
+        amount: u64,
+    },
+    Check {
+        seat: u8,
+    },
+    Bet {
+        seat: u8,
+        amount: u64,
+    },
+    Call {
+        seat: u8,
+        amount: u64,
+    },
+    RaiseTo {
+        seat: u8,
+        amount: u64,
+    },
+    Fold {
+        seat: u8,
+    },
+    DisconnectAutoAction {
+        seat: u8,
+        action: BetActionDto,
+    },
+    SidePotFormed {
+        pot_index: u64,
+        amount: u64,
+        eligible_seats: Vec<u8>,
+    },
+    RitConsent {
+        accepted: bool,
+        contenders: Vec<u8>,
+    },
+    BoardDealt {
+        board_index: u8,
+        cards: Vec<u8>,
+    },
+    ShowdownEval {
+        board_index: u8,
+        seat: u8,
+        category: HandCategoryDto,
+        best_five: [u8; 5],
+    },
+    PotAward {
+        pot_index: u64,
+        board_index: u8,
+        seat: u8,
+        amount: u64,
+    },
+    RabbitHuntPeek {
+        cards: Vec<u8>,
+        not_dealt: bool,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct HandTimelineEntryDto {
+    pub street: StreetDto,
+    pub kind: TimelineEventKindDto,
+}
+
+impl From<&HandTimelineEntry> for HandTimelineEntryDto {
+    fn from(entry: &HandTimelineEntry) -> Self {
+        let kind = match &entry.kind {
+            TimelineEventKind::PostBlind {
+                seat,
+                amount,
+                is_small_blind,
+            } => TimelineEventKindDto::PostBlind {
+                seat: *seat,
+                amount: *amount,
+                is_small_blind: *is_small_blind,
+            },
+            TimelineEventKind::PostAnte {
+                seat,
+                amount,
+                is_big_blind_ante,
+            } => TimelineEventKindDto::PostAnte {
+                seat: *seat,
+                amount: *amount,
+                is_big_blind_ante: *is_big_blind_ante,
+            },
+            TimelineEventKind::Straddle { seat, kind, amount } => TimelineEventKindDto::Straddle {
+                seat: *seat,
+                kind: (*kind).into(),
+                amount: *amount,
+            },
+            TimelineEventKind::BombPotAnte { seat, amount } => TimelineEventKindDto::BombPotAnte {
+                seat: *seat,
+                amount: *amount,
+            },
+            TimelineEventKind::Check { seat } => TimelineEventKindDto::Check { seat: *seat },
+            TimelineEventKind::Bet { seat, amount } => TimelineEventKindDto::Bet {
+                seat: *seat,
+                amount: *amount,
+            },
+            TimelineEventKind::Call { seat, amount } => TimelineEventKindDto::Call {
+                seat: *seat,
+                amount: *amount,
+            },
+            TimelineEventKind::RaiseTo { seat, amount } => TimelineEventKindDto::RaiseTo {
+                seat: *seat,
+                amount: *amount,
+            },
+            TimelineEventKind::Fold { seat } => TimelineEventKindDto::Fold { seat: *seat },
+            TimelineEventKind::DisconnectAutoAction { seat, action } => {
+                TimelineEventKindDto::DisconnectAutoAction {
+                    seat: *seat,
+                    action: (*action).into(),
+                }
+            }
+            TimelineEventKind::SidePotFormed {
+                pot_index,
+                amount,
+                eligible_seats,
+            } => TimelineEventKindDto::SidePotFormed {
+                pot_index: *pot_index as u64,
+                amount: *amount,
+                eligible_seats: eligible_seats.clone(),
+            },
+            TimelineEventKind::RitConsent {
+                accepted,
+                contenders,
+            } => TimelineEventKindDto::RitConsent {
+                accepted: *accepted,
+                contenders: contenders.clone(),
+            },
+            TimelineEventKind::BoardDealt { board_index, cards } => {
+                TimelineEventKindDto::BoardDealt {
+                    board_index: *board_index,
+                    cards: cards.iter().map(|c| c.0).collect(),
+                }
+            }
+            TimelineEventKind::ShowdownEval {
+                board_index,
+                seat,
+                category,
+                best_five,
+            } => TimelineEventKindDto::ShowdownEval {
+                board_index: *board_index,
+                seat: *seat,
+                category: (*category).into(),
+                best_five: best_five.map(|c| c.0),
+            },
+            TimelineEventKind::PotAward {
+                pot_index,
+                board_index,
+                seat,
+                amount,
+            } => TimelineEventKindDto::PotAward {
+                pot_index: *pot_index as u64,
+                board_index: *board_index,
+                seat: *seat,
+                amount: *amount,
+            },
+            TimelineEventKind::RabbitHuntPeek { cards, not_dealt } => {
+                TimelineEventKindDto::RabbitHuntPeek {
+                    cards: cards.iter().map(|c| c.0).collect(),
+                    not_dealt: *not_dealt,
+                }
+            }
+        };
+        Self {
+            street: entry.street.into(),
+            kind,
+        }
+    }
+}
+
+impl From<HandTimelineEntryDto> for HandTimelineEntry {
+    fn from(entry: HandTimelineEntryDto) -> Self {
+        let kind = match entry.kind {
+            TimelineEventKindDto::PostBlind {
+                seat,
+                amount,
+                is_small_blind,
+            } => TimelineEventKind::PostBlind {
+                seat,
+                amount,
+                is_small_blind,
+            },
+            TimelineEventKindDto::PostAnte {
+                seat,
+                amount,
+                is_big_blind_ante,
+            } => TimelineEventKind::PostAnte {
+                seat,
+                amount,
+                is_big_blind_ante,
+            },
+            TimelineEventKindDto::Straddle { seat, kind, amount } => TimelineEventKind::Straddle {
+                seat,
+                kind: kind.into(),
+                amount,
+            },
+            TimelineEventKindDto::BombPotAnte { seat, amount } => {
+                TimelineEventKind::BombPotAnte { seat, amount }
+            }
+            TimelineEventKindDto::Check { seat } => TimelineEventKind::Check { seat },
+            TimelineEventKindDto::Bet { seat, amount } => TimelineEventKind::Bet { seat, amount },
+            TimelineEventKindDto::Call { seat, amount } => TimelineEventKind::Call { seat, amount },
+            TimelineEventKindDto::RaiseTo { seat, amount } => {
+                TimelineEventKind::RaiseTo { seat, amount }
+            }
+            TimelineEventKindDto::Fold { seat } => TimelineEventKind::Fold { seat },
+            TimelineEventKindDto::DisconnectAutoAction { seat, action } => {
+                TimelineEventKind::DisconnectAutoAction {
+                    seat,
+                    action: action.into(),
+                }
+            }
+            TimelineEventKindDto::SidePotFormed {
+                pot_index,
+                amount,
+                eligible_seats,
+            } => TimelineEventKind::SidePotFormed {
+                pot_index: pot_index as usize,
+                amount,
+                eligible_seats,
+            },
+            TimelineEventKindDto::RitConsent {
+                accepted,
+                contenders,
+            } => TimelineEventKind::RitConsent {
+                accepted,
+                contenders,
+            },
+            TimelineEventKindDto::BoardDealt { board_index, cards } => {
+                TimelineEventKind::BoardDealt {
+                    board_index,
+                    cards: cards.into_iter().map(Card).collect(),
+                }
+            }
+            TimelineEventKindDto::ShowdownEval {
+                board_index,
+                seat,
+                category,
+                best_five,
+            } => TimelineEventKind::ShowdownEval {
+                board_index,
+                seat,
+                category: category.into(),
+                best_five: best_five.map(Card),
+            },
+            TimelineEventKindDto::PotAward {
+                pot_index,
+                board_index,
+                seat,
+                amount,
+            } => TimelineEventKind::PotAward {
+                pot_index: pot_index as usize,
+                board_index,
+                seat,
+                amount,
+            },
+            TimelineEventKindDto::RabbitHuntPeek { cards, not_dealt } => {
+                TimelineEventKind::RabbitHuntPeek {
+                    cards: cards.into_iter().map(Card).collect(),
+                    not_dealt,
+                }
+            }
+        };
+        Self {
+            street: entry.street.into(),
+            kind,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct CompletedHandDto {
     pub hand_id: u64,
     pub timestamp_ms: u64,
@@ -268,7 +689,10 @@ pub(crate) struct CompletedHandDto {
     pub board_b: Option<Vec<u8>>,
     pub rabbit_hunt_cards: Vec<u8>,
     pub participants: Vec<HandParticipantDto>,
+    #[serde(default)]
     pub timeline_debug: Vec<String>,
+    #[serde(default)]
+    pub timeline: Vec<HandTimelineEntryDto>,
 }
 
 impl From<&CompletedHandRecord> for CompletedHandDto {
@@ -317,6 +741,7 @@ impl From<&CompletedHandRecord> for CompletedHandDto {
                 })
                 .collect(),
             timeline_debug: r.timeline.iter().map(|e| format!("{e:?}")).collect(),
+            timeline: r.timeline.iter().map(HandTimelineEntryDto::from).collect(),
         }
     }
 }
@@ -367,7 +792,11 @@ impl CompletedHandDto {
                     revealed_mask: p.revealed_mask,
                 })
                 .collect(),
-            timeline: Vec::<HandTimelineEntry>::new(),
+            timeline: self
+                .timeline
+                .into_iter()
+                .map(HandTimelineEntry::from)
+                .collect(),
         }
     }
 }
@@ -516,5 +945,97 @@ impl RedactedReplayDto {
             text_summary: self.text_summary,
             anonymized: self.anonymized,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poker_core::{HandCategory, Street};
+
+    #[test]
+    fn completed_hand_dto_round_trips_timeline_and_handles_legacy_json() {
+        let record = CompletedHandRecord {
+            hand_id: HandId(1),
+            timestamp_ms: 1_700_000_000_000,
+            table_id: TableId(42),
+            club_id: Some(ClubId(7)),
+            variant: Variant::Nlh,
+            small_blind: 10,
+            big_blind: 20,
+            ante: 5,
+            big_blind_ante: true,
+            straddle: Some((3, StraddleKind::Utg)),
+            is_bomb_pot: false,
+            is_double_board: false,
+            is_run_it_twice: false,
+            dealer_seat: 0,
+            board_a: vec![Card(0), Card(1), Card(2), Card(3), Card(4)],
+            board_b: None,
+            participants: vec![HandParticipantRecord {
+                seat: 0,
+                player_id: UserId(10),
+                display_name: "Alice".to_owned(),
+                starting_stack: 1000,
+                ending_stack: 1040,
+                net_delta: 40,
+                dealt_hole_cards: vec![Card(51), Card(50)],
+                revealed_mask: 0b11,
+            }],
+            timeline: vec![
+                HandTimelineEntry {
+                    street: Street::Preflop,
+                    kind: TimelineEventKind::PostBlind {
+                        seat: 0,
+                        amount: 10,
+                        is_small_blind: true,
+                    },
+                },
+                HandTimelineEntry {
+                    street: Street::Preflop,
+                    kind: TimelineEventKind::RaiseTo {
+                        seat: 0,
+                        amount: 40,
+                    },
+                },
+                HandTimelineEntry {
+                    street: Street::River,
+                    kind: TimelineEventKind::ShowdownEval {
+                        board_index: 0,
+                        seat: 0,
+                        category: HandCategory::OnePair,
+                        best_five: [Card(51), Card(50), Card(0), Card(1), Card(2)],
+                    },
+                },
+                HandTimelineEntry {
+                    street: Street::River,
+                    kind: TimelineEventKind::PotAward {
+                        pot_index: 0,
+                        board_index: 0,
+                        seat: 0,
+                        amount: 40,
+                    },
+                },
+                HandTimelineEntry {
+                    street: Street::Flop,
+                    kind: TimelineEventKind::RabbitHuntPeek {
+                        cards: vec![Card(10)],
+                        not_dealt: true,
+                    },
+                },
+            ],
+        };
+
+        let dto = CompletedHandDto::from(&record);
+        let json = serde_json::to_value(&dto).unwrap();
+        let decoded: CompletedHandDto = serde_json::from_value(json.clone()).unwrap();
+        let round_tripped = decoded.into_record();
+        assert_eq!(round_tripped.timeline, record.timeline);
+
+        // Legacy rows without `timeline` field deserialize cleanly with empty timeline.
+        let mut legacy = json;
+        legacy.as_object_mut().unwrap().remove("timeline");
+        let legacy_dto: CompletedHandDto = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_dto.into_record().timeline.is_empty());
     }
 }

@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"struct":["ActiveTableDevice","AuthServiceConfig","AuthSessionResult","InMemoryAuthService"],"trait":["AuthPort"]};

@@ -7,6 +7,7 @@ description = "Durable PostgreSQL (sqlx) repository implementations for auth, cl
 
 [dependencies]
 poker-core = { path = "../poker-core" }
+poker-wal = { path = "../poker-wal" }
 poker-auth = { path = "../poker-auth" }
 poker-clubs = { path = "../poker-clubs" }
 poker-ledger = { path = "../poker-ledger" }

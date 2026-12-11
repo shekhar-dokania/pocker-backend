@@ -1,1 +1,0 @@
-{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["axum","metrics","metrics_exporter_prometheus","poker_eval","poker_infra","poker_pg","rustls","rustls_pemfile","serde","serde_json","tokio","tokio_rustls","tower","tower_http","tracing","tracing_subscriber"]}

@@ -2106,9 +2106,9 @@ fn request_rabbit_hunt(
 
     let board_len = last.record.board_a.len();
     let count = match board_len {
-        0 => 3, // Preflop ended -> peek Flop
-        3 => 1, // Flop ended -> peek Turn
-        4 => 1, // Turn ended -> peek River
+        0 => 5, // Preflop ended -> reveal Flop, Turn, and River
+        3 => 2, // Flop ended -> reveal Turn and River
+        4 => 1, // Turn ended -> reveal River
         _ => {
             return Err(EngineError::RabbitHuntUnavailable(
                 "board already complete",

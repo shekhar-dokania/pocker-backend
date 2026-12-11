@@ -16,10 +16,16 @@ pub mod codec;
 pub mod history_repo;
 pub mod ledger_repo;
 pub mod pool;
+pub mod table_repo;
+pub mod wal_repo;
 
 pub use auth_repo::PgAuthRepo;
 pub use billing_repo::PgBillingRepo;
-pub use club_repo::PgClubRepo;
+pub use club_repo::{
+    ClubInvitePreview, ClubInviteSummary, ClubMemberEntry, PgClubRepo, UserClubSummary,
+};
 pub use history_repo::PgHistoryRepo;
-pub use ledger_repo::PgLedgerRepo;
+pub use ledger_repo::{ClubCycleTableEntry, ClubLedgerCycleSummary, PgLedgerRepo};
 pub use pool::{connect_and_migrate, run_migrations, PgPoolConfig};
+pub use table_repo::{PersistedTableRecord, PgTableRepo, TableLedgerSessionRecord};
+pub use wal_repo::PgWalStore;

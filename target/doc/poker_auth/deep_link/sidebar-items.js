@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"enum":["DeepLinkTarget"],"struct":["DeepLinkRegistry","DeferredDeepLinkIntent"]};

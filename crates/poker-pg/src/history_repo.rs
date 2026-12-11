@@ -1,12 +1,15 @@
 //! PostgreSQL implementation of [`poker_history::HistorySink`] and [`poker_history::HistoryQueryPort`].
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use poker_core::{CompletedHandRecord, HandId, TableId, TimelineEventKind, UserId, Variant};
 use poker_history::{
     anonymize_replay, project_hand, BoxFuture, HandSummary, HistoryError, HistoryQueryPort,
     HistorySink, RedactedHandReplay, RetentionPolicy, ShareOptions, ShareSlug,
 };
 use sqlx::{PgPool, Row};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::codec::{CompletedHandDto, RedactedReplayDto};
 
@@ -16,6 +19,8 @@ pub struct PgHistoryRepo {
     pool: PgPool,
     tx: mpsc::UnboundedSender<CompletedHandRecord>,
     retention: RetentionPolicy,
+    pending: Arc<AtomicUsize>,
+    drained_notify: Arc<Notify>,
 }
 
 impl PgHistoryRepo {
@@ -23,10 +28,17 @@ impl PgHistoryRepo {
     pub fn new(pool: PgPool, retention: RetentionPolicy) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<CompletedHandRecord>();
         let writer_pool = pool.clone();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let drained_notify = Arc::new(Notify::new());
+        let pending_worker = Arc::clone(&pending);
+        let notify_worker = Arc::clone(&drained_notify);
 
         tokio::spawn(async move {
             while let Some(record) = rx.recv().await {
                 let _ = Self::persist_hand(&writer_pool, &record).await;
+                if pending_worker.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    notify_worker.notify_waiters();
+                }
             }
         });
 
@@ -34,6 +46,8 @@ impl PgHistoryRepo {
             pool,
             tx,
             retention,
+            pending,
+            drained_notify,
         }
     }
 
@@ -55,18 +69,29 @@ impl PgHistoryRepo {
             Variant::Nlh => "Nlh",
             Variant::Plo4 => "Plo4",
         };
+        let table_hand_number = record.hand_id.0 as i64;
 
         let mut tx = pool.begin().await.map_err(|_| HistoryError::NotFound)?;
 
-        sqlx::query(
+        let storage_hand_id: i64 =
+            sqlx::query_scalar("SELECT nextval('hand_records_global_id_seq')")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| HistoryError::NotFound)?;
+
+        let inserted = sqlx::query(
             "INSERT INTO hand_records
-             (hand_id, table_id, club_id, timestamp_ms, variant, small_blind, big_blind, total_pot,
+             (hand_id, table_id, table_hand_number, club_id, timestamp_ms, variant, small_blind, big_blind, total_pot,
               is_double_board, is_run_it_twice, went_to_showdown, has_rabbit_hunt, record_json, created_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-             ON CONFLICT (hand_id) DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             ON CONFLICT (table_id, table_hand_number) DO UPDATE
+             SET has_rabbit_hunt = EXCLUDED.has_rabbit_hunt,
+                 record_json = EXCLUDED.record_json
+             RETURNING hand_id",
         )
-        .bind(record.hand_id.0 as i64)
+        .bind(storage_hand_id)
         .bind(record.table_id.0 as i64)
+        .bind(table_hand_number)
         .bind(record.club_id.map(|c| c.0 as i64))
         .bind(record.timestamp_ms as i64)
         .bind(variant_s)
@@ -79,23 +104,26 @@ impl PgHistoryRepo {
         .bind(has_rabbit)
         .bind(record_val)
         .bind(record.timestamp_ms as i64)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|_| HistoryError::NotFound)?;
 
-        for p in &record.participants {
-            sqlx::query(
-                "INSERT INTO hand_participants (hand_id, user_id, seat, net_delta)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (hand_id, user_id) DO NOTHING",
-            )
-            .bind(record.hand_id.0 as i64)
-            .bind(p.player_id.0 as i64)
-            .bind(i16::from(p.seat))
-            .bind(p.net_delta)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| HistoryError::NotFound)?;
+        if let Some(row) = inserted {
+            let persisted_hand_id: i64 = row.try_get("hand_id").map_err(|_| HistoryError::NotFound)?;
+            for p in &record.participants {
+                sqlx::query(
+                    "INSERT INTO hand_participants (hand_id, user_id, seat, net_delta)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (hand_id, user_id) DO NOTHING",
+                )
+                .bind(persisted_hand_id)
+                .bind(p.player_id.0 as i64)
+                .bind(i16::from(p.seat))
+                .bind(p.net_delta)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| HistoryError::NotFound)?;
+            }
         }
 
         tx.commit().await.map_err(|_| HistoryError::NotFound)?;
@@ -132,7 +160,11 @@ impl PgHistoryRepo {
 
 impl HistorySink for PgHistoryRepo {
     fn enqueue_hand_record(&self, record: CompletedHandRecord) {
-        let _ = self.tx.send(record);
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.tx.send(record).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            self.drained_notify.notify_waiters();
+        }
     }
 }
 
@@ -144,9 +176,11 @@ impl HistoryQueryPort for PgHistoryRepo {
         cursor: Option<u64>,
     ) -> BoxFuture<'_, Result<Vec<HandSummary>, HistoryError>> {
         Box::pin(async move {
-            let cursor_val = cursor.unwrap_or(u64::MAX) as i64;
+            let cursor_val = cursor
+                .unwrap_or(i64::MAX as u64)
+                .min(i64::MAX as u64) as i64;
             let rows = sqlx::query(
-                "SELECT h.record_json, h.total_pot, h.went_to_showdown, h.has_rabbit_hunt,
+                "SELECT h.hand_id, h.record_json, h.total_pot, h.went_to_showdown, h.has_rabbit_hunt,
                         EXISTS(SELECT 1 FROM hand_bookmarks b WHERE b.user_id = $3 AND b.hand_id = h.hand_id) AS bookmarked
                  FROM hand_records h
                  WHERE h.table_id = $1 AND h.hand_id < $2
@@ -162,6 +196,9 @@ impl HistoryQueryPort for PgHistoryRepo {
 
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
+                let row_hand_id = row
+                    .try_get::<i64, _>("hand_id")
+                    .map_err(|_| HistoryError::NotFound)? as u64;
                 let val: serde_json::Value = row
                     .try_get("record_json")
                     .map_err(|_| HistoryError::NotFound)?;
@@ -179,7 +216,7 @@ impl HistoryQueryPort for PgHistoryRepo {
                 let bookmarked = row.try_get::<bool, _>("bookmarked").unwrap_or(false);
 
                 out.push(HandSummary {
-                    hand_id: record.hand_id,
+                    hand_id: HandId(row_hand_id),
                     timestamp_ms: record.timestamp_ms,
                     table_id: record.table_id,
                     club_id: record.club_id,
@@ -310,6 +347,20 @@ impl HistoryQueryPort for PgHistoryRepo {
             let dto: RedactedReplayDto =
                 serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
             Ok(dto.into_replay())
+        })
+    }
+
+    fn flush_pending(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            loop {
+                let notified = self.drained_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.pending.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
         })
     }
 }

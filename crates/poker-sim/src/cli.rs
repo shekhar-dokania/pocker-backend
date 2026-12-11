@@ -426,6 +426,7 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
                 signal: SignalQuality::Good,
                 timebank_remaining_ms: s.timebank_ms as u32,
                 is_straddling: false,
+                avatar_id: String::new(),
             }
         })
         .collect();

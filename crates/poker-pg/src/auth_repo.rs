@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use poker_auth::{
-    verify_jwt, AuthClaims, AuthError, AuthPort, BoxFuture, ConnId, JwtConfig, SystemClock,
-    TableId, Timestamp, UserId,
+    sign_jwt, verify_jwt, AuthClaims, AuthError, AuthPort, BoxFuture, Clock, ConnId, JwtConfig,
+    SystemClock, TableId, Timestamp, UserId,
 };
 use sqlx::{PgPool, Row};
 
@@ -156,6 +156,119 @@ impl PgAuthRepo {
             .try_get("ticket_id")
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg ticket_id: {e}")))?;
         Ok(id as u64)
+    }
+
+    /// Fetch `(display_name, age_verified_18_plus)` for an existing user.
+    pub async fn get_user_profile(&self, user_id: UserId) -> Result<(String, bool), AuthError> {
+        let row = sqlx::query(
+            "SELECT display_name, age_verified_18_plus FROM users WHERE user_id = $1",
+        )
+        .bind(user_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get profile: {e}")))?;
+
+        let Some(row) = row else {
+            return Err(AuthError::UserNotFound(user_id));
+        };
+        let name: String = row
+            .try_get("display_name")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg display_name: {e}")))?;
+        let age_ok: bool = row
+            .try_get("age_verified_18_plus")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg age col: {e}")))?;
+        Ok((name, age_ok))
+    }
+
+    /// Fetch `(display_name, age_verified_18_plus, avatar_id)` for an existing user.
+    pub async fn get_user_profile_with_avatar(
+        &self,
+        user_id: UserId,
+    ) -> Result<(String, bool, Option<String>), AuthError> {
+        let row = sqlx::query(
+            "SELECT display_name, age_verified_18_plus, avatar_id FROM users WHERE user_id = $1",
+        )
+        .bind(user_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get profile: {e}")))?;
+
+        let Some(row) = row else {
+            return Err(AuthError::UserNotFound(user_id));
+        };
+        let name: String = row
+            .try_get("display_name")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg display_name: {e}")))?;
+        let age_ok: bool = row
+            .try_get("age_verified_18_plus")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg age col: {e}")))?;
+        let avatar_id: Option<String> = row
+            .try_get("avatar_id")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg avatar_id col: {e}")))?;
+        Ok((name, age_ok, avatar_id))
+    }
+
+    /// Update the preset `avatar_id` for an existing user (`None` clears back to initials).
+    pub async fn update_user_avatar(
+        &self,
+        user_id: UserId,
+        avatar_id: Option<&str>,
+    ) -> Result<(), AuthError> {
+        let res = sqlx::query("UPDATE users SET avatar_id = $2 WHERE user_id = $1")
+            .bind(user_id.0 as i64)
+            .bind(avatar_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg update avatar: {e}")))?;
+        if res.rows_affected() == 0 {
+            return Err(AuthError::UserNotFound(user_id));
+        }
+        Ok(())
+    }
+
+    /// Load all non-empty `(user_id, avatar_id)` mappings for startup cache hydration.
+    pub async fn list_user_avatars(&self) -> Result<HashMap<UserId, String>, AuthError> {
+        let rows = sqlx::query(
+            "SELECT user_id, avatar_id FROM users WHERE avatar_id IS NOT NULL AND avatar_id <> ''",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg list avatars: {e}")))?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let uid: i64 = row
+                .try_get("user_id")
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg user_id: {e}")))?;
+            let avatar: String = row
+                .try_get("avatar_id")
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg avatar_id: {e}")))?;
+            if uid > 0 && !avatar.is_empty() {
+                out.insert(UserId(uid as u64), avatar);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sign a fresh HS256 access JWT for `user_id` using this repository's [`JwtConfig`].
+    pub fn issue_access_token(
+        &self,
+        user_id: UserId,
+        age_verified_18_plus: bool,
+    ) -> Result<String, AuthError> {
+        let now = SystemClock.now();
+        let ttl_secs = self.jwt.access_ttl_secs.max(7 * 24 * 3600);
+        let jti = format!("jti-{}-{}", user_id.0, now.as_secs());
+        let sid = format!("sid-{}-{}", user_id.0, now.as_secs());
+        let claims = AuthClaims::for_user(
+            user_id,
+            &self.jwt.issuer,
+            now,
+            ttl_secs,
+            jti,
+            sid,
+            age_verified_18_plus,
+        );
+        sign_jwt(&claims, &self.jwt.secret)
     }
 
     /// Access underlying pool for readiness checks.

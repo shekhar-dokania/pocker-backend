@@ -1,6 +1,7 @@
 //! NATS JetStream durable regional [`poker_wal::WalStore`] and envelope [`poker_wal::KeyProvider`].
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_nats::jetstream::context::Publish;
@@ -42,6 +43,10 @@ impl Default for NatsWalConfig {
 pub struct NatsWalStore {
     js: JetStreamContext,
     cfg: NatsWalConfig,
+    /// Tracks the latest JetStream stream sequence (`ack.sequence`) per table subject
+    /// so `Nats-Expected-Last-Subject-Sequence` uses the true stream sequence instead of
+    /// per-table `wal_seq`.
+    last_stream_seq: Arc<Mutex<HashMap<TableId, u64>>>,
 }
 
 impl NatsWalStore {
@@ -51,14 +56,22 @@ impl NatsWalStore {
             .await
             .map_err(|e| WalError::CorruptedPayload(format!("nats connect: {e}")))?;
         let js = async_nats::jetstream::new(client);
-        let store = Self { js, cfg };
+        let store = Self {
+            js,
+            cfg,
+            last_stream_seq: Arc::new(Mutex::new(HashMap::new())),
+        };
         store.ensure_topology().await?;
         Ok(store)
     }
 
     /// Wrap an existing [`JetStreamContext`].
     pub fn from_jetstream(js: JetStreamContext, cfg: NatsWalConfig) -> Self {
-        Self { js, cfg }
+        Self {
+            js,
+            cfg,
+            last_stream_seq: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Ensure the JetStream stream and KV snapshot bucket exist.
@@ -105,8 +118,13 @@ impl WalStore for NatsWalStore {
             let subject = self.table_subject(entry.table_id);
             let frame = encode_wal_frame(&entry);
             let mut pub_req = Publish::build().payload(frame.into());
-            if entry.wal_seq > 1 {
-                pub_req = pub_req.expected_last_subject_sequence(entry.wal_seq - 1);
+            let expected_stream_seq = self
+                .last_stream_seq
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&entry.table_id).copied());
+            if let Some(prev_seq) = expected_stream_seq {
+                pub_req = pub_req.expected_last_subject_sequence(prev_seq);
             }
             let ack = self
                 .js
@@ -115,7 +133,9 @@ impl WalStore for NatsWalStore {
                 .map_err(|e| WalError::CorruptedPayload(format!("jetstream publish: {e}")))?
                 .await
                 .map_err(|e| WalError::CorruptedPayload(format!("jetstream ack: {e}")))?;
-            let _ = ack.sequence;
+            if let Ok(mut g) = self.last_stream_seq.lock() {
+                g.insert(entry.table_id, ack.sequence);
+            }
             Ok(entry.wal_seq)
         })
     }

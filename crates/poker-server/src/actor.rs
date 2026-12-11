@@ -1,6 +1,8 @@
 //! Single-writer `TableActor`, delta ring buffer (`N = 128`), `SessionMeter`, and proto projection.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -95,6 +97,68 @@ pub struct TableMetadata {
     pub created_at_ms: u64,
 }
 
+/// One player session row in a table-level ledger (either live seated or closed).
+#[derive(Clone, Debug)]
+pub struct TableLedgerSessionEntry {
+    /// Player user ID.
+    pub user_id: UserId,
+    /// Player display name.
+    pub display_name: String,
+    /// Total chips bought in during this sit-down session.
+    pub chips_in: u64,
+    /// Current stack (if seated) or final cash-out (if stood up / terminated).
+    pub chips_out: u64,
+    /// Net delta (`chips_out - chips_in`).
+    pub net_delta: i64,
+    /// Number of hands played during this sit-down session.
+    pub hands_played: u32,
+    /// Whether the player is currently seated at the table.
+    pub is_seated: bool,
+    /// Close timestamp in ms (`None` while seated).
+    pub closed_at_ms: Option<u64>,
+}
+
+/// Live snapshot of a running table's ledger (closed sessions + currently seated players).
+#[derive(Clone, Debug)]
+pub struct TableLedgerSnapshot {
+    /// Whether termination has been requested and is waiting for the current hand to finish.
+    pub terminating: bool,
+    /// All closed sessions and currently seated live entries.
+    pub entries: Vec<TableLedgerSessionEntry>,
+}
+
+/// Outcome of an admin/manager/host table termination request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminateTableOutcome {
+    /// No hand was in progress; the table flushed all seated stacks and closed immediately.
+    TerminatedNow,
+    /// A hand was in progress; termination is scheduled as soon as the hand settles.
+    ScheduledAfterHand,
+}
+
+/// Async callback invoked whenever a player stands up and closes a table session.
+pub type TableSessionClosedHook = Arc<
+    dyn Fn(TableId, Option<ClubId>, TableLedgerSessionEntry) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Async callback invoked when a table finishes terminating (immediately or after the final hand).
+/// Arguments: `(table_id, newly_flushed_seated_sessions, all_table_sessions, terminated_at_ms)`.
+pub type TableFinalizedHook = Arc<
+    dyn Fn(
+            TableId,
+            Vec<TableLedgerSessionEntry>,
+            Vec<TableLedgerSessionEntry>,
+            u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Shared live user avatar registry (`UserId -> preset avatar_id`).
+pub type AvatarRegistry = Arc<std::sync::RwLock<HashMap<UserId, String>>>;
+
 /// Port bundle injected into every [`TableActor`].
 #[derive(Clone)]
 pub struct ActorPorts {
@@ -110,6 +174,10 @@ pub struct ActorPorts {
     pub directory: Arc<RegionDirectory>,
     /// UGC chat profanity filter.
     pub moderation: ModerationFilter,
+    /// Optional hook to persist closed per-table player sessions.
+    pub on_session_closed: Option<TableSessionClosedHook>,
+    /// Live user avatar lookup (`UserId -> avatar_id`).
+    pub avatars: AvatarRegistry,
 }
 
 #[derive(Clone)]
@@ -202,6 +270,20 @@ pub enum ActorInput {
         /// Reply channel `(server_seq, wal_seq)`.
         reply: mpsc::Sender<(u64, u64)>,
     },
+    /// Retrieve live table ledger (closed sessions + currently seated players).
+    SnapshotLedger {
+        /// Reply channel.
+        reply: oneshot::Sender<TableLedgerSnapshot>,
+    },
+    /// Request graceful table termination (immediate if between hands, else after current hand).
+    RequestTerminate {
+        /// Hook executed once the actor flushes final stacks and closes sockets.
+        on_finalized: TableFinalizedHook,
+        /// Reply channel indicating immediate vs scheduled termination.
+        reply: oneshot::Sender<TerminateTableOutcome>,
+    },
+    /// Broadcast fresh redacted snapshots to all connected clients (e.g. after avatar update).
+    RefreshSnapshots,
     /// Simulate an abrupt worker crash (`SIGKILL`) without clean shutdown.
     CrashImmediately,
     /// Graceful shutdown (optional completion ack after flushing WAL/sockets).
@@ -243,6 +325,18 @@ impl TableActorHandle {
             .map_err(|_| "table actor offline".to_owned())?;
         rx.recv()
             .map_err(|_| "table actor dropped reply".to_owned())?
+    }
+
+    /// Async version of [`TableActorHandle::apply_command`] for Tokio request handlers.
+    pub async fn apply_command_async(
+        &self,
+        cmd: EngineCommand,
+        timestamp_ms: u64,
+    ) -> Result<Vec<EngineEvent>, String> {
+        let handle = self.clone();
+        tokio::task::spawn_blocking(move || handle.apply_command(cmd, timestamp_ms))
+            .await
+            .map_err(|e| format!("apply_command task join error: {e}"))?
     }
 
     /// Fetch a strictly redacted [`PlayerView`] from the actor.
@@ -289,6 +383,32 @@ impl TableActorHandle {
             .map_err(|_| "table actor offline".to_owned())?;
         rx.recv()
             .map_err(|_| "table actor dropped reply".to_owned())
+    }
+
+    /// Fetch live table ledger snapshot asynchronously.
+    pub async fn snapshot_ledger_async(&self) -> Result<TableLedgerSnapshot, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::SnapshotLedger { reply })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped ledger reply".to_owned())
+    }
+
+    /// Request graceful table termination (immediate if between hands, else after current hand).
+    pub async fn request_terminate_async(
+        &self,
+        on_finalized: TableFinalizedHook,
+    ) -> Result<TerminateTableOutcome, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::RequestTerminate {
+                on_finalized,
+                reply,
+            })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped terminate reply".to_owned())
     }
 
     /// Crash the actor loop immediately (simulating worker `SIGKILL`).
@@ -405,6 +525,22 @@ fn spawn_actor_loop(
                             let _ = reply.send(());
                             break;
                         }
+                        Some(ActorInput::RequestTerminate {
+                            on_finalized,
+                            reply,
+                        }) => {
+                            let cur_ms = now_ms();
+                            actor.on_terminated_hook = Some(on_finalized);
+                            if actor.wal.state().hand.is_none() {
+                                actor.finalize_and_close_clients(cur_ms).await;
+                                alive_clone.store(false, Ordering::SeqCst);
+                                let _ = reply.send(TerminateTableOutcome::TerminatedNow);
+                                break;
+                            } else {
+                                actor.schedule_terminate_after_hand(cur_ms);
+                                let _ = reply.send(TerminateTableOutcome::ScheduledAfterHand);
+                            }
+                        }
                         Some(msg) => {
                             actor.handle_message(msg).await;
                         }
@@ -417,6 +553,11 @@ fn spawn_actor_loop(
                 _ = interval.tick() => {
                     let cur_ms = now_ms();
                     actor.on_timer_tick(cur_ms).await;
+                    if actor.should_finalize_termination(cur_ms) {
+                        actor.finalize_and_close_clients(cur_ms).await;
+                        alive_clone.store(false, Ordering::SeqCst);
+                        break;
+                    }
                     if cur_ms.saturating_sub(last_lease_renew_ms) >= 3_000 {
                         last_lease_renew_ms = cur_ms;
                         let _ = actor.ports.directory.renew_lease(
@@ -453,6 +594,55 @@ struct TableActor {
     /// Tracks players' cumulative buy-ins in this table session for `SessionChipRecord`.
     session_chips_in: HashMap<UserId, u64>,
     session_started_ms: HashMap<UserId, u64>,
+    session_hands_played: HashMap<UserId, u32>,
+    player_display_names: HashMap<UserId, String>,
+    closed_table_sessions: Vec<TableLedgerSessionEntry>,
+    /// Post-hand auto-deal deadline (`cur_ms` threshold) after Show/Muck window.
+    auto_deal_deadline_ms: Option<u64>,
+    /// Automatic inactivity pause tracking.
+    inactivity_pause_ms: u64,
+    last_human_activity_ms: u64,
+    hand_had_human_action: bool,
+    consecutive_afk_hands: u32,
+    /// Graceful end-of-hand termination state.
+    pending_terminate: bool,
+    terminate_deadline_ms: Option<u64>,
+    on_terminated_hook: Option<TableFinalizedHook>,
+}
+
+const AUTO_DEAL_DELAY_MS: u64 = 5_000;
+const AUTO_DEAL_AFTER_MUCK_MS: u64 = 1_500;
+const AUTO_DEAL_AFTER_SHOW_MS: u64 = 3_500;
+const AUTO_DEAL_AFTER_RABBIT_HUNT_MS: u64 = 4_500;
+const TERMINATE_POST_HAND_DELAY_MS: u64 = 2_500;
+/// Pause reason emitted when all players at the table are inactive.
+pub const INACTIVITY_PAUSE_REASON: &str = "Paused due to player inactivity";
+const DEFAULT_INACTIVITY_PAUSE_SECS: u64 = 300;
+const MAX_CONSECUTIVE_AFK_HANDS: u32 = 2;
+
+fn configured_inactivity_pause_ms() -> u64 {
+    std::env::var("POKER_INACTIVITY_PAUSE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.max(10))
+        .unwrap_or(DEFAULT_INACTIVITY_PAUSE_SECS)
+        .saturating_mul(1_000)
+}
+
+fn generate_auto_deal_seed(table_id: u64, t_ms: u64) -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut seed).is_ok() {
+            return seed;
+        }
+    }
+    let mix = table_id.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(t_ms);
+    for (i, chunk) in seed.chunks_exact_mut(8).enumerate() {
+        let v = mix.rotate_left((i as u32) * 17) ^ (t_ms.wrapping_add(i as u64));
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+    seed
 }
 
 impl TableActor {
@@ -471,7 +661,16 @@ impl TableActor {
         if let Some(max_tick) = wal.applied_billing_ticks().iter().max() {
             meter.next_tick_index = max_tick + 1;
         }
-        meter.last_meter_ms = now_ms();
+        let init_ms = now_ms();
+        meter.last_meter_ms = init_ms;
+        let mut session_chips_in = HashMap::new();
+        let mut player_display_names = HashMap::new();
+        for seat in wal.state().seats.iter().flatten() {
+            session_chips_in.insert(seat.player_id, seat.stack);
+            if !seat.display_name.is_empty() {
+                player_display_names.insert(seat.player_id, seat.display_name.clone());
+            }
+        }
         Self {
             wal,
             metadata,
@@ -483,8 +682,166 @@ impl TableActor {
             user_conns: HashMap::new(),
             meter,
             last_wal_session_id: 1,
-            session_chips_in: HashMap::new(),
+            session_chips_in,
             session_started_ms: HashMap::new(),
+            session_hands_played: HashMap::new(),
+            player_display_names,
+            closed_table_sessions: Vec::new(),
+            auto_deal_deadline_ms: None,
+            inactivity_pause_ms: configured_inactivity_pause_ms(),
+            last_human_activity_ms: init_ms,
+            hand_had_human_action: false,
+            consecutive_afk_hands: 0,
+            pending_terminate: false,
+            terminate_deadline_ms: None,
+            on_terminated_hook: None,
+        }
+    }
+
+    fn record_human_activity(&mut self, t_ms: u64) {
+        self.last_human_activity_ms = self.last_human_activity_ms.max(t_ms);
+        self.consecutive_afk_hands = 0;
+    }
+
+    fn build_ledger_snapshot(&self) -> TableLedgerSnapshot {
+        let mut entries = self.closed_table_sessions.clone();
+        for seat in self.wal.state().seats.iter().flatten() {
+            let chips_in = self
+                .session_chips_in
+                .get(&seat.player_id)
+                .copied()
+                .unwrap_or(seat.stack);
+            let chips_out = seat.stack;
+            let hands_played = self
+                .session_hands_played
+                .get(&seat.player_id)
+                .copied()
+                .unwrap_or(0);
+            let display_name = if !seat.display_name.is_empty() {
+                seat.display_name.clone()
+            } else {
+                self.player_display_names
+                    .get(&seat.player_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Player #{}", seat.player_id.0))
+            };
+            entries.push(TableLedgerSessionEntry {
+                user_id: seat.player_id,
+                display_name,
+                chips_in,
+                chips_out,
+                net_delta: chips_out as i64 - chips_in as i64,
+                hands_played,
+                is_seated: true,
+                closed_at_ms: None,
+            });
+        }
+        TableLedgerSnapshot {
+            terminating: self.pending_terminate,
+            entries,
+        }
+    }
+
+    fn schedule_terminate_after_hand(&mut self, t_ms: u64) {
+        self.pending_terminate = true;
+        self.auto_deal_deadline_ms = None;
+        let notice = ServerEnvelope::new(
+            self.server_seq,
+            t_ms,
+            ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
+                    message: "Table closing after this hand finishes.".to_owned(),
+                })),
+            }),
+        );
+        for c in self.clients.values() {
+            c.outbound.push_envelope(&notice);
+        }
+    }
+
+    fn should_finalize_termination(&self, cur_ms: u64) -> bool {
+        self.pending_terminate
+            && self.wal.state().hand.is_none()
+            && self.terminate_deadline_ms.is_some_and(|dl| cur_ms >= dl)
+    }
+
+    async fn finalize_and_close_clients(&mut self, t_ms: u64) {
+        let mut flushed = Vec::new();
+        let seated: Vec<(UserId, String, u64)> = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .map(|s| (s.player_id, s.display_name.clone(), s.stack))
+            .collect();
+
+        for (player_id, seat_name, stack) in seated {
+            let chips_in = self.session_chips_in.remove(&player_id).unwrap_or(stack);
+            self.session_started_ms.remove(&player_id);
+            let hands_played = self.session_hands_played.remove(&player_id).unwrap_or(0);
+            let display_name = if !seat_name.is_empty() {
+                seat_name
+            } else {
+                self.player_display_names
+                    .get(&player_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Player #{}", player_id.0))
+            };
+            let entry = TableLedgerSessionEntry {
+                user_id: player_id,
+                display_name,
+                chips_in,
+                chips_out: stack,
+                net_delta: stack as i64 - chips_in as i64,
+                hands_played,
+                is_seated: false,
+                closed_at_ms: Some(t_ms),
+            };
+            if let Some(cid) = self.metadata.club_id {
+                let session_id = SessionId(self.last_wal_session_id);
+                self.last_wal_session_id += 1;
+                let tx_id = TransferId(
+                    (self.metadata.table_id.0 << 32) ^ (session_id.0 << 16) ^ player_id.0,
+                );
+                let _ = self
+                    .ports
+                    .ledger
+                    .close_player_session(PlayerSessionClose {
+                        transfer_id: tx_id,
+                        session_id,
+                        club_id: poker_ledger::ClubId(cid.0),
+                        table_id: poker_ledger::TableId(self.metadata.table_id.0),
+                        user_id: poker_ledger::UserId(player_id.0),
+                        chips_in: Some(chips_in),
+                        chips_out: stack,
+                        hands_played,
+                        closed_at: t_ms,
+                    })
+                    .await;
+            }
+            self.closed_table_sessions.push(entry.clone());
+            flushed.push(entry);
+        }
+
+        let all_sessions = self.closed_table_sessions.clone();
+        if let Some(hook) = self.on_terminated_hook.take() {
+            hook(self.metadata.table_id, flushed, all_sessions, t_ms).await;
+        }
+
+        let close_notice = ServerEnvelope::new(
+            self.server_seq,
+            t_ms,
+            ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::TablePaused(TablePausedNotice {
+                    reason: "Table has been terminated by floor.".to_owned(),
+                    zero_balance: false,
+                })),
+            }),
+        );
+        for c in self.clients.values() {
+            c.outbound.push_envelope(&close_notice);
+            c.outbound.close();
         }
     }
 
@@ -517,6 +874,12 @@ impl TableActor {
                 timestamp_ms,
                 reply,
             } => {
+                if self.pending_terminate && matches!(cmd, EngineCommand::StartHand { .. }) {
+                    let _ = reply.send(Err(
+                        "table is closing after the current hand finishes".to_owned()
+                    ));
+                    return;
+                }
                 let res = self.apply_and_broadcast(cmd, timestamp_ms).await;
                 let _ = reply.send(res);
             }
@@ -534,7 +897,14 @@ impl TableActor {
             ActorInput::Diagnostics { reply } => {
                 let _ = reply.send((self.server_seq, self.wal.wal_seq()));
             }
-            ActorInput::CrashImmediately
+            ActorInput::SnapshotLedger { reply } => {
+                let _ = reply.send(self.build_ledger_snapshot());
+            }
+            ActorInput::RefreshSnapshots => {
+                self.broadcast_snapshots_to_all(now_ms());
+            }
+            ActorInput::RequestTerminate { .. }
+            | ActorInput::CrashImmediately
             | ActorInput::Shutdown
             | ActorInput::FlushAndShutdown { .. } => {}
         }
@@ -551,24 +921,28 @@ impl TableActor {
 
         // Take over any prior active socket for the same user cleanly without triggering DisconnectGraceTimer!
         if let Some(old_conn_id) = self.user_conns.remove(&user_id) {
-            if let Some(old_client) = self.clients.remove(&old_conn_id) {
-                let notice = ServerEnvelope::new(
-                    self.server_seq,
-                    t_ms,
-                    ServerPayload::Notice(SessionNotice {
-                        notice: Some(SessionNoticeKind::TakenOverByNewDevice(
-                            TakenOverByNewDevice {
-                                message: if join.take_over {
-                                    "Seat taken over by new device".into()
-                                } else {
-                                    "Replaced by newer connection".into()
+            if old_conn_id != conn_id {
+                if let Some(old_client) = self.clients.remove(&old_conn_id) {
+                    let notice = ServerEnvelope::new(
+                        self.server_seq,
+                        t_ms,
+                        ServerPayload::Notice(SessionNotice {
+                            notice: Some(SessionNoticeKind::TakenOverByNewDevice(
+                                TakenOverByNewDevice {
+                                    message: if join.take_over {
+                                        "Seat taken over by new device".into()
+                                    } else {
+                                        "Replaced by newer connection".into()
+                                    },
                                 },
-                            },
-                        )),
-                    }),
-                );
-                old_client.outbound.push_envelope(&notice);
-                old_client.outbound.close();
+                            )),
+                        }),
+                    );
+                    old_client.outbound.push_envelope(&notice);
+                    old_client.outbound.close();
+                }
+            } else {
+                self.clients.remove(&old_conn_id);
             }
         }
 
@@ -596,7 +970,10 @@ impl TableActor {
         // Hydrate client via delta replay (N=128) or full redacted TableSnapshot.
         let oldest_seq = self.delta_ring.front().map(|d| d.server_seq);
         match plan_hydration(join.last_seen_server_seq, oldest_seq, self.server_seq) {
-            HydrationPlan::UpToDate => {}
+            HydrationPlan::UpToDate => {
+                let snap_env = self.build_snapshot_envelope(Some(user_id), t_ms);
+                outbound.push_envelope(&snap_env);
+            }
             HydrationPlan::ReplayDeltas { from_seq, to_seq } => {
                 for entry in &self.delta_ring {
                     if entry.server_seq >= from_seq && entry.server_seq <= to_seq {
@@ -609,6 +986,26 @@ impl TableActor {
                 let snap_env = self.build_snapshot_envelope(Some(user_id), t_ms);
                 outbound.push_envelope(&snap_env);
             }
+        }
+
+        if self.wal.state().paused {
+            let reason = self
+                .wal
+                .state()
+                .pause_reason
+                .clone()
+                .unwrap_or_else(|| "Paused by floor".to_owned());
+            let pause_notice = ServerEnvelope::new(
+                self.server_seq,
+                t_ms,
+                ServerPayload::Notice(SessionNotice {
+                    notice: Some(SessionNoticeKind::TablePaused(TablePausedNotice {
+                        reason,
+                        zero_balance: false,
+                    })),
+                }),
+            );
+            outbound.push_envelope(&pause_notice);
         }
 
         self.user_conns.insert(user_id, conn_id);
@@ -745,6 +1142,7 @@ impl TableActor {
                 }
             }
             ClientPayload::Rit(r) => {
+                self.record_human_activity(t_ms);
                 let _ = self
                     .apply_and_broadcast(
                         EngineCommand::RespondRunItTwice {
@@ -774,9 +1172,25 @@ impl TableActor {
                         t_ms,
                     )
                     .await;
+                if matches!(sc.mask, ProtoShowMask::Muck) {
+                    let rabbit_hunted = self
+                        .wal
+                        .state()
+                        .last_hand
+                        .as_ref()
+                        .is_some_and(|l| l.rabbit_hunt_cards.is_some());
+                    if !rabbit_hunted {
+                        if let Some(dl) = self.auto_deal_deadline_ms {
+                            let faster = t_ms.saturating_add(AUTO_DEAL_AFTER_MUCK_MS);
+                            if faster < dl {
+                                self.auto_deal_deadline_ms = Some(faster);
+                            }
+                        }
+                    }
+                }
             }
             ClientPayload::RabbitHunt(_) => {
-                let _ = self
+                if let Err(err) = self
                     .apply_and_broadcast(
                         EngineCommand::RequestRabbitHunt {
                             player_id: user_id,
@@ -784,7 +1198,10 @@ impl TableActor {
                         },
                         t_ms,
                     )
-                    .await;
+                    .await
+                {
+                    tracing::warn!(table_id = self.metadata.table_id.0, user_id = user_id.0, %err, "rabbit hunt request rejected");
+                }
             }
             ClientPayload::Ack(ack) => {
                 if let Some(c) = self.clients.get_mut(&conn_id) {
@@ -957,7 +1374,22 @@ impl TableActor {
             actor == self.metadata.owner_id || actor == self.metadata.launched_by
         };
 
-        if !authorized {
+        let is_inactivity_resume = matches!(
+            &kind,
+            FloorControlKind::Pause(p)
+                if !p.paused
+                    && self.wal.state().paused
+                    && self.wal.state().pause_reason.as_deref() == Some(INACTIVITY_PAUSE_REASON)
+        );
+        let is_seated_actor = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .any(|s| s.player_id == actor);
+
+        if !authorized && !(is_inactivity_resume && is_seated_actor) {
             return;
         }
 
@@ -1102,6 +1534,7 @@ impl TableActor {
             })
             .unwrap_or((0, format!("u{}", user_id.0)));
 
+        self.record_human_activity(t_ms);
         let delta = TableDelta {
             hand_id: self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0),
             kind: Some(TableDeltaKind::Chat(ChatEvent {
@@ -1127,6 +1560,21 @@ impl TableActor {
 
         for ev in &events {
             self.process_engine_event(ev, timestamp_ms).await;
+        }
+        let needs_snapshot = events.iter().any(|ev| {
+            matches!(
+                ev,
+                EngineEvent::HandStarted { .. }
+                    | EngineEvent::ActionApplied { .. }
+                    | EngineEvent::BoardDealt { .. }
+                    | EngineEvent::PotsAwarded { .. }
+                    | EngineEvent::HandCompleted(_)
+                    | EngineEvent::TablePaused { .. }
+                    | EngineEvent::TableResumed
+            )
+        });
+        if needs_snapshot {
+            self.broadcast_snapshots_to_all(timestamp_ms);
         }
 
         // Check if billing should activate after first hand dealt with >= 2 funded players.
@@ -1214,22 +1662,61 @@ impl TableActor {
 
         match ev {
             EngineEvent::PlayerSeated {
-                player_id, buyin, ..
+                player_id,
+                seat,
+                buyin,
             } => {
                 *self.session_chips_in.entry(*player_id).or_insert(0) += *buyin;
                 self.session_started_ms.entry(*player_id).or_insert(t_ms);
+                self.session_hands_played.entry(*player_id).or_insert(0);
+                if let Some(seat_state) = self
+                    .wal
+                    .state()
+                    .seats
+                    .get(*seat as usize)
+                    .and_then(|s| s.as_ref())
+                {
+                    if !seat_state.display_name.is_empty() {
+                        self.player_display_names
+                            .insert(*player_id, seat_state.display_name.clone());
+                    }
+                }
+                self.record_human_activity(t_ms);
+                self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::StackGrantApplied {
                 player_id, amount, ..
             } => {
                 *self.session_chips_in.entry(*player_id).or_insert(0) += *amount;
+                self.record_human_activity(t_ms);
+                self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::PlayerStoodUp {
                 player_id, cashout, ..
             } => {
+                let chips_in = self.session_chips_in.remove(player_id).unwrap_or(*cashout);
+                self.session_started_ms.remove(player_id);
+                let hands_played = self.session_hands_played.remove(player_id).unwrap_or(0);
+                let display_name = self
+                    .player_display_names
+                    .get(player_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Player #{}", player_id.0));
+                let entry = TableLedgerSessionEntry {
+                    user_id: *player_id,
+                    display_name,
+                    chips_in,
+                    chips_out: *cashout,
+                    net_delta: *cashout as i64 - chips_in as i64,
+                    hands_played,
+                    is_seated: false,
+                    closed_at_ms: Some(t_ms),
+                };
+                self.closed_table_sessions.push(entry.clone());
+                if let Some(hook) = &self.ports.on_session_closed {
+                    hook(self.metadata.table_id, self.metadata.club_id, entry).await;
+                }
                 if let Some(cid) = self.metadata.club_id {
-                    let chips_in = self.session_chips_in.remove(player_id).unwrap_or(0);
-                    self.session_started_ms.remove(player_id);
                     let session_id = SessionId(self.last_wal_session_id);
                     self.last_wal_session_id += 1;
                     let tx_id = TransferId(
@@ -1246,7 +1733,7 @@ impl TableActor {
                             user_id: poker_ledger::UserId(player_id.0),
                             chips_in: Some(chips_in),
                             chips_out: *cashout,
-                            hands_played: self.wal.state().hand_counter as u32,
+                            hands_played,
                             closed_at: t_ms,
                         })
                         .await;
@@ -1255,6 +1742,12 @@ impl TableActor {
                         .record_ledger_grant(poker_wal::TransferId(tx_id.0), t_ms)
                         .await;
                 }
+                self.record_human_activity(t_ms);
+                self.broadcast_snapshots_to_all(t_ms);
+            }
+            EngineEvent::SitOutChanged { .. } => {
+                self.record_human_activity(t_ms);
+                self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::HandStarted {
                 hand_id: hid,
@@ -1263,6 +1756,8 @@ impl TableActor {
                 is_double_board,
                 ..
             } => {
+                self.auto_deal_deadline_ms = None;
+                self.hand_had_human_action = false;
                 self.meter.first_hand_dealt = true;
                 let mut viewer_cards = HashMap::new();
                 for s in state.seats.iter().flatten() {
@@ -1329,6 +1824,10 @@ impl TableActor {
                     _ => *chips_committed,
                 };
                 let new_stack = state.seats[*seat as usize].as_ref().map_or(0, |s| s.stack);
+                if !*is_auto {
+                    self.hand_had_human_action = true;
+                    self.record_human_activity(t_ms);
+                }
                 let delta = TableDelta {
                     hand_id,
                     kind: Some(TableDeltaKind::ActionApplied(ActionApplied {
@@ -1408,15 +1907,80 @@ impl TableActor {
                 self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
             }
             EngineEvent::PotsAwarded { awards } => {
+                let board_a_slice: &[poker_eval::Card] = state
+                    .hand
+                    .as_ref()
+                    .map(|h| h.board_a.as_slice())
+                    .or_else(|| state.last_hand.as_ref().map(|l| l.record.board_a.as_slice()))
+                    .unwrap_or(&[]);
+                let board_b_slice: &[poker_eval::Card] = state
+                    .hand
+                    .as_ref()
+                    .and_then(|h| h.board_b.as_deref())
+                    .or_else(|| {
+                        state
+                            .last_hand
+                            .as_ref()
+                            .and_then(|l| l.record.board_b.as_deref())
+                    })
+                    .unwrap_or(&[]);
+
                 let proto_awards: Vec<BoardPotAward> = awards
                     .iter()
-                    .map(|a| BoardPotAward {
-                        board_index: u32::from(a.board_index),
-                        pot_index: a.pot_index as u32,
-                        winner_seats: vec![u32::from(a.seat)],
-                        amount_each: a.amount,
-                        odd_chip_seat: None,
-                        hand_description: String::new(),
+                    .map(|a| {
+                        let board = if a.board_index == 1 {
+                            board_b_slice
+                        } else {
+                            board_a_slice
+                        };
+                        let eval = state
+                            .seats
+                            .get(a.seat as usize)
+                            .and_then(|slot| slot.as_ref())
+                            .filter(|s| s.revealed_mask != 0 && board.len() >= 3)
+                            .and_then(|s| {
+                                let visible: Vec<poker_eval::Card> = s
+                                    .hole_cards
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(ci, c)| {
+                                        if (s.revealed_mask & (1u8 << ci)) != 0 {
+                                            Some(*c)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                                match state.config.variant {
+                                    Variant::Nlh if visible.len() == 2 => {
+                                        poker_eval::eval_nlh_7([visible[0], visible[1]], board).ok()
+                                    }
+                                    Variant::Plo4 if visible.len() == 4 && board.len() == 5 => {
+                                        poker_eval::eval_plo4(
+                                            [visible[0], visible[1], visible[2], visible[3]],
+                                            [board[0], board[1], board[2], board[3], board[4]],
+                                        )
+                                        .ok()
+                                    }
+                                    _ => None,
+                                }
+                            });
+                        let (hand_description, winning_cards) = match eval {
+                            Some(ev) => (
+                                ev.description().to_string(),
+                                ev.best_five.iter().map(|c| c.0).collect(),
+                            ),
+                            None => (String::new(), Vec::new()),
+                        };
+                        BoardPotAward {
+                            board_index: u32::from(a.board_index),
+                            pot_index: a.pot_index as u32,
+                            winner_seats: vec![u32::from(a.seat)],
+                            amount_each: a.amount,
+                            odd_chip_seat: None,
+                            hand_description,
+                            winning_cards,
+                        }
                     })
                     .collect();
                 let mut revealed_hands = Vec::new();
@@ -1454,6 +2018,16 @@ impl TableActor {
                 self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
             }
             EngineEvent::RabbitHuntRevealed { cards, not_dealt } => {
+                self.record_human_activity(t_ms);
+                if let Some(last) = self.wal.state().last_hand.as_ref() {
+                    self.ports
+                        .history_sink
+                        .enqueue_hand_record(last.record.clone());
+                }
+                if let Some(dl) = self.auto_deal_deadline_ms {
+                    self.auto_deal_deadline_ms =
+                        Some(dl.max(t_ms.saturating_add(AUTO_DEAL_AFTER_RABBIT_HUNT_MS)));
+                }
                 let delta = TableDelta {
                     hand_id,
                     kind: Some(TableDeltaKind::RabbitHunt(RabbitHuntEvent {
@@ -1466,9 +2040,54 @@ impl TableActor {
                 self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
             }
             EngineEvent::HandCompleted(record) => {
+                for p in &record.participants {
+                    *self.session_hands_played.entry(p.player_id).or_insert(0) += 1;
+                }
                 self.ports.history_sink.enqueue_hand_record(record.clone());
+                if !self.hand_had_human_action {
+                    self.consecutive_afk_hands = self.consecutive_afk_hands.saturating_add(1);
+                } else {
+                    self.consecutive_afk_hands = 0;
+                }
+                if self.pending_terminate {
+                    self.auto_deal_deadline_ms = None;
+                    self.terminate_deadline_ms =
+                        Some(t_ms.saturating_add(TERMINATE_POST_HAND_DELAY_MS));
+                } else if self.consecutive_afk_hands >= MAX_CONSECUTIVE_AFK_HANDS
+                    && !self.wal.state().paused
+                {
+                    self.auto_deal_deadline_ms = None;
+                    self.meter.pending_pause_after_hand =
+                        Some((INACTIVITY_PAUSE_REASON.to_owned(), false));
+                } else {
+                    let eligible_players = self
+                        .wal
+                        .state()
+                        .seats
+                        .iter()
+                        .flatten()
+                        .filter(|s| s.stack > 0 && !s.sitting_out)
+                        .count();
+                    if !self.wal.state().paused && eligible_players >= 2 {
+                        self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                    }
+                }
+            }
+            EngineEvent::CardsShown { .. } => {
+                self.record_human_activity(t_ms);
+                if let Some(last) = self.wal.state().last_hand.as_ref() {
+                    self.ports
+                        .history_sink
+                        .enqueue_hand_record(last.record.clone());
+                }
+                if let Some(dl) = self.auto_deal_deadline_ms {
+                    self.auto_deal_deadline_ms =
+                        Some(dl.max(t_ms.saturating_add(AUTO_DEAL_AFTER_SHOW_MS)));
+                }
+                self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::TablePaused { reason } if !self.meter.suppress_next_pause_notice => {
+                self.auto_deal_deadline_ms = None;
                 let notice = ServerEnvelope::new(
                     self.server_seq,
                     t_ms,
@@ -1481,6 +2100,22 @@ impl TableActor {
                 );
                 for c in self.clients.values() {
                     c.outbound.push_envelope(&notice);
+                }
+            }
+            EngineEvent::TableResumed => {
+                self.record_human_activity(t_ms);
+                if !self.pending_terminate && self.wal.state().hand.is_none() {
+                    let eligible_players = self
+                        .wal
+                        .state()
+                        .seats
+                        .iter()
+                        .flatten()
+                        .filter(|s| s.stack > 0 && !s.sitting_out)
+                        .count();
+                    if eligible_players >= 2 {
+                        self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                    }
                 }
             }
             _ => {}
@@ -1511,46 +2146,70 @@ impl TableActor {
         }
     }
 
+    fn broadcast_snapshots_to_all(&mut self, t_ms: u64) {
+        if self.clients.is_empty() {
+            return;
+        }
+        for client in self.clients.values() {
+            let env = self.build_snapshot_envelope(Some(client.user_id), t_ms);
+            client.outbound.push_envelope(&env);
+        }
+    }
+
     fn build_snapshot_envelope(&self, viewer: Option<UserId>, t_ms: u64) -> ServerEnvelope {
         let state = self.wal.state();
         let pv = project_view(state, viewer);
-        let street = match pv.phase {
-            TablePhase::AwaitingRitConsent => ProtoStreet::RitConsent,
-            TablePhase::BetweenHands | TablePhase::WaitingForHand => {
-                if pv.board_a.len() == 5 {
-                    ProtoStreet::Showdown
-                } else {
-                    ProtoStreet::Waiting
-                }
+        let clear_finished_hand = (pv.paused || self.pending_terminate) && state.hand.is_none();
+        let street = if clear_finished_hand {
+            ProtoStreet::Waiting
+        } else {
+            match pv.phase {
+                TablePhase::AwaitingRitConsent => ProtoStreet::RitConsent,
+                TablePhase::BetweenHands => ProtoStreet::Showdown,
+                TablePhase::WaitingForHand => ProtoStreet::Waiting,
+                TablePhase::Betting => pv.street.map_or(ProtoStreet::Preflop, to_proto_street),
             }
-            TablePhase::Betting => pv.street.map_or(ProtoStreet::Preflop, to_proto_street),
         };
-        let turn_remaining_ms = pv
-            .grace_deadline_ms
-            .or(pv.action_deadline_ms)
-            .map_or(0, |dl| dl.saturating_sub(t_ms) as u32);
-        let rit_remaining_ms = pv
-            .rit_deadline_ms
-            .map_or(0, |dl| dl.saturating_sub(t_ms) as u32);
-        let straddle_seat = state.hand.as_ref().and_then(|h| h.straddle.map(|(s, _)| s));
+        let turn_remaining_ms = if clear_finished_hand {
+            0
+        } else {
+            pv.grace_deadline_ms
+                .or(pv.action_deadline_ms)
+                .map_or(0, |dl| dl.saturating_sub(t_ms) as u32)
+        };
+        let rit_remaining_ms = if clear_finished_hand {
+            0
+        } else {
+            pv.rit_deadline_ms
+                .map_or(0, |dl| dl.saturating_sub(t_ms) as u32)
+        };
+        let straddle_seat = if clear_finished_hand {
+            None
+        } else {
+            state.hand.as_ref().and_then(|h| h.straddle.map(|(s, _)| s))
+        };
 
         let seats = pv
             .seats
             .iter()
             .flatten()
             .map(|s| {
-                let (hole_cards, hole_card_count) = match &s.hole_cards {
-                    ProjectedHoleCards::NotDealt => (Vec::new(), 0),
-                    ProjectedHoleCards::Cards(cards) => (
-                        cards.iter().flatten().map(|c| c.0).collect(),
-                        cards.len() as u32,
-                    ),
+                let (hole_cards, hole_card_count) = if clear_finished_hand {
+                    (Vec::new(), 0)
+                } else {
+                    match &s.hole_cards {
+                        ProjectedHoleCards::NotDealt => (Vec::new(), 0),
+                        ProjectedHoleCards::Cards(cards) => (
+                            cards.iter().flatten().map(|c| c.0).collect(),
+                            cards.len() as u32,
+                        ),
+                    }
                 };
                 let status = if !s.connected {
                     SeatStatus::Disconnected
-                } else if s.folded {
+                } else if !clear_finished_hand && s.folded {
                     SeatStatus::Folded
-                } else if s.all_in {
+                } else if !clear_finished_hand && s.all_in {
                     SeatStatus::AllIn
                 } else if s.sitting_out {
                     SeatStatus::SittingOut
@@ -1563,30 +2222,42 @@ impl TableActor {
                     .and_then(|cid| self.clients.get(cid))
                     .map_or(SignalQuality::Good, |c| c.signal);
 
+                let avatar_id = self
+                    .ports
+                    .avatars
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(&s.player_id).cloned())
+                    .unwrap_or_default();
+
                 SeatView {
                     seat: u32::from(s.seat),
                     user_id: s.player_id.0,
                     display_name: s.display_name.clone(),
                     stack: s.stack,
-                    street_bet: s.street_bet,
+                    street_bet: if clear_finished_hand { 0 } else { s.street_bet },
                     status,
                     hole_cards,
                     hole_card_count,
                     signal,
                     timebank_remaining_ms: s.timebank_ms as u32,
                     is_straddling: straddle_seat == Some(s.seat),
+                    avatar_id,
                 }
             })
             .collect();
 
-        let pots = pv
-            .pots
-            .iter()
-            .map(|p| PotView {
-                amount: p.amount,
-                eligible_seats: p.eligible_seats.iter().map(|&s| u32::from(s)).collect(),
-            })
-            .collect();
+        let pots = if clear_finished_hand {
+            Vec::new()
+        } else {
+            pv.pots
+                .iter()
+                .map(|p| PotView {
+                    amount: p.amount,
+                    eligible_seats: p.eligible_seats.iter().map(|&s| u32::from(s)).collect(),
+                })
+                .collect()
+        };
 
         let snap = TableSnapshot {
             table_id: self.metadata.table_id.0.to_string(),
@@ -1599,30 +2270,47 @@ impl TableActor {
             small_blind: pv.config.small_blind,
             big_blind: pv.config.big_blind,
             ante: pv.config.ante,
-            hand_id: pv.current_hand_id.map_or(0, |h| h.0),
+            hand_id: pv.current_hand_id.map_or(state.hand_counter, |h| h.0),
             street,
             dealer_seat: u32::from(pv.dealer_seat.unwrap_or(0)),
-            acting_seat: pv.acting_seat.map(u32::from),
+            acting_seat: if clear_finished_hand {
+                None
+            } else {
+                pv.acting_seat.map(u32::from)
+            },
             turn_token: pv.turn_token.unwrap_or(0),
             turn_remaining_ms,
-            is_disconnect_grace: pv.grace_deadline_ms.is_some(),
+            is_disconnect_grace: !clear_finished_hand && pv.grace_deadline_ms.is_some(),
             is_paused: pv.paused,
-            is_double_board: pv.board_b.is_some(),
-            board_a: pv.board_a.iter().map(|c| c.0).collect(),
-            board_b: pv.board_b.unwrap_or_default().iter().map(|c| c.0).collect(),
+            is_double_board: !clear_finished_hand && pv.board_b.is_some(),
+            board_a: if clear_finished_hand {
+                Vec::new()
+            } else {
+                pv.board_a.iter().map(|c| c.0).collect()
+            },
+            board_b: if clear_finished_hand {
+                Vec::new()
+            } else {
+                pv.board_b.unwrap_or_default().iter().map(|c| c.0).collect()
+            },
             pots,
             seats,
-            current_bet: pv.current_bet,
-            min_raise_to: pv.current_bet + pv.min_raise_increment,
+            current_bet: if clear_finished_hand { 0 } else { pv.current_bet },
+            min_raise_to: if clear_finished_hand {
+                0
+            } else {
+                pv.current_bet + pv.min_raise_increment
+            },
             waitlist_user_ids: pv.waitlist.iter().map(|u| u.0).collect(),
-            rit_offered: pv.phase == TablePhase::AwaitingRitConsent,
+            rit_offered: !clear_finished_hand && pv.phase == TablePhase::AwaitingRitConsent,
             rit_remaining_ms,
-            rabbit_hunt_available: self
-                .wal
-                .state()
-                .last_hand
-                .as_ref()
-                .is_some_and(|l| l.ended_early_no_showdown && l.rabbit_hunt_cards.is_none()),
+            rabbit_hunt_available: !clear_finished_hand
+                && self.wal.state().config.allow_rabbit_hunt
+                && self.wal.state().last_hand.as_ref().is_some_and(|l| {
+                    l.ended_early_no_showdown
+                        && l.rabbit_hunt_cards.is_none()
+                        && l.record.board_a.len() < 5
+                }),
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -1642,6 +2330,79 @@ impl TableActor {
             let _ = self
                 .apply_and_broadcast(EngineCommand::Tick { now_ms: cur_ms }, cur_ms)
                 .await;
+        }
+
+        // Auto-deal next hand once the post-hand Show/Muck window expires.
+        // Also acts as a safety net: once a table has started (`hand_counter > 0`),
+        // if it ever becomes idle between hands with 2+ eligible players (e.g. after a
+        // player sits back in, rebuys, or after a WAL recovery) and is neither paused
+        // nor terminating, automatically schedule the next hand.
+        if self.auto_deal_deadline_ms.is_none()
+            && self.wal.state().hand_counter > 0
+            && self.wal.state().hand.is_none()
+            && !self.wal.state().paused
+            && !self.pending_terminate
+        {
+            let eligible_players = self
+                .wal
+                .state()
+                .seats
+                .iter()
+                .flatten()
+                .filter(|s| s.stack > 0 && !s.sitting_out)
+                .count();
+            if eligible_players >= 2 {
+                self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+            }
+        }
+        if let Some(deadline) = self.auto_deal_deadline_ms {
+            if cur_ms >= deadline {
+                self.auto_deal_deadline_ms = None;
+                let eligible_players = self
+                    .wal
+                    .state()
+                    .seats
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.stack > 0 && !s.sitting_out)
+                    .count();
+                if !self.wal.state().paused
+                    && self.wal.state().hand.is_none()
+                    && eligible_players >= 2
+                {
+                    let seed = generate_auto_deal_seed(self.metadata.table_id.0, cur_ms);
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::StartHand {
+                                rng_seed: seed,
+                                force_bomb_pot: false,
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        // Auto-pause if all players at the table have been inactive for the configured duration.
+        if !self.wal.state().paused && !self.pending_terminate {
+            let has_seated_or_history = self.wal.state().seats.iter().any(Option::is_some)
+                || self.wal.state().hand_counter > 0;
+            if has_seated_or_history
+                && cur_ms.saturating_sub(self.last_human_activity_ms) >= self.inactivity_pause_ms
+            {
+                self.auto_deal_deadline_ms = None;
+                let _ = self
+                    .apply_and_broadcast(
+                        EngineCommand::PauseTable {
+                            reason: INACTIVITY_PAUSE_REASON.to_owned(),
+                            now_ms: cur_ms,
+                        },
+                        cur_ms,
+                    )
+                    .await;
+            }
         }
 
         // Advance SessionMeter only when active and unpaused (excluding downtime).

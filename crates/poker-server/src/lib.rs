@@ -16,8 +16,8 @@ pub mod tls;
 pub mod ws;
 
 pub use actor::{
-    spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, SharedWalStore,
-    TableActorHandle, TableMetadata,
+    spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, AvatarRegistry,
+    SharedWalStore, TableActorHandle, TableMetadata,
 };
 pub use config::{ConfigError, ServerConfig, TlsMode};
 pub use executor::{block_on, now_ms, now_secs, runtime_handle, spawn_task};

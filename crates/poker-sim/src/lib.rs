@@ -362,6 +362,7 @@ mod tests {
                         amount_each: 450,
                         odd_chip_seat: None,
                         hand_description: "Full House".to_owned(),
+                        winning_cards: Vec::new(),
                     }],
                     revealed_hands: vec![RevealedHand {
                         seat: 1,

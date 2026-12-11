@@ -1,1 +1,0 @@
-window.SIDEBAR_ITEMS = {"fn":["is_sensitive_entry","scrub_entry"],"struct":["ChaCha20HmacCipher","InMemoryKmsKeyProvider","KeyId"],"trait":["KmsKeyProvider","WalCipher"]};
