@@ -19,6 +19,21 @@ const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Maximum accepted WebSocket payload size (`1 MiB`).
 pub const MAX_WS_PAYLOAD_BYTES: usize = 1024 * 1024;
 
+/// Default server-initiated WebSocket Ping keepalive interval (`25s`), well below
+/// Fly.io's 60s proxy idle timeout so idle/thinking/paused players stay connected.
+pub const DEFAULT_WS_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Resolve the active WebSocket Ping keepalive interval (defaults to [`DEFAULT_WS_KEEPALIVE_INTERVAL`]).
+///
+/// Honors `POKER_WS_PING_INTERVAL_MS` (minimum `50ms`, maximum `30_000ms`) for tuning/tests.
+pub fn ws_keepalive_interval() -> std::time::Duration {
+    std::env::var("POKER_WS_PING_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| std::time::Duration::from_millis(ms.clamp(50, 30_000)))
+        .unwrap_or(DEFAULT_WS_KEEPALIVE_INTERVAL)
+}
+
 /// Parsed HTTP/1.1 request head + optional body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpRequest {

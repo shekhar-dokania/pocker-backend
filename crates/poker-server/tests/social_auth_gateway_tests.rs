@@ -300,7 +300,7 @@ async fn social_login_age_refresh_reuse_logout_dev_and_apple_revocation_e2e() {
         OidcClaims {
             provider: OidcProvider::Google,
             subject: g_sub.clone(),
-            email: Some("googleplayer@gmail.com".to_owned()),
+            email: Some(format!("{g_sub}@gmail.com")),
             email_verified: true,
             display_name: Some("GoogleAce".to_owned()),
             is_private_relay: false,
@@ -322,7 +322,7 @@ async fn social_login_age_refresh_reuse_logout_dev_and_apple_revocation_e2e() {
         OidcClaims {
             provider: OidcProvider::Facebook,
             subject: fb_sub.clone(),
-            email: Some("fb@example.com".to_owned()),
+            email: Some(format!("{fb_sub}@example.com")),
             email_verified: true,
             display_name: Some("FbGrinder".to_owned()),
             is_private_relay: false,
@@ -333,7 +333,7 @@ async fn social_login_age_refresh_reuse_logout_dev_and_apple_revocation_e2e() {
         OidcClaims {
             provider: OidcProvider::Facebook,
             subject: fb_sub.clone(),
-            email: Some("fb@example.com".to_owned()),
+            email: Some(format!("{fb_sub}@example.com")),
             email_verified: true,
             display_name: Some("FbGrinder".to_owned()),
             is_private_relay: false,

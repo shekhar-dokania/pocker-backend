@@ -1011,13 +1011,27 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
     let conn_id = handle.allocate_conn_id();
     let outbound = BoundedWsOutbound::new();
     let mut bound_table: Option<(TableActorHandle, UserId)> = None;
+    let ping_every = crate::ws::ws_keepalive_interval();
+    let mut ping_interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
             outbound_item = outbound.pop_async() => {
                 match outbound_item {
                     OutboundItem::Frame(WsOpcode::Binary, bytes) => {
                         if socket.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    OutboundItem::Frame(WsOpcode::Ping, data) => {
+                        if socket.send(Message::Ping(data.into())).await.is_err() {
                             break;
                         }
                     }
@@ -1027,7 +1041,10 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
                         }
                     }
                     OutboundItem::Frame(_, _) => {}
-                    OutboundItem::Close => break,
+                    OutboundItem::Close => {
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
                 }
             }
             inbound = socket.recv() => {
@@ -1048,7 +1065,21 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
                                         start.elapsed().as_secs_f64() * 1000.0,
                                     );
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    let (code, reason) = match err {
+                                        ServerError::Unauthorized(_) => (1008u16, "unauthorized"),
+                                        ServerError::Club(_) => (1008u16, "not_a_club_member"),
+                                        ServerError::NotFound(_) => (1008u16, "table_not_found"),
+                                        _ => (1008u16, "join_rejected"),
+                                    };
+                                    let _ = socket
+                                        .send(Message::Close(Some(
+                                            axum::extract::ws::CloseFrame {
+                                                code,
+                                                reason: reason.into(),
+                                            },
+                                        )))
+                                        .await;
                                     outbound.close();
                                     break;
                                 }
@@ -2501,7 +2532,7 @@ async fn delete_club_handler(
         )
     })?;
     pg_club.delete_club(AuthClubId(club_id), claims.sub).await?;
-    let closed_tables = state.handle.close_club_tables(ClubId(club_id));
+    let closed_tables = state.handle.close_club_tables_async(ClubId(club_id)).await;
     if let Some(pg_tables) = &state.pg_tables {
         let _ = pg_tables.delete_club_tables(ClubId(club_id)).await;
     }
@@ -2932,6 +2963,48 @@ async fn ensure_club_table_member(
 ) -> Result<(), ApiError> {
     if let Some(meta) = state.handle.table_metadata(tid) {
         if let Some(cid) = meta.club_id {
+            state
+                .handle
+                .services()
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid.0), user_id)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_club_table_member_any(
+    state: &ApiState,
+    tid: poker_core::TableId,
+    user_id: AuthUserId,
+) -> Result<(), ApiError> {
+    if let Some(meta) = state.handle.table_metadata(tid) {
+        if let Some(cid) = meta.club_id {
+            state
+                .handle
+                .services()
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid.0), user_id)
+                .await?;
+        }
+        return Ok(());
+    }
+    if let Some(pg_tables) = &state.pg_tables {
+        if let Ok(Some(rec)) = pg_tables.get_table_record(tid).await {
+            if let Some(cid) = rec.club_id {
+                state
+                    .handle
+                    .services()
+                    .clubs
+                    .verify_table_join_eligible(AuthClubId(cid.0), user_id)
+                    .await?;
+            }
+            return Ok(());
+        }
+    }
+    if let Some(rec) = state.handle.get_terminated_table_in_memory(tid) {
+        if let Some(cid) = rec.meta.club_id {
             state
                 .handle
                 .services()
@@ -3744,7 +3817,8 @@ async fn get_table_view_handler(
         .handle
         .project_table_view_async(tid, Some(UserId(claims.sub.0)))
         .await?;
-    let pot_total: u64 = view.pots.iter().map(|p| p.amount).sum::<u64>() + view.dead_pot;
+    let pot_total: u64 = view.pots.iter().map(|p| p.amount).sum::<u64>()
+        + view.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
     Ok(Json(serde_json::json!({
         "table_id": view.table_id.0,
         "club_id": view.club_id.map(|c| c.0),
@@ -3792,6 +3866,7 @@ async fn list_table_hands_handler(
             poker_core::TableId(num)
         }
     };
+    ensure_club_table_member_any(&state, tid, claims.sub).await?;
     let services = state.handle.services();
     services.history_query.flush_pending().await;
     let list = services

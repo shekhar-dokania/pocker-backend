@@ -970,6 +970,7 @@ impl TableActor {
                     t_ms,
                 )
                 .await;
+            self.broadcast_snapshots_to_all(t_ms);
         }
 
         // Hydrate client via delta replay (N=128) or full redacted TableSnapshot.
@@ -986,6 +987,11 @@ impl TableActor {
                         outbound.push_envelope(&env);
                     }
                 }
+                // Always follow delta replay with a fresh redacted TableSnapshot so the
+                // reconnecting client immediately has accurate hole cards, legal actions,
+                // seat connection statuses, and live remaining turn timer.
+                let snap_env = self.build_snapshot_envelope(Some(user_id), t_ms);
+                outbound.push_envelope(&snap_env);
             }
             HydrationPlan::SendSnapshot { .. } => {
                 let snap_env = self.build_snapshot_envelope(Some(user_id), t_ms);
@@ -1053,6 +1059,7 @@ impl TableActor {
                         t_ms,
                     )
                     .await;
+                self.broadcast_snapshots_to_all(t_ms);
             }
         } else {
             self.clients.remove(&conn_id);
@@ -1331,6 +1338,8 @@ impl TableActor {
                 let current_bet = self.wal.state().hand.as_ref().map_or(0, |h| h.current_bet);
                 if current_bet == 0 {
                     Some(BetAction::Bet(seat.stack))
+                } else if seat.street_bet.saturating_add(seat.stack) <= current_bet {
+                    Some(BetAction::Call)
                 } else {
                     Some(BetAction::RaiseTo(seat.street_bet + seat.stack))
                 }
@@ -1674,10 +1683,14 @@ impl TableActor {
                 EngineEvent::HandStarted { .. }
                     | EngineEvent::ActionApplied { .. }
                     | EngineEvent::BoardDealt { .. }
+                    | EngineEvent::RitOffered { .. }
                     | EngineEvent::PotsAwarded { .. }
                     | EngineEvent::HandCompleted(_)
                     | EngineEvent::TablePaused { .. }
                     | EngineEvent::TableResumed
+                    | EngineEvent::DisconnectGraceStarted { .. }
+                    | EngineEvent::DisconnectGraceCancelled { .. }
+                    | EngineEvent::TimebankActivated { .. }
             )
         });
         if needs_snapshot {
@@ -1717,6 +1730,7 @@ impl TableActor {
     }
 
     async fn pause_with_notice(&mut self, reason: String, zero_balance: bool, t_ms: u64) {
+        self.auto_deal_deadline_ms = None;
         if zero_balance {
             self.meter.paused_zero_balance = true;
         }
@@ -2196,24 +2210,27 @@ impl TableActor {
                 }
                 self.broadcast_snapshots_to_all(t_ms);
             }
-            EngineEvent::TablePaused { reason } if !self.meter.suppress_next_pause_notice => {
+            EngineEvent::TablePaused { reason } => {
                 self.auto_deal_deadline_ms = None;
-                let notice = ServerEnvelope::new(
-                    self.server_seq,
-                    t_ms,
-                    ServerPayload::Notice(SessionNotice {
-                        notice: Some(SessionNoticeKind::TablePaused(TablePausedNotice {
-                            reason: reason.clone(),
-                            zero_balance: false,
-                        })),
-                    }),
-                );
-                for c in self.clients.values() {
-                    c.outbound.push_envelope(&notice);
+                if !self.meter.suppress_next_pause_notice {
+                    let notice = ServerEnvelope::new(
+                        self.server_seq,
+                        t_ms,
+                        ServerPayload::Notice(SessionNotice {
+                            notice: Some(SessionNoticeKind::TablePaused(TablePausedNotice {
+                                reason: reason.clone(),
+                                zero_balance: false,
+                            })),
+                        }),
+                    );
+                    for c in self.clients.values() {
+                        c.outbound.push_envelope(&notice);
+                    }
                 }
             }
             EngineEvent::TableResumed => {
                 self.meter.paused_zero_balance = false;
+                self.meter.idle_elapsed_ms = 0;
                 self.record_human_activity(t_ms);
                 if !self.pending_terminate && self.wal.state().hand.is_none() {
                     let eligible_players = self

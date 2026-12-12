@@ -1327,6 +1327,7 @@ fn player_action(
     };
 
     // Compute total pot including street bets for PLO4 pot-limit calculation.
+    // Note: `hand.pots` already incorporates `hand.dead_pot` via `rebuild_pots`.
     let total_pot_with_street = {
         let hand = state.hand.as_ref().ok_or(EngineError::NoActiveHand)?;
         let pots_sum: u64 = hand.pots.iter().map(|p| p.amount).sum();
@@ -1336,7 +1337,7 @@ fn player_action(
             .flatten()
             .map(|s| s.street_bet)
             .sum();
-        pots_sum + hand.dead_pot + street_sum
+        pots_sum + street_sum
     };
 
     // Deduct used timebank if applicable and validate action.
@@ -2171,13 +2172,18 @@ fn set_connection_state(
                             }
                         }
                     }
-                    let grace_dl = now_ms.saturating_add(state.config.disconnect_grace_ms);
-                    hand.timers.grace_deadline_ms = Some(grace_dl);
-                    events.push(EngineEvent::DisconnectGraceStarted {
-                        seat: seat_idx,
-                        player_id,
-                        deadline_ms: grace_dl,
-                    });
+                    if state.paused {
+                        hand.timers.saved_grace_remaining_ms =
+                            Some(state.config.disconnect_grace_ms);
+                    } else {
+                        let grace_dl = now_ms.saturating_add(state.config.disconnect_grace_ms);
+                        hand.timers.grace_deadline_ms = Some(grace_dl);
+                        events.push(EngineEvent::DisconnectGraceStarted {
+                            seat: seat_idx,
+                            player_id,
+                            deadline_ms: grace_dl,
+                        });
+                    }
                 } else {
                     // Cancel grace timer and resume action clock / timebank.
                     if hand.timers.grace_deadline_ms.take().is_some()

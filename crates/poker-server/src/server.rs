@@ -937,40 +937,89 @@ impl ServerHandle {
             .map_err(ServerError::Engine)
     }
 
-    /// Shut down and remove a single active table by `table_id`.
+    /// Shut down and remove a single active table by `table_id` (blocking wrapper over [`Self::close_table_async`]).
     /// Returns `true` if the table existed and was terminated.
     pub fn close_table(&self, table_id: TableId) -> bool {
-        let mut guard = self.registry.write().expect("registry rwlock poisoned");
-        let removed_meta = guard.table_meta.remove(&table_id);
-        if let Some(meta) = &removed_meta {
-            if let Some(code) = &meta.room_code {
-                guard.room_codes.remove(code);
+        block_on(self.close_table_async(table_id))
+    }
+
+    /// Shut down and remove a single active table by `table_id`, closing its billing meter
+    /// and marking it terminated in PostgreSQL if configured.
+    pub async fn close_table_async(&self, table_id: TableId) -> bool {
+        let (removed_meta, removed_actor, remaining) = {
+            let mut guard = self.registry.write().expect("registry rwlock poisoned");
+            let removed_meta = guard.table_meta.remove(&table_id);
+            if let Some(meta) = &removed_meta {
+                if let Some(code) = &meta.room_code {
+                    guard.room_codes.remove(code);
+                }
             }
-        }
-        let removed_actor = guard.tables.remove(&table_id);
-        drop(guard);
+            let removed_actor = guard.tables.remove(&table_id);
+            let remaining = guard.tables.len();
+            (removed_meta, removed_actor, remaining)
+        };
         if let Some(actor) = &removed_actor {
             let _ = actor.tx.send(ActorInput::Shutdown);
         }
-        removed_meta.is_some() || removed_actor.is_some()
+        let existed = removed_meta.is_some() || removed_actor.is_some();
+        if existed {
+            crate::telemetry::record_tables_active(remaining);
+            let _ = self
+                .services
+                .billing
+                .close_table_billing(poker_billing::TableId::from(table_id.0.to_string()))
+                .await;
+            if let Some(pg) = &self.pg_tables {
+                let _ = pg.mark_table_terminated(table_id, now_ms()).await;
+            }
+        }
+        existed
     }
 
-    /// Shut down and remove all active tables belonging to `club_id` (used when deleting a club).
+    /// Shut down and remove all active tables belonging to `club_id` (blocking wrapper over [`Self::close_club_tables_async`]).
     pub fn close_club_tables(&self, club_id: ClubId) -> usize {
-        let mut guard = self.registry.write().expect("registry rwlock poisoned");
-        let matching_ids: Vec<TableId> = guard
-            .table_meta
-            .iter()
-            .filter_map(|(&tid, meta)| (meta.club_id == Some(club_id)).then_some(tid))
-            .collect();
-        for tid in &matching_ids {
-            if let Some(meta) = guard.table_meta.remove(tid) {
-                if let Some(code) = meta.room_code {
-                    guard.room_codes.remove(&code);
+        block_on(self.close_club_tables_async(club_id))
+    }
+
+    /// Shut down and remove all active tables belonging to `club_id` (used when deleting a club),
+    /// closing each table's billing meter and marking it terminated in PostgreSQL if configured.
+    pub async fn close_club_tables_async(&self, club_id: ClubId) -> usize {
+        let (matching_ids, removed_actors, remaining) = {
+            let mut guard = self.registry.write().expect("registry rwlock poisoned");
+            let matching_ids: Vec<TableId> = guard
+                .table_meta
+                .iter()
+                .filter_map(|(&tid, meta)| (meta.club_id == Some(club_id)).then_some(tid))
+                .collect();
+            let mut removed_actors = Vec::with_capacity(matching_ids.len());
+            for tid in &matching_ids {
+                if let Some(meta) = guard.table_meta.remove(tid) {
+                    if let Some(code) = meta.room_code {
+                        guard.room_codes.remove(&code);
+                    }
+                }
+                if let Some(actor) = guard.tables.remove(tid) {
+                    removed_actors.push(actor);
                 }
             }
-            if let Some(actor) = guard.tables.remove(tid) {
-                let _ = actor.tx.send(ActorInput::Shutdown);
+            let remaining = guard.tables.len();
+            (matching_ids, removed_actors, remaining)
+        };
+        for actor in removed_actors {
+            let _ = actor.tx.send(ActorInput::Shutdown);
+        }
+        if !matching_ids.is_empty() {
+            crate::telemetry::record_tables_active(remaining);
+            let terminated_at_ms = now_ms();
+            for tid in &matching_ids {
+                let _ = self
+                    .services
+                    .billing
+                    .close_table_billing(poker_billing::TableId::from(tid.0.to_string()))
+                    .await;
+                if let Some(pg) = &self.pg_tables {
+                    let _ = pg.mark_table_terminated(*tid, terminated_at_ms).await;
+                }
             }
         }
         matching_ids.len()
@@ -1220,37 +1269,51 @@ where
     let _writer_task = spawn_ws_writer_async(writer_half, outbound.clone());
 
     let mut bound_table: Option<(TableActorHandle, UserId)> = None;
+    let ping_every = crate::ws::ws_keepalive_interval();
+    let mut ping_interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    while let Ok(Some(msg)) = read_ws_message_async(&mut reader).await {
-        match msg.opcode {
-            WsOpcode::Close => break,
-            WsOpcode::Ping => {
-                outbound.push_control(WsOpcode::Pong, msg.payload);
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                outbound.push_control(WsOpcode::Ping, Vec::new());
             }
-            WsOpcode::Pong => {}
-            WsOpcode::Binary => {
-                let Ok(env) = ClientEnvelope::decode(&msg.payload) else {
-                    continue;
+            inbound = read_ws_message_async(&mut reader) => {
+                let Ok(Some(msg)) = inbound else {
+                    break;
                 };
-                if let Some(ClientPayload::Join(join)) = &env.payload {
-                    match authenticate_and_join(conn_id, join.clone(), &outbound, &handle).await {
-                        Ok((actor, uid)) => {
-                            bound_table = Some((actor, uid));
-                        }
-                        Err(_) => {
-                            outbound.close();
-                            break;
+                match msg.opcode {
+                    WsOpcode::Close => break,
+                    WsOpcode::Ping => {
+                        outbound.push_control(WsOpcode::Pong, msg.payload);
+                    }
+                    WsOpcode::Pong => {}
+                    WsOpcode::Binary => {
+                        let Ok(env) = ClientEnvelope::decode(&msg.payload) else {
+                            continue;
+                        };
+                        if let Some(ClientPayload::Join(join)) = &env.payload {
+                            match authenticate_and_join(conn_id, join.clone(), &outbound, &handle).await {
+                                Ok((actor, uid)) => {
+                                    bound_table = Some((actor, uid));
+                                }
+                                Err(_) => {
+                                    outbound.close();
+                                    break;
+                                }
+                            }
+                        } else if let Some((ref actor, uid)) = bound_table {
+                            let _ = actor.tx.send(ActorInput::ClientEnvelope {
+                                conn_id,
+                                user_id: uid,
+                                env,
+                            });
                         }
                     }
-                } else if let Some((ref actor, uid)) = bound_table {
-                    let _ = actor.tx.send(ActorInput::ClientEnvelope {
-                        conn_id,
-                        user_id: uid,
-                        env,
-                    });
+                    WsOpcode::Text | WsOpcode::Continuation => {}
                 }
             }
-            WsOpcode::Text | WsOpcode::Continuation => {}
         }
     }
 

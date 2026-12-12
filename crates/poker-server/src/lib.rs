@@ -37,6 +37,7 @@ pub use ws::{
     base64_encode, compute_ws_accept_key, encode_ws_binary_frame, is_ws_upgrade, read_http_request,
     read_http_request_async, read_ws_message, read_ws_message_async, send_ws_handshake,
     send_ws_handshake_async, sha1, spawn_ws_writer, spawn_ws_writer_async, write_http_response,
-    write_http_response_async, write_ws_frame, write_ws_frame_async, BoundedWsOutbound,
-    HttpRequest, OutboundItem, WsMessage, WsOpcode, MAX_WS_PAYLOAD_BYTES,
+    write_http_response_async, write_ws_frame, write_ws_frame_async, ws_keepalive_interval,
+    BoundedWsOutbound, HttpRequest, OutboundItem, WsMessage, WsOpcode,
+    DEFAULT_WS_KEEPALIVE_INTERVAL, MAX_WS_PAYLOAD_BYTES,
 };

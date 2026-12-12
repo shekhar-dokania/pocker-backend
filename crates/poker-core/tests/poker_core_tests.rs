@@ -1463,7 +1463,6 @@ fn pick_random_legal_action(
             Variant::Nlh => seat.stack,
             Variant::Plo4 => {
                 let pot: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
-                    + hand.dead_pot
                     + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
                 poker_eval::plo_max_street_bet(0, seat.street_bet, pot).min(seat.stack)
             }
@@ -1494,7 +1493,6 @@ fn pick_random_legal_action(
             Variant::Nlh => max_stack_target,
             Variant::Plo4 => {
                 let pot: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
-                    + hand.dead_pot
                     + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
                 poker_eval::plo_max_street_bet(current_bet, seat.street_bet, pot)
                     .min(max_stack_target)
@@ -1696,4 +1694,131 @@ fn adjust_stack_deferred_standup_shift_deadlines_and_check_or_fold() {
         v2.seats[0].as_ref().unwrap().hole_cards,
         ProjectedHoleCards::Cards(vec![Some(c0), Some(c1)])
     );
+}
+
+#[test]
+fn plo4_pot_limit_with_big_blind_ante_does_not_double_count_dead_pot() {
+    let mut cfg = base_config(Variant::Plo4);
+    cfg.small_blind = 10;
+    cfg.big_blind = 20;
+    cfg.ante = 20;
+    cfg.big_blind_ante = true;
+    cfg.min_buyin = 200;
+    cfg.max_buyin = 2_000;
+
+    let mut state = TableState::new(TableId(901), None, cfg).unwrap();
+    seat_players(&mut state, 3, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(901),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Seat 0 = BTN (acts first preflop), Seat 1 = SB (10), Seat 2 = BB (20 + 20 BBA dead_pot).
+    // Total pot including street bets = 20 (BBA in pots[0]) + 10 (SB) + 20 (BB) = 50.
+    // Max pot-limit raise for BTN (street_bet=0, current_bet=20):
+    // call = 20 -> pot_after_call = 70 -> max_street_bet = 20 + 70 = 90.
+    // (If dead_pot were double-counted, max would incorrectly be 110.)
+    let hand = state.hand.as_ref().unwrap();
+    let actor_seat = hand.acting_seat.unwrap();
+    let actor_id = state.seats[actor_seat as usize].as_ref().unwrap().player_id;
+    let tok = hand.turn_token;
+
+    // 91 must be rejected as exceeding pot limit!
+    let over = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: actor_id,
+            turn_token: tok,
+            action: BetAction::RaiseTo(91),
+            now_ms: 1_100,
+        },
+    );
+    assert!(
+        matches!(over, Err(EngineError::InvalidAction("raise exceeds pot limit"))),
+        "expected pot-limit rejection at 91, got {over:?}"
+    );
+
+    // Exact pot-limit raise to 90 must succeed!
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: actor_id,
+            turn_token: tok,
+            action: BetAction::RaiseTo(90),
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn disconnect_while_table_paused_preserves_grace_timer_until_resume() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.action_clock_ms = Some(15_000);
+    cfg.disconnect_grace_ms = 30_000;
+
+    let mut state = TableState::new(TableId(902), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(902),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    let acting_seat = state.hand.as_ref().unwrap().acting_seat.unwrap();
+    let acting_id = state.seats[acting_seat as usize].as_ref().unwrap().player_id;
+
+    // Pause table at t=2_000.
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Floor break".into(),
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    // Acting player disconnects while table is paused at t=5_000.
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: acting_id,
+            connected: false,
+            now_ms: 5_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().timers.grace_deadline_ms, None);
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.saved_grace_remaining_ms,
+        Some(30_000)
+    );
+
+    // Table stays paused for 10 minutes, then resumes at t=605_000.
+    apply(
+        &mut state,
+        EngineCommand::ResumeTable { now_ms: 605_000 },
+    )
+    .unwrap();
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.grace_deadline_ms,
+        Some(635_000)
+    );
+
+    // Tick at t=606_000 must NOT auto-fold the player (still 29s of grace left).
+    apply(&mut state, EngineCommand::Tick { now_ms: 606_000 }).unwrap();
+    assert!(state.hand.is_some());
+    assert!(!state.seats[acting_seat as usize].as_ref().unwrap().folded);
 }
