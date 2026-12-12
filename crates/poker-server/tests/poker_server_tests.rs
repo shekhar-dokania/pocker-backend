@@ -1900,7 +1900,8 @@ fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
     });
     assert!(matches!(snap_back.payload, Some(ServerPayload::Snapshot(_))));
 
-    // Disconnect c2 -> u2 becomes Disconnected + sitting_out; reconnecting preserves SeatStatus::SittingOut!
+    // Disconnect c2 between hands -> u2 shows Disconnected while offline, and on immediate reconnect
+    // without missing a hand or timing out, u2 stays SeatStatus::Active!
     drop(c2);
     let _ = c1.recv_until(|e| {
         matches!(
@@ -1913,7 +1914,7 @@ fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
     let mut c2_re = TestWsClient::connect(handle.local_addr());
     c2_re.send_envelope(ClientPayload::Join(JoinOrResume {
         table_id: table_id.0.to_string(),
-        auth_jwt: jwt2,
+        auth_jwt: jwt2.clone(),
         last_seen_server_seq: 0,
         take_over: false,
         client_protocol_version: 1,
@@ -1923,7 +1924,67 @@ fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
         unreachable!();
     };
     let u2_seat = rs.seats.iter().find(|s| s.user_id == u2.0).unwrap();
-    assert_eq!(u2_seat.status, SeatStatus::SittingOut);
+    assert_eq!(u2_seat.status, SeatStatus::Active);
+
+    // Seat a 3rd player, disconnect c2 while a new hand starts -> u2 is skipped and becomes SittingOut until sit back in.
+    let (u3, jwt3) = create_verified_user(&auth, &sms, "+15550009103");
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u3.0),
+                display_name: "P3".into(),
+                seat: 2,
+                buyin: 1_000,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+    let mut c3 = TestWsClient::connect(handle.local_addr());
+    c3.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt3,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c3.recv_envelope();
+
+    drop(c2_re);
+    let _ = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.seats.iter().any(|st| st.user_id == u2.0 && st.status == SeatStatus::Disconnected)
+        )
+    });
+
+    let t1 = poker_server::now_ms();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x22; 32],
+                force_bomb_pot: false,
+                now_ms: t1,
+            },
+        )
+        .unwrap();
+
+    let mut c2_late = TestWsClient::connect(handle.local_addr());
+    c2_late.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let late_snap = c2_late.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    let ServerPayload::Snapshot(ls) = late_snap.payload.unwrap() else {
+        unreachable!();
+    };
+    let u2_late_seat = ls.seats.iter().find(|s| s.user_id == u2.0).unwrap();
+    assert_eq!(u2_late_seat.status, SeatStatus::SittingOut);
 
     handle.shutdown();
 }
@@ -2680,13 +2741,14 @@ fn ws_kicked_player_cannot_clear_sitout_and_midhand_reconnect_stays_active() {
         Some(ServerPayload::ActionAck(ActionAck { accepted: true, .. }))
     ));
 
-    // Hand completes immediately (u3 auto-folded and was vacated), and u2 now projects SeatStatus::SittingOut post-hand!
+    // Hand completes immediately (u3 auto-folded and was vacated), and u2 stays in the game
+    // (projecting SeatStatus::Folded from this hand, NOT SeatStatus::SittingOut)!
     let post_snap = c2_re.recv_until(|e| {
         matches!(
             e.payload,
             Some(ServerPayload::Snapshot(ref s))
                 if !s.seats.iter().any(|st| st.user_id == u3.0)
-                    && s.seats.iter().any(|st| st.user_id == u2.0 && st.status == SeatStatus::SittingOut)
+                    && s.seats.iter().any(|st| st.user_id == u2.0 && st.status == SeatStatus::Folded)
         )
     });
     assert!(matches!(post_snap.payload, Some(ServerPayload::Snapshot(_))));

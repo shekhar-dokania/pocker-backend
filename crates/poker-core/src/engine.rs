@@ -649,13 +649,27 @@ fn start_hand(
         .enumerate()
         .filter_map(|(idx, slot)| {
             slot.as_ref()
-                .filter(|s| !s.sitting_out && !s.leaving_after_hand && s.stack > 0)
+                .filter(|s| s.connected && !s.sitting_out && !s.leaving_after_hand && s.stack > 0)
                 .map(|_| idx as u8)
         })
         .collect();
 
     if eligible.len() < 2 {
         return Err(EngineError::NotEnoughPlayers);
+    }
+
+    // Only auto-sit-out seated players who are still offline when a new hand actually deals.
+    for (idx, slot) in state.seats.iter_mut().enumerate() {
+        if let Some(s) = slot.as_mut() {
+            if !s.connected && !s.sitting_out {
+                s.sitting_out = true;
+                events.push(EngineEvent::SitOutChanged {
+                    player_id: s.player_id,
+                    seat: idx as u8,
+                    sitting_out: true,
+                });
+            }
+        }
     }
 
     state.hand_counter += 1;
@@ -2352,14 +2366,6 @@ fn set_connection_state(
             return Ok(());
         }
         seat.connected = connected;
-        if !connected && !seat.sitting_out {
-            seat.sitting_out = true;
-            events.push(EngineEvent::SitOutChanged {
-                player_id,
-                seat: seat_idx,
-                sitting_out: true,
-            });
-        }
     }
 
     if state.phase == TablePhase::Betting {
@@ -2399,7 +2405,7 @@ fn set_connection_state(
                         });
                     }
                 } else {
-                    // Cancel grace timer and resume action clock / timebank (preserving sitting_out).
+                    // Cancel grace timer and resume action clock / timebank (preserving any explicit or timeout sitting_out).
                     if hand.timers.grace_deadline_ms.take().is_some()
                         || hand.timers.saved_grace_remaining_ms.take().is_some()
                     {

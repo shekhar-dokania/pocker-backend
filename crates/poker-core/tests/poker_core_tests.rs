@@ -1960,7 +1960,8 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
 
 #[test]
 fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
-    let cfg = base_config(Variant::Nlh);
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.disconnect_grace_ms = 5_000;
     let mut state = TableState::new(TableId(911), None, cfg).unwrap();
     seat_players(&mut state, 3, 1_000);
 
@@ -1974,7 +1975,7 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
     )
     .unwrap();
 
-    // Non-acting seat 1 disconnects -> immediately marked sitting_out = true.
+    // 1. Transient mid-hand disconnect + reconnect (non-acting / all-in player) does NOT set sitting_out.
     let evs = apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -1984,18 +1985,13 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
         },
     )
     .unwrap();
-    assert!(evs.iter().any(|e| matches!(
-        e,
-        EngineEvent::SitOutChanged {
-            player_id: UserId(2),
-            seat: 1,
-            sitting_out: true,
-        }
-    )));
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::SitOutChanged { .. })));
     assert!(!state.seats[1].as_ref().unwrap().connected);
-    assert!(state.seats[1].as_ref().unwrap().sitting_out);
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
 
-    // Reconnect -> connected = true, sitting_out STILL true!
+    // Reconnect before next hand -> connected = true, still NOT sitting_out!
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -2006,9 +2002,9 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
     )
     .unwrap();
     assert!(state.seats[1].as_ref().unwrap().connected);
-    assert!(state.seats[1].as_ref().unwrap().sitting_out);
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
 
-    // Finish hand and start next hand -> seat 1 is still skipped until explicit SetSitOut(false).
+    // Finish hand and start next hand -> seat 1 IS dealt into hand 2!
     while state.phase == TablePhase::Betting {
         let (pid, tok, _) = acting_info(&state);
         apply(
@@ -2031,7 +2027,108 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
         },
     )
     .unwrap();
+    assert!(state.seats[1].as_ref().unwrap().in_hand);
+
+    // Finish hand 2, then keep seat 1 offline when hand 3 deals -> skipped and marked sitting_out!
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 6_000,
+            },
+        )
+        .unwrap();
+    }
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: false,
+            now_ms: 7_000,
+        },
+    )
+    .unwrap();
+    let evs = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(915),
+            force_bomb_pot: false,
+            now_ms: 8_000,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::SitOutChanged {
+            player_id: UserId(2),
+            seat: 1,
+            sitting_out: true,
+        }
+    )));
     assert!(!state.seats[1].as_ref().unwrap().in_hand);
+    assert!(state.seats[1].as_ref().unwrap().sitting_out);
+
+    // Reconnecting after missing hand start preserves sitting_out = true until explicit SetSitOut(false).
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: true,
+            now_ms: 9_000,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[1].as_ref().unwrap().connected);
+    assert!(state.seats[1].as_ref().unwrap().sitting_out);
+
+    apply(
+        &mut state,
+        EngineCommand::SetSitOut {
+            player_id: UserId(2),
+            sitting_out: false,
+            now_ms: 9_500,
+        },
+    )
+    .unwrap();
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+
+    // 3. Disconnecting while acting and letting disconnect_grace_ms expire auto-acts and sets sitting_out,
+    // which persists across reconnect until SetSitOut(false).
+    let (acting_id, _tok, acting_seat) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: acting_id,
+            connected: false,
+            now_ms: 10_000,
+        },
+    )
+    .unwrap();
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 15_000 }).unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::SitOutChanged {
+            player_id,
+            seat,
+            sitting_out: true,
+        } if *player_id == acting_id && *seat == acting_seat
+    )));
+    assert!(state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
+
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: acting_id,
+            connected: true,
+            now_ms: 16_000,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
 }
 
 #[test]

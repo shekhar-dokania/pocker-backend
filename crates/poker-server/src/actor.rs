@@ -837,7 +837,7 @@ impl TableActor {
             .seats
             .iter()
             .flatten()
-            .filter(|s| s.stack > 0 && !s.sitting_out && !s.leaving_after_hand)
+            .filter(|s| s.stack > 0 && s.connected && !s.sitting_out && !s.leaving_after_hand)
             .count()
     }
 
@@ -1188,6 +1188,9 @@ impl TableActor {
                     t_ms,
                 )
                 .await;
+            if self.wal.state().hand.is_none() {
+                self.maybe_arm_auto_deal(t_ms);
+            }
             self.broadcast_snapshots_to_all(t_ms);
         }
 
@@ -1277,6 +1280,9 @@ impl TableActor {
                         t_ms,
                     )
                     .await;
+                if self.wal.state().hand.is_none() && self.eligible_non_leaving_count() < 2 {
+                    self.auto_deal_deadline_ms = None;
+                }
                 self.broadcast_snapshots_to_all(t_ms);
             }
         } else {
