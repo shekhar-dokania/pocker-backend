@@ -4,9 +4,11 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::types::{
-    BillingApproval, BillingError, CentiCredits, ChargeTickRequest, LaunchBillingCheck,
-    ManagerSpendCapConfig, OwnerWalletSnapshot, RawReceipt, ReceiptGrantOutcome, RunwayEstimate,
-    TableBillingStatus, TableId, TablePauseMarker, TickOutcome, UserId, VerifiedReceipt,
+    BillingApproval, BillingError, CentiCredits, ChargeTickRequest, CreditHistoryPage,
+    CreditHistoryQuery, LaunchBillingCheck, ManagerSpendCapConfig, OwnerWalletSnapshot,
+    PromoCodeConfig, PromoRedeemOutcome, RawReceipt, ReceiptGrantOutcome, RevokeReceiptOutcome,
+    RevokeReceiptRequest, RunwayEstimate, TableBillingStatus, TableId, TablePauseMarker,
+    TickOutcome, UserId, VerifiedReceipt,
 };
 
 /// Heap-allocated, `Send`-safe boxed future used across async port traits without external crates.
@@ -93,4 +95,29 @@ pub trait BillingPort: Send + Sync {
         &self,
         owner_id: UserId,
     ) -> BoxFuture<'_, Result<OwnerWalletSnapshot, BillingError>>;
+
+    /// Creates or updates a redeemable promo/voucher code configuration.
+    fn create_promo_code(&self, promo: PromoCodeConfig)
+        -> BoxFuture<'_, Result<(), BillingError>>;
+
+    /// Atomically validates and redeems a promo/voucher code into the Owner's wallet.
+    fn redeem_promo_code(
+        &self,
+        owner_id: UserId,
+        code: String,
+        now_secs: u64,
+    ) -> BoxFuture<'_, Result<PromoRedeemOutcome, BillingError>>;
+
+    /// Queries paginated Hosting Credit ledger history for an Owner.
+    fn list_credit_history(
+        &self,
+        query: CreditHistoryQuery,
+    ) -> BoxFuture<'_, Result<CreditHistoryPage, BillingError>>;
+
+    /// Atomically revokes a granted IAP receipt on refund/chargeback, deducting available credits
+    /// and flagging the wallet delinquent if credits were already consumed.
+    fn revoke_receipt(
+        &self,
+        req: RevokeReceiptRequest,
+    ) -> BoxFuture<'_, Result<RevokeReceiptOutcome, BillingError>>;
 }

@@ -6,12 +6,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use poker_auth::JwtConfig;
+use poker_auth::SocialAuthVerifierPort;
 use poker_billing::InMemoryBillingService;
 use poker_history::{InMemoryHistoryStore, RetentionPolicy};
 use poker_infra::{
-    EnvMasterKeyProvider, NatsClusterBus, NatsWalConfig, NatsWalStore, ProductionReceiptVerifier,
-    ReceiptVerifierConfig, RedisLeaseCoordinator,
+    EnvMasterKeyProvider, JwksOidcVerifier, NatsClusterBus, NatsWalConfig, NatsWalStore,
+    ProductionReceiptVerifier, RedisLeaseCoordinator,
 };
 use poker_ledger::InMemoryClubLedger;
 use poker_pg::{
@@ -126,6 +126,12 @@ async fn build_production_services(
         None
     };
 
+    let verifier = Arc::new(ProductionReceiptVerifier::new(
+        config.receipt_verifier_config(),
+    ));
+    let social_verifier: Arc<dyn SocialAuthVerifierPort> =
+        Arc::new(JwksOidcVerifier::new(config.oidc_verifier_config()));
+
     if let Some(db_url) = &config.database_url {
         let pg_cfg = PgPoolConfig::new(db_url);
         let pool = connect_and_migrate(&pg_cfg)
@@ -140,19 +146,12 @@ async fn build_production_services(
             }
         };
 
-        let jwt_cfg = JwtConfig {
-            issuer: config.jwt_issuer.clone(),
-            secret: config.jwt_secret.clone().into_bytes(),
-            ..JwtConfig::default()
-        };
+        let jwt_cfg = config.jwt_config();
         let pg_auth = Arc::new(PgAuthRepo::new(pool.clone(), jwt_cfg));
         let pg_club = Arc::new(PgClubRepo::new(pool.clone(), pg_auth.clone()));
         let pg_tables = Arc::new(PgTableRepo::new(pool.clone()));
         let pg_ledger = Arc::new(PgLedgerRepo::new(pool.clone()));
-        let verifier = Arc::new(ProductionReceiptVerifier::new(
-            ReceiptVerifierConfig::default(),
-        ));
-        let pg_billing = Arc::new(PgBillingRepo::new(pool.clone(), verifier));
+        let pg_billing = Arc::new(PgBillingRepo::new(pool.clone(), Arc::clone(&verifier) as _));
         let pg_history = Arc::new(PgHistoryRepo::new(pool.clone(), RetentionPolicy::default()));
 
         let services = ServerServices::from_ports(
@@ -190,12 +189,17 @@ async fn build_production_services(
             pg_ledger: Some(pg_ledger),
             readiness_probe: Some(readiness),
             redis_leases,
+            receipt_verifier: Some(verifier),
+            social_verifier: Some(social_verifier),
         };
         Ok((services, extras))
     } else {
         let wal: Arc<dyn WalStore> = nats_wal_opt.unwrap_or_else(|| Arc::new(InMemoryWalStore::new()));
         let (mut services, _, _, _, _, _, _) = ServerServices::in_memory();
         services.wal = poker_server::SharedWalStore(wal);
+        services.billing = Arc::new(InMemoryBillingService::with_verifier(
+            Arc::clone(&verifier) as _,
+        ));
         services.default_region = config.region.clone();
         services.primary_node_id = config.node_id.clone();
         services
@@ -209,6 +213,8 @@ async fn build_production_services(
         );
         let extras = ProductionExtras {
             redis_leases,
+            receipt_verifier: Some(verifier),
+            social_verifier: Some(social_verifier),
             ..ProductionExtras::default()
         };
         Ok((services, extras))

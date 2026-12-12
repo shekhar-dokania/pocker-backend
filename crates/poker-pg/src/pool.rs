@@ -111,6 +111,26 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "user_avatars",
                     include_str!("../../../migrations/0010_user_avatars.sql"),
                 ),
+                (
+                    11,
+                    "billing_catalog_promo",
+                    include_str!("../../../migrations/0011_billing_catalog_promo.sql"),
+                ),
+                (
+                    12,
+                    "billing_iap_revocation",
+                    include_str!("../../../migrations/0012_billing_iap_revocation.sql"),
+                ),
+                (
+                    13,
+                    "social_auth_refresh_sessions",
+                    include_str!("../../../migrations/0013_social_auth_refresh_sessions.sql"),
+                ),
+                (
+                    14,
+                    "auth_email_account_linking",
+                    include_str!("../../../migrations/0014_auth_email_account_linking.sql"),
+                ),
             ];
             Ok(files
                 .iter()

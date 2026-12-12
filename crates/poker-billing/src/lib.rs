@@ -2,7 +2,7 @@
 //!
 //! This crate manages paid **Hosting Credits** (`CentiCredits = u64`, `1 Credit = 100 CentiCredits`)
 //! in strict isolation from virtual table chips (`poker-ledger`). Pricing is strictly
-//! stake-independent (`TableTier::Standard` vs `TableTier::Pro`) and metered in 15-minute ticks
+//! stake-independent (flat `1.00 Credit / hour`, `25` CentiCredits per 15-minute runtime tick)
 //! drawn atomically and idempotently from a Shared Owner Wallet.
 
 #![forbid(unsafe_code)]
@@ -16,9 +16,12 @@ pub use memory::{InMemoryBillingService, MockBillingPort, MockReceiptVerifier};
 pub use port::{BillingPort, BoxFuture, ReceiptVerifier};
 pub use types::{
     credits_to_centi_credits, day_index_from_secs, should_start_billing, BillingApproval,
-    BillingError, BillingNotification, CentiCredits, ChargeTickRequest, ClubId, CreditPack,
-    LaunchBillingCheck, ManagerCapKind, ManagerSpendCapConfig, OwnerWalletSnapshot, PauseReason,
-    RawReceipt, ReceiptGrantOutcome, ReceiptProvider, RegionId, RunwayEstimate, RunwayWarning,
+    BillingError, BillingNotification, CatalogPack, CentiCredits, ChargeTickRequest, ClubId,
+    CreditHistoryPage, CreditHistoryQuery, CreditLedgerEntry, CreditLedgerFilter,
+    CreditLedgerKind, CreditPack, LaunchBillingCheck, ManagerCapKind, ManagerSpendCapConfig,
+    OwnerWalletSnapshot, PauseReason, PromoCodeConfig, PromoRedeemOutcome, RawReceipt,
+    ReceiptGrantOutcome, ReceiptProvider, RegionId, RevokeReceiptOutcome, RevokeReceiptRequest,
+    RunwayEstimate, RunwayWarning,
     TableBillingInfo, TableBillingStatus, TableId, TablePauseMarker, TableTier, TickOutcome, UserId,
     VerifiedReceipt, BILLING_TICK_DURATION_MS, BILLING_TICK_DURATION_SECS,
     CENTI_CREDITS_PER_CREDIT, IDLE_AUTO_PAUSE_SECS, LOW_BALANCE_WARNING_15M_SECS,
@@ -57,9 +60,9 @@ mod tests {
         assert_eq!(TableTier::Standard.tick_cost(), 25);
         assert_eq!(TableTier::Standard.preflight_required_credits(), 100);
 
-        assert_eq!(TableTier::Pro.hourly_cost(), 200);
-        assert_eq!(TableTier::Pro.tick_cost(), 50);
-        assert_eq!(TableTier::Pro.preflight_required_credits(), 200);
+        assert_eq!(TableTier::Pro.hourly_cost(), 100);
+        assert_eq!(TableTier::Pro.tick_cost(), 25);
+        assert_eq!(TableTier::Pro.preflight_required_credits(), 100);
 
         assert!(!should_start_billing(1, true));
         assert!(!should_start_billing(2, false));
@@ -135,8 +138,26 @@ mod tests {
             }
         );
 
-        svc.seed_balance(owner.clone(), 199);
-        // Standard passes with 199, Pro fails (requires 200).
+        let err_pro_low = block_on(svc.preflight_table_launch(LaunchBillingCheck {
+            owner_id: owner.clone(),
+            launched_by: owner.clone(),
+            club_id: None,
+            table_id: TableId::from("tbl-pro-low"),
+            tier: TableTier::Pro,
+            region: None,
+            timestamp_secs: 10_000,
+        }))
+        .unwrap_err();
+        assert_eq!(
+            err_pro_low,
+            BillingError::InsufficientCredits {
+                required: 100,
+                available: 99
+            }
+        );
+
+        svc.seed_balance(owner.clone(), 100);
+        // Both Standard and Pro pass at the flat 100 CentiCredits (1.00 cr/hr) minimum.
         let approval = block_on(svc.preflight_table_launch(LaunchBillingCheck {
             owner_id: owner.clone(),
             launched_by: owner.clone(),
@@ -149,7 +170,7 @@ mod tests {
         .unwrap();
         assert_eq!(approval.tick_cost, 25);
 
-        let err_pro = block_on(svc.preflight_table_launch(LaunchBillingCheck {
+        let approval_pro = block_on(svc.preflight_table_launch(LaunchBillingCheck {
             owner_id: owner.clone(),
             launched_by: owner,
             club_id: None,
@@ -158,14 +179,8 @@ mod tests {
             region: None,
             timestamp_secs: 10_000,
         }))
-        .unwrap_err();
-        assert_eq!(
-            err_pro,
-            BillingError::InsufficientCredits {
-                required: 200,
-                available: 199
-            }
-        );
+        .unwrap();
+        assert_eq!(approval_pro.tick_cost, 25);
     }
 
     #[test]
@@ -294,7 +309,7 @@ mod tests {
         assert_eq!(replay_count, 5);
 
         let wallet = block_on(svc.get_wallet(owner.clone())).unwrap();
-        assert_eq!(wallet.balance, 150);
+        assert_eq!(wallet.balance, 175);
         assert_eq!(
             svc.manager_daily_spent(
                 &owner,
@@ -302,7 +317,7 @@ mod tests {
                 &manager,
                 day_index_from_secs(86_400)
             ),
-            50
+            25
         );
     }
 
@@ -485,13 +500,13 @@ mod tests {
         let mgr_a = UserId::from("mgr-a");
         let mgr_b = UserId::from("mgr-b");
 
-        // 1 Standard (100/hr, 25/tick) + 1 Pro (200/hr, 50/tick) = 300/hr aggregate burn (75/tick).
-        // Seed 250 CentiCredits (passes Pro >= 200 preflight):
-        // - Tick 0: Standard (-25 -> 225), Pro (-50 -> 175): 35m -> None
-        // - Tick 1: Standard (-25 -> 150), Pro (-50 -> 100): 20m -> None
-        // - Tick 2: Standard (-25 -> 75): 75 / 300 hr = 15m (900s) -> FifteenMinutes!
-        // - Tick 2: Pro (-50 -> 25): 25 / 300 hr = 5m (300s) -> FiveMinutes!
-        svc.seed_balance(owner.clone(), 250);
+        // 2 flat-rate tables (100/hr, 25/tick each) = 200/hr aggregate burn (50/tick round).
+        // Seed 166 CentiCredits (passes >= 100 preflight):
+        // - Round 0: Standard (-25 -> 141), Pro (-25 -> 116): > 15m -> None
+        // - Round 1: Standard (-25 -> 91), Pro (-25 -> 66): 1188s (> 15m) -> None
+        // - Round 2 Standard (-25 -> 41): 41 * 3600 / 200 = 738s (<= 900s) -> FifteenMinutes!
+        // - Round 2 Pro (-25 -> 16): 16 * 3600 / 200 = 288s (<= 300s) -> FiveMinutes!
+        svc.seed_balance(owner.clone(), 166);
 
         let tbl_std = TableId::from("tbl-std-runway");
         let tbl_pro = TableId::from("tbl-pro-runway");
@@ -572,7 +587,7 @@ mod tests {
             ));
         }
 
-        // Drops to 75 -> exactly 15 minutes (900s) aggregate runway.
+        // Drops to 41 -> 738s (12m) aggregate runway -> FifteenMinutes.
         let out3 = block_on(svc.charge_tick(ChargeTickRequest {
             owner_id: owner.clone(),
             launched_by: mgr_a.clone(),
@@ -591,9 +606,9 @@ mod tests {
                 newly_emitted_warning,
                 ..
             } => {
-                assert_eq!(remaining_balance, 75);
-                assert_eq!(runway.remaining_seconds, Some(900));
-                assert_eq!(runway.remaining_minutes, Some(15));
+                assert_eq!(remaining_balance, 41);
+                assert_eq!(runway.remaining_seconds, Some(738));
+                assert_eq!(runway.remaining_minutes, Some(12));
                 assert_eq!(runway.warning, RunwayWarning::FifteenMinutes);
                 assert_eq!(newly_emitted_warning, Some(RunwayWarning::FifteenMinutes));
                 assert_eq!(
@@ -604,7 +619,7 @@ mod tests {
             other => panic!("expected Charged with 15m warning, got {other:?}"),
         }
 
-        // Drops to 25 -> exactly 5 minutes (300s) aggregate runway.
+        // Drops to 16 -> 288s (4m) aggregate runway -> FiveMinutes.
         let out4 = block_on(svc.charge_tick(ChargeTickRequest {
             owner_id: owner.clone(),
             launched_by: mgr_b.clone(),
@@ -623,9 +638,9 @@ mod tests {
                 newly_emitted_warning,
                 ..
             } => {
-                assert_eq!(remaining_balance, 25);
-                assert_eq!(runway.remaining_seconds, Some(300));
-                assert_eq!(runway.remaining_minutes, Some(5));
+                assert_eq!(remaining_balance, 16);
+                assert_eq!(runway.remaining_seconds, Some(288));
+                assert_eq!(runway.remaining_minutes, Some(4));
                 assert_eq!(runway.warning, RunwayWarning::FiveMinutes);
                 assert_eq!(newly_emitted_warning, Some(RunwayWarning::FiveMinutes));
             }
@@ -653,7 +668,7 @@ mod tests {
         let svc = InMemoryBillingService::new();
         let owner = UserId::from("owner-zero");
         let tbl = TableId::from("tbl-zero");
-        svc.seed_balance(owner.clone(), 200);
+        svc.seed_balance(owner.clone(), 100);
 
         block_on(svc.preflight_table_launch(LaunchBillingCheck {
             owner_id: owner.clone(),
@@ -666,9 +681,9 @@ mod tests {
         }))
         .unwrap();
 
-        // Ticks 0..=3 drain 200 -> 0.
+        // Ticks 0..=3 drain 100 -> 0 at 25/tick.
         for tick in 0..4u64 {
-            let expected_rem = 200 - (tick + 1) * 50;
+            let expected_rem = 100 - (tick + 1) * 25;
             let outcome = block_on(svc.charge_tick(ChargeTickRequest {
                 owner_id: owner.clone(),
                 launched_by: owner.clone(),
@@ -709,7 +724,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(remaining_balance, 0);
-                assert_eq!(required, 50);
+                assert_eq!(required, 25);
                 assert_eq!(pause_marker.reason, PauseReason::HostingCreditsDepleted);
                 assert_eq!(pause_marker.grace_window_ms, Some(600_000));
             }
@@ -749,7 +764,7 @@ mod tests {
             }))
             .unwrap(),
             TickOutcome::Charged {
-                remaining_balance: 950,
+                remaining_balance: 975,
                 ..
             }
         ));
@@ -1046,5 +1061,655 @@ mod tests {
         }))
         .unwrap_err();
         assert!(matches!(closed_err, BillingError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn catalog_pack_metadata_and_beta_sandbox_receipt_grant() {
+        let catalog = CatalogPack::mvp_catalog();
+        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog[0].sku, "pack_starter_10");
+        assert_eq!(catalog[0].title, "Starter Pack");
+        assert_eq!(catalog[0].subtitle, "10 hosting hours at 1 cr/hr");
+        assert_eq!(catalog[0].centi_credits, 1_000);
+        assert_eq!(catalog[0].credits, 10);
+        assert_eq!(catalog[0].estimated_hours, 10);
+        assert_eq!(catalog[0].display_price, "$4.99");
+        assert_eq!(catalog[0].currency, "USD");
+        assert_eq!(catalog[0].badge, None);
+
+        assert_eq!(catalog[1].sku, "pack_regular_45");
+        assert_eq!(catalog[1].badge.as_deref(), Some("Popular"));
+        assert_eq!(catalog[2].sku, "pack_club_125");
+        assert_eq!(catalog[2].badge.as_deref(), Some("Best Value"));
+
+        let svc = InMemoryBillingService::new();
+        let owner = UserId::from("owner-beta");
+        let outcome = block_on(svc.verify_and_grant_receipt(RawReceipt {
+            provider: ReceiptProvider::BetaSandbox,
+            external_tx_id: "beta-tx-1".to_owned(),
+            owner_id: owner.clone(),
+            product_sku: "pack_starter_10".to_owned(),
+            payload_token: "beta-sandbox".to_owned(),
+            issued_at_secs: 2_000,
+        }))
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ReceiptGrantOutcome {
+                new_balance: 1_000,
+                credited_amount: 1_000,
+                already_processed: false,
+            }
+        );
+
+        let replay = block_on(svc.verify_and_grant_receipt(RawReceipt {
+            provider: ReceiptProvider::BetaSandbox,
+            external_tx_id: "beta-tx-1".to_owned(),
+            owner_id: owner.clone(),
+            product_sku: "pack_starter_10".to_owned(),
+            payload_token: "beta-sandbox".to_owned(),
+            issued_at_secs: 2_001,
+        }))
+        .unwrap();
+        assert!(replay.already_processed);
+        assert_eq!(replay.credited_amount, 0);
+        assert_eq!(replay.new_balance, 1_000);
+
+        let page = block_on(svc.list_credit_history(CreditHistoryQuery {
+            owner_id: owner,
+            limit: 10,
+            before_entry_id: None,
+            filter: CreditLedgerFilter::All,
+        }))
+        .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].kind, CreditLedgerKind::PackPurchase);
+        assert_eq!(page.entries[0].reason, "Credit pack purchase (pack_starter_10)");
+    }
+
+    #[test]
+    fn promo_code_preseeded_validation_limits_and_concurrency() {
+        let svc = Arc::new(InMemoryBillingService::new());
+        let alice = UserId::from("alice");
+        let bob = UserId::from("bob");
+
+        // Pre-seeded codes work with whitespace/case normalization.
+        let r1 = block_on(svc.redeem_promo_code(alice.clone(), "  homegame10 ".to_owned(), 100))
+            .unwrap();
+        assert_eq!(r1.code, "HOMEGAME10");
+        assert_eq!(r1.credited_amount, 1_000);
+        assert_eq!(r1.new_balance, 1_000);
+
+        let r2 = block_on(svc.redeem_promo_code(alice.clone(), "beta20".to_owned(), 101)).unwrap();
+        assert_eq!(r2.new_balance, 3_000);
+
+        let r3 =
+            block_on(svc.redeem_promo_code(alice.clone(), "FRIENDS50".to_owned(), 102)).unwrap();
+        assert_eq!(r3.new_balance, 8_000);
+
+        // Duplicate per-user redemption fails.
+        assert_eq!(
+            block_on(svc.redeem_promo_code(alice.clone(), "HOMEGAME10".to_owned(), 103))
+                .unwrap_err(),
+            BillingError::PromoAlreadyRedeemed {
+                code: "HOMEGAME10".to_owned(),
+                owner_id: alice.clone(),
+            }
+        );
+
+        // Unknown, malformed, inactive, expired, and exhausted promo cases.
+        assert!(matches!(
+            block_on(svc.redeem_promo_code(alice.clone(), "NO_SUCH_CODE".to_owned(), 103))
+                .unwrap_err(),
+            BillingError::PromoCodeNotFound { .. }
+        ));
+        assert!(matches!(
+            block_on(svc.redeem_promo_code(alice.clone(), "bad code!".to_owned(), 103))
+                .unwrap_err(),
+            BillingError::PromoCodeInvalid { .. }
+        ));
+
+        block_on(svc.create_promo_code(PromoCodeConfig {
+            code: "inactive_code".to_owned(),
+            amount_centi: 500,
+            max_redemptions: None,
+            expires_at_secs: None,
+            active: false,
+            description: "disabled".to_owned(),
+            created_at_secs: 50,
+        }))
+        .unwrap();
+        assert!(matches!(
+            block_on(svc.redeem_promo_code(alice.clone(), "INACTIVE_CODE".to_owned(), 103))
+                .unwrap_err(),
+            BillingError::PromoCodeInvalid { .. }
+        ));
+
+        block_on(svc.create_promo_code(PromoCodeConfig {
+            code: "EXP100".to_owned(),
+            amount_centi: 500,
+            max_redemptions: None,
+            expires_at_secs: Some(200),
+            active: true,
+            description: "expires".to_owned(),
+            created_at_secs: 50,
+        }))
+        .unwrap();
+        assert_eq!(
+            block_on(svc.redeem_promo_code(alice.clone(), "EXP100".to_owned(), 200)).unwrap_err(),
+            BillingError::PromoCodeExpired {
+                code: "EXP100".to_owned(),
+            }
+        );
+
+        // Concurrent redemption against max_redemptions = 1 allows strictly 1 winner.
+        block_on(svc.create_promo_code(PromoCodeConfig {
+            code: "ONE_SHOT".to_owned(),
+            amount_centi: 750,
+            max_redemptions: Some(1),
+            expires_at_secs: None,
+            active: true,
+            description: "single use".to_owned(),
+            created_at_secs: 50,
+        }))
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let svc_a = Arc::clone(&svc);
+        let b_a = Arc::clone(&barrier);
+        let alice_c = alice;
+        let h1 = thread::spawn(move || {
+            b_a.wait();
+            block_on(svc_a.redeem_promo_code(alice_c, "ONE_SHOT".to_owned(), 300))
+        });
+        let svc_b = Arc::clone(&svc);
+        let b_b = Arc::clone(&barrier);
+        let bob_c = bob;
+        let h2 = thread::spawn(move || {
+            b_b.wait();
+            block_on(svc_b.redeem_promo_code(bob_c, "ONE_SHOT".to_owned(), 300))
+        });
+
+        let res = [h1.join().unwrap(), h2.join().unwrap()];
+        assert_eq!(res.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            res.iter()
+                .filter(|r| matches!(r, Err(BillingError::PromoCodeExhausted { .. })))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ledger_history_records_all_events_filters_and_cursor_pagination() {
+        let svc = InMemoryBillingService::new();
+        let owner = UserId::from("owner-ledger");
+        let tbl = TableId::from("tbl-ledger");
+
+        assert_eq!(
+            block_on(svc.grant_starter_credits(owner.clone(), 1_000)).unwrap(),
+            400
+        );
+        block_on(svc.redeem_promo_code(owner.clone(), "HOMEGAME10".to_owned(), 1_010)).unwrap();
+        block_on(svc.verify_and_grant_receipt(RawReceipt {
+            provider: ReceiptProvider::BetaSandbox,
+            external_tx_id: "beta-ledger-1".to_owned(),
+            owner_id: owner.clone(),
+            product_sku: "pack_starter_10".to_owned(),
+            payload_token: "beta-sandbox".to_owned(),
+            issued_at_secs: 1_020,
+        }))
+        .unwrap();
+
+        block_on(svc.preflight_table_launch(LaunchBillingCheck {
+            owner_id: owner.clone(),
+            launched_by: owner.clone(),
+            club_id: None,
+            table_id: tbl.clone(),
+            tier: TableTier::Standard,
+            region: None,
+            timestamp_secs: 1_030,
+        }))
+        .unwrap();
+        block_on(svc.charge_tick(ChargeTickRequest {
+            owner_id: owner.clone(),
+            launched_by: owner.clone(),
+            club_id: None,
+            table_id: tbl.clone(),
+            tier: TableTier::Standard,
+            tick_index: 0,
+            region: None,
+            timestamp_secs: 1_030,
+        }))
+        .unwrap();
+        // Idempotent tick replay must not duplicate ledger rows.
+        block_on(svc.charge_tick(ChargeTickRequest {
+            owner_id: owner.clone(),
+            launched_by: owner.clone(),
+            club_id: None,
+            table_id: tbl.clone(),
+            tier: TableTier::Standard,
+            tick_index: 0,
+            region: None,
+            timestamp_secs: 1_030,
+        }))
+        .unwrap();
+
+        // Full history newest-first with cursor pagination (limit = 2).
+        let page1 = block_on(svc.list_credit_history(CreditHistoryQuery {
+            owner_id: owner.clone(),
+            limit: 2,
+            before_entry_id: None,
+            filter: CreditLedgerFilter::All,
+        }))
+        .unwrap();
+        assert_eq!(page1.balance, 2_375);
+        assert!(page1.has_more);
+        assert_eq!(page1.entries.len(), 2);
+        assert_eq!(page1.entries[0].kind, CreditLedgerKind::TableTick);
+        assert_eq!(page1.entries[0].delta_centi, -25);
+        assert_eq!(page1.entries[0].balance_after_centi, 2_375);
+        assert_eq!(page1.entries[0].table_id.as_deref(), Some("tbl-ledger"));
+        assert_eq!(page1.entries[1].kind, CreditLedgerKind::PackPurchase);
+        assert_eq!(page1.entries[1].delta_centi, 1_000);
+        assert_eq!(page1.next_cursor, Some(page1.entries[1].entry_id));
+
+        let page2 = block_on(svc.list_credit_history(CreditHistoryQuery {
+            owner_id: owner.clone(),
+            limit: 2,
+            before_entry_id: page1.next_cursor,
+            filter: CreditLedgerFilter::All,
+        }))
+        .unwrap();
+        assert!(!page2.has_more);
+        assert_eq!(page2.next_cursor, None);
+        assert_eq!(page2.entries.len(), 2);
+        assert_eq!(page2.entries[0].kind, CreditLedgerKind::PromoRedemption);
+        assert_eq!(page2.entries[1].kind, CreditLedgerKind::StarterGrant);
+        assert_eq!(page2.entries[1].delta_centi, 400);
+
+        // Filter tests.
+        let charges = block_on(svc.list_credit_history(CreditHistoryQuery {
+            owner_id: owner.clone(),
+            limit: 10,
+            before_entry_id: None,
+            filter: CreditLedgerFilter::ChargesOnly,
+        }))
+        .unwrap();
+        assert_eq!(charges.entries.len(), 1);
+        assert_eq!(charges.entries[0].kind, CreditLedgerKind::TableTick);
+
+        let credits = block_on(svc.list_credit_history(CreditHistoryQuery {
+            owner_id: owner.clone(),
+            limit: 10,
+            before_entry_id: None,
+            filter: CreditLedgerFilter::CreditsOnly,
+        }))
+        .unwrap();
+        assert_eq!(credits.entries.len(), 3);
+
+        let promos_only = block_on(svc.list_credit_history(CreditHistoryQuery {
+            owner_id: owner,
+            limit: 10,
+            before_entry_id: None,
+            filter: CreditLedgerFilter::Kind(CreditLedgerKind::PromoRedemption),
+        }))
+        .unwrap();
+        assert_eq!(promos_only.entries.len(), 1);
+        assert_eq!(promos_only.entries[0].reason, "Promo code redeemed: HOMEGAME10");
+    }
+
+    #[test]
+    fn topup_via_receipt_or_promo_resets_runway_warning_level() {
+        let svc = InMemoryBillingService::new();
+        let owner = UserId::from("owner-warn-reset");
+        let tbl = TableId::from("tbl-warn-reset");
+
+        // 100/hr active burn: balance <= 25 gives <= 900s (15m warning).
+        // Seed 50: tick 0 -> 25 (FifteenMinutes emitted!).
+        svc.seed_balance(owner.clone(), 100);
+        block_on(svc.preflight_table_launch(LaunchBillingCheck {
+            owner_id: owner.clone(),
+            launched_by: owner.clone(),
+            club_id: None,
+            table_id: tbl.clone(),
+            tier: TableTier::Standard,
+            region: None,
+            timestamp_secs: 1_000,
+        }))
+        .unwrap();
+        block_on(svc.activate_table_billing(tbl.clone(), 2, true)).unwrap();
+
+        // Ticks 0, 1, 2: 100 -> 75 -> 50 -> 25 (900s -> FifteenMinutes).
+        for tick in 0..3u64 {
+            let out = block_on(svc.charge_tick(ChargeTickRequest {
+                owner_id: owner.clone(),
+                launched_by: owner.clone(),
+                club_id: None,
+                table_id: tbl.clone(),
+                tier: TableTier::Standard,
+                tick_index: tick,
+                region: None,
+                timestamp_secs: 1_000 + tick * 900,
+            }))
+            .unwrap();
+            if tick == 2 {
+                assert!(matches!(
+                    out,
+                    TickOutcome::Charged {
+                        newly_emitted_warning: Some(RunwayWarning::FifteenMinutes),
+                        ..
+                    }
+                ));
+            }
+        }
+
+        // Top up via promo code (+1000 -> 1025). Warning level resets to None.
+        block_on(svc.redeem_promo_code(owner.clone(), "HOMEGAME10".to_owned(), 3_000)).unwrap();
+        assert_eq!(
+            block_on(svc.check_runway(owner.clone())).unwrap().warning,
+            RunwayWarning::None
+        );
+
+        // Drain back down to 25 (40 ticks * 25 = 1000) -> FifteenMinutes must emit again!
+        let mut re_emitted = false;
+        for tick in 3..43u64 {
+            let out = block_on(svc.charge_tick(ChargeTickRequest {
+                owner_id: owner.clone(),
+                launched_by: owner.clone(),
+                club_id: None,
+                table_id: tbl.clone(),
+                tier: TableTier::Standard,
+                tick_index: tick,
+                region: None,
+                timestamp_secs: 3_000 + tick * 900,
+            }))
+            .unwrap();
+            if matches!(
+                out,
+                TickOutcome::Charged {
+                    newly_emitted_warning: Some(RunwayWarning::FifteenMinutes),
+                    ..
+                }
+            ) {
+                re_emitted = true;
+            }
+        }
+        assert!(re_emitted, "expected 15m warning to re-emit after promo top-up");
+    }
+
+    #[test]
+    fn mock_billing_port_delegates_and_injects_faults_for_new_methods() {
+        let mock = MockBillingPort::new();
+        let owner = UserId::from("mock-m1-owner");
+
+        mock.inject_next_error(BillingError::InternalError {
+            reason: "promo create fail".to_owned(),
+        });
+        assert!(block_on(mock.create_promo_code(PromoCodeConfig {
+            code: "MOCK10".to_owned(),
+            amount_centi: 1_000,
+            max_redemptions: None,
+            expires_at_secs: None,
+            active: true,
+            description: "mock".to_owned(),
+            created_at_secs: 100,
+        }))
+        .is_err());
+
+        block_on(mock.create_promo_code(PromoCodeConfig {
+            code: "MOCK10".to_owned(),
+            amount_centi: 1_000,
+            max_redemptions: None,
+            expires_at_secs: None,
+            active: true,
+            description: "mock".to_owned(),
+            created_at_secs: 100,
+        }))
+        .unwrap();
+
+        mock.inject_next_error(BillingError::InternalError {
+            reason: "redeem fail".to_owned(),
+        });
+        assert!(block_on(mock.redeem_promo_code(owner.clone(), "MOCK10".to_owned(), 101)).is_err());
+
+        let redeemed =
+            block_on(mock.redeem_promo_code(owner.clone(), "MOCK10".to_owned(), 101)).unwrap();
+        assert_eq!(redeemed.new_balance, 1_000);
+
+        mock.inject_next_error(BillingError::InternalError {
+            reason: "history fail".to_owned(),
+        });
+        assert!(block_on(mock.list_credit_history(CreditHistoryQuery {
+            owner_id: owner.clone(),
+            limit: 10,
+            before_entry_id: None,
+            filter: CreditLedgerFilter::All,
+        }))
+        .is_err());
+
+        let history = block_on(mock.list_credit_history(CreditHistoryQuery {
+            owner_id: owner,
+            limit: 10,
+            before_entry_id: None,
+            filter: CreditLedgerFilter::All,
+        }))
+        .unwrap();
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries[0].kind, CreditLedgerKind::PromoRedemption);
+    }
+
+    #[test]
+    fn revoke_receipt_full_partial_delinquency_token_hash_and_idempotency() {
+        let svc = InMemoryBillingService::new();
+        let owner_full = UserId::from("owner-rev-full");
+        let owner_delinq = UserId::from("owner-rev-delinq");
+
+        // 1. Grant Apple receipt and revoke with full balance intact -> delinquent stays false.
+        let grant_full = block_on(svc.verify_and_grant_receipt(RawReceipt {
+            provider: ReceiptProvider::AppleIap,
+            external_tx_id: "apple-tx-100".to_owned(),
+            owner_id: owner_full.clone(),
+            product_sku: "pack_starter_10".to_owned(),
+            payload_token: "apple-jws-100".to_owned(),
+            issued_at_secs: 1_000,
+        }))
+        .unwrap();
+        assert_eq!(grant_full.new_balance, 1_000);
+
+        let rev_full = block_on(svc.revoke_receipt(RevokeReceiptRequest {
+            provider: ReceiptProvider::AppleIap,
+            external_tx_id: Some("apple-tx-100".to_owned()),
+            token_hash: None,
+            reason: "Apple REFUND (pack_starter_10)".to_owned(),
+            revoked_at_secs: 1_100,
+        }))
+        .unwrap();
+        assert_eq!(
+            rev_full,
+            RevokeReceiptOutcome::Revoked {
+                owner_id: owner_full.clone(),
+                external_tx_id: "apple-tx-100".to_owned(),
+                reversed_centi: 1_000,
+                deducted_centi: 1_000,
+                new_balance: 0,
+                delinquent: false,
+            }
+        );
+
+        let snap_full = block_on(svc.get_wallet(owner_full.clone())).unwrap();
+        assert_eq!(snap_full.balance, 0);
+        assert!(!snap_full.delinquent);
+
+        // Idempotent replay of revocation returns AlreadyRevoked without extra ledger entry.
+        let replay = block_on(svc.revoke_receipt(RevokeReceiptRequest {
+            provider: ReceiptProvider::AppleIap,
+            external_tx_id: Some("apple-tx-100".to_owned()),
+            token_hash: None,
+            reason: "Apple REFUND (pack_starter_10)".to_owned(),
+            revoked_at_secs: 1_101,
+        }))
+        .unwrap();
+        assert_eq!(
+            replay,
+            RevokeReceiptOutcome::AlreadyRevoked {
+                owner_id: owner_full.clone(),
+                external_tx_id: "apple-tx-100".to_owned(),
+                current_balance: 0,
+                delinquent: false,
+            }
+        );
+
+        let hist_full = block_on(svc.list_credit_history(CreditHistoryQuery {
+            owner_id: owner_full,
+            limit: 10,
+            before_entry_id: None,
+            filter: CreditLedgerFilter::Kind(CreditLedgerKind::RefundReversal),
+        }))
+        .unwrap();
+        assert_eq!(hist_full.entries.len(), 1);
+        assert_eq!(hist_full.entries[0].kind, CreditLedgerKind::RefundReversal);
+        assert_eq!(hist_full.entries[0].kind.as_str(), "refund_reversal");
+        assert_eq!(hist_full.entries[0].delta_centi, -1_000);
+        assert_eq!(hist_full.entries[0].balance_after_centi, 0);
+
+        // 2. Grant Google Play receipt, consume part of credits, then revoke via token_hash.
+        block_on(svc.verify_and_grant_receipt(RawReceipt {
+            provider: ReceiptProvider::GooglePlay,
+            external_tx_id: "GPA.1111-2222".to_owned(),
+            owner_id: owner_delinq.clone(),
+            product_sku: "pack_starter_10".to_owned(),
+            payload_token: "gp-tok-abc".to_owned(),
+            issued_at_secs: 2_000,
+        }))
+        .unwrap();
+
+        // Duplicate submission with same payload_token but different external_tx_id:
+        // - same owner/sku/amount -> already_processed = true
+        let dup_tok = block_on(svc.verify_and_grant_receipt(RawReceipt {
+            provider: ReceiptProvider::GooglePlay,
+            external_tx_id: "gp-tok-abc".to_owned(),
+            owner_id: owner_delinq.clone(),
+            product_sku: "pack_starter_10".to_owned(),
+            payload_token: "gp-tok-abc".to_owned(),
+            issued_at_secs: 2_001,
+        }))
+        .unwrap();
+        assert!(dup_tok.already_processed);
+        assert_eq!(dup_tok.credited_amount, 0);
+
+        // - different owner with same payload_token -> ReceiptConflict
+        let atk = block_on(svc.verify_and_grant_receipt(RawReceipt {
+            provider: ReceiptProvider::GooglePlay,
+            external_tx_id: "GPA.9999".to_owned(),
+            owner_id: UserId::from("attacker"),
+            product_sku: "pack_starter_10".to_owned(),
+            payload_token: "gp-tok-abc".to_owned(),
+            issued_at_secs: 2_002,
+        }))
+        .unwrap_err();
+        assert!(matches!(atk, BillingError::ReceiptConflict { .. }));
+
+        // Spend 25 centi-credits (leaving 975 < 1000).
+        let tbl = TableId::from("tbl-delinq");
+        block_on(svc.preflight_table_launch(LaunchBillingCheck {
+            owner_id: owner_delinq.clone(),
+            launched_by: owner_delinq.clone(),
+            club_id: None,
+            table_id: tbl.clone(),
+            tier: TableTier::Standard,
+            region: None,
+            timestamp_secs: 2_010,
+        }))
+        .unwrap();
+        block_on(svc.activate_table_billing(tbl.clone(), 2, true)).unwrap();
+        block_on(svc.charge_tick(ChargeTickRequest {
+            owner_id: owner_delinq.clone(),
+            launched_by: owner_delinq.clone(),
+            club_id: None,
+            table_id: tbl.clone(),
+            tier: TableTier::Standard,
+            tick_index: 0,
+            region: None,
+            timestamp_secs: 2_010,
+        }))
+        .unwrap();
+
+        // Pause table idle so we can test resume_table_after_topup rejection while delinquent.
+        block_on(svc.evaluate_idle_timeout(tbl.clone(), 1, 900, 2_910)).unwrap();
+
+        // Compute sha256("gp-tok-abc") via the known digest:
+        // Use poker-billing's sha256_hex via memory module? Let's verify using a known NIST/standard vector or direct helper.
+        // We can compute sha256("gp-tok-abc") = "ba78..."? No, let's check via `memory` or compute in test!
+        // Actually `sha256` is tested by checking `"abc"` if exposed, or we can test `revoke_receipt` with known digest.
+        // sha256("gp-tok-abc"): let's compute via a tiny helper in test or expose `pub(crate) fn sha256_hex`.
+        let tok_hash = crate::memory::sha256_hex(b"gp-tok-abc");
+        let rev_delinq = block_on(svc.revoke_receipt(RevokeReceiptRequest {
+            provider: ReceiptProvider::GooglePlay,
+            external_tx_id: None,
+            token_hash: Some(tok_hash),
+            reason: "Google Play RTDN revocation (pack_starter_10)".to_owned(),
+            revoked_at_secs: 3_000,
+        }))
+        .unwrap();
+        assert_eq!(
+            rev_delinq,
+            RevokeReceiptOutcome::Revoked {
+                owner_id: owner_delinq.clone(),
+                external_tx_id: "GPA.1111-2222".to_owned(),
+                reversed_centi: 1_000,
+                deducted_centi: 975,
+                new_balance: 0,
+                delinquent: true,
+            }
+        );
+
+        let snap_delinq = block_on(svc.get_wallet(owner_delinq.clone())).unwrap();
+        assert_eq!(snap_delinq.balance, 0);
+        assert!(snap_delinq.delinquent);
+
+        // Seed balance back above 100 — delinquent MUST still reject preflight & resume!
+        svc.seed_balance(owner_delinq.clone(), 500);
+        assert!(matches!(
+            block_on(svc.preflight_table_launch(LaunchBillingCheck {
+                owner_id: owner_delinq.clone(),
+                launched_by: owner_delinq,
+                club_id: None,
+                table_id: TableId::from("tbl-blocked"),
+                tier: TableTier::Standard,
+                region: None,
+                timestamp_secs: 3_100,
+            }))
+            .unwrap_err(),
+            BillingError::InsufficientCredits { .. }
+        ));
+        assert!(matches!(
+            block_on(svc.resume_table_after_topup(tbl, 3_100)).unwrap_err(),
+            BillingError::InsufficientCredits { .. }
+        ));
+
+        // NotFound and InvalidInput checks.
+        assert_eq!(
+            block_on(svc.revoke_receipt(RevokeReceiptRequest {
+                provider: ReceiptProvider::AppleIap,
+                external_tx_id: Some("missing-tx".to_owned()),
+                token_hash: None,
+                reason: "refund".to_owned(),
+                revoked_at_secs: 3_200,
+            }))
+            .unwrap(),
+            RevokeReceiptOutcome::NotFound
+        );
+        assert!(matches!(
+            block_on(svc.revoke_receipt(RevokeReceiptRequest {
+                provider: ReceiptProvider::AppleIap,
+                external_tx_id: None,
+                token_hash: Some("   ".to_owned()),
+                reason: "refund".to_owned(),
+                revoked_at_secs: 3_200,
+            }))
+            .unwrap_err(),
+            BillingError::InvalidInput { .. }
+        ));
     }
 }

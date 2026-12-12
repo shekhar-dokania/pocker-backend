@@ -465,6 +465,9 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
             .last_hand
             .as_ref()
             .is_some_and(|lh| lh.ended_early_no_showdown && lh.rabbit_hunt_cards.is_none()),
+        allow_utg_straddle: state.config.allow_utg_straddle,
+        allow_mississippi_straddle: state.config.allow_mississippi_straddle,
+        viewer_straddle_opt_in: false,
     }
 }
 

@@ -232,6 +232,9 @@ message TableSnapshot {
   bool rit_offered = 24;
   uint32 rit_remaining_ms = 25;
   bool rabbit_hunt_available = 26;
+  bool allow_utg_straddle = 27;
+  bool allow_mississippi_straddle = 28;
+  bool viewer_straddle_opt_in = 29;
 }
 
 // Pot and eligible seat list.

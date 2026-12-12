@@ -26,7 +26,9 @@ pub use compliance::{
     SessionPlayTracker, SubmitGrievanceRequest, GRIEVANCE_ACK_SLA_SECS,
     GRIEVANCE_RESOLUTION_SLA_SECS,
 };
-pub use crypto::{base64url_decode, base64url_encode, constant_time_eq, hmac_sha256, sha256};
+pub use crypto::{
+    base64url_decode, base64url_encode, constant_time_eq, hex_encode, hmac_sha256, sha256,
+};
 pub use deep_link::{DeepLinkRegistry, DeepLinkTarget, DeferredDeepLinkIntent};
 pub use jwt::{sign_jwt, verify_jwt, AuthClaims, AuthScope, JwtConfig, TokenPair};
 pub use moderation::{
@@ -35,8 +37,8 @@ pub use moderation::{
 };
 pub use otp::{OtpChallenge, OtpConfig, OtpDispatchInfo, SlidingWindowOtpRateLimiter};
 pub use providers::{
-    MockOidcVerifier, MockSmsProvider, OidcClaims, OidcProvider, OidcVerifierPort, SentSms,
-    SmsDeliveryReceipt, SmsProviderPort,
+    MockOidcVerifier, MockSmsProvider, OAuthCodeExchangeRequest, OidcClaims, OidcProvider,
+    OidcVerifierPort, SentSms, SmsDeliveryReceipt, SmsProviderPort, SocialAuthVerifierPort,
 };
 pub use service::{
     ActiveTableDevice, AuthPort, AuthServiceConfig, AuthSessionResult, InMemoryAuthService,

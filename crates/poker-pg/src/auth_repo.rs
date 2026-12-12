@@ -3,11 +3,43 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use poker_auth::crypto::{generate_opaque_token, sha256};
 use poker_auth::{
-    sign_jwt, verify_jwt, AuthClaims, AuthError, AuthPort, BoxFuture, Clock, ConnId, JwtConfig,
-    SystemClock, TableId, Timestamp, UserId,
+    sign_jwt, verify_jwt, AppleRevocationEvent, AppleRevocationEventType, AuthClaims, AuthError,
+    AuthPort, BoxFuture, Clock, ConnId, JwtConfig, SystemClock, TableId, Timestamp, TokenPair,
+    UserId,
 };
 use sqlx::{PgPool, Row};
+
+/// Result of rotating a refresh token via [`PgAuthRepo::refresh_session`].
+#[derive(Debug, Clone)]
+pub struct PgRefreshOutcome {
+    /// Authenticated user ID.
+    pub user_id: UserId,
+    /// Fresh access JWT + rotated refresh token pair.
+    pub tokens: TokenPair,
+    /// Current user display name.
+    pub display_name: String,
+    /// Current 18+ age verification flag.
+    pub age_verified_18_plus: bool,
+    /// Optional preset avatar ID.
+    pub avatar_id: Option<String>,
+    /// Auth provider name stored on the session (if known).
+    pub provider: Option<String>,
+}
+
+/// User profile snapshot including suspension state for authentication handlers.
+#[derive(Debug, Clone)]
+pub struct PgSocialUserProfile {
+    /// Public display name.
+    pub display_name: String,
+    /// Mandatory 18+ age verification flag.
+    pub age_verified_18_plus: bool,
+    /// Optional preset avatar identifier.
+    pub avatar_id: Option<String>,
+    /// Whether the account is globally suspended.
+    pub globally_suspended: bool,
+}
 
 /// PostgreSQL-backed authentication & 18+ gameplay eligibility repository.
 pub struct PgAuthRepo {
@@ -37,6 +69,71 @@ impl PgAuthRepo {
         dlt_template_id: Option<&str>,
         now_secs: Timestamp,
     ) -> Result<(UserId, bool), AuthError> {
+        self.upsert_binding_internal(
+            provider,
+            subject,
+            display_name,
+            dlt_entity_id,
+            dlt_template_id,
+            None,
+            false,
+            false,
+            now_secs,
+        )
+        .await
+    }
+
+    /// Create or load a social-auth user by `(provider, subject)` with optional verified email
+    /// and Apple private-relay metadata, serialized via a PostgreSQL advisory transaction lock.
+    ///
+    /// When `provider` is a social provider (`google`, `apple`, `facebook`), `email_verified` is
+    /// `true`, and `is_private_relay` is `false`, a new `(provider, subject)` automatically links
+    /// to an existing social user who already has a verified, non-relay binding with the same
+    /// case-insensitive email address.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_social_binding(
+        &self,
+        provider: &str,
+        subject: &str,
+        display_name: &str,
+        email: Option<&str>,
+        email_verified: bool,
+        is_private_relay: bool,
+        now_secs: Timestamp,
+    ) -> Result<(UserId, bool), AuthError> {
+        self.upsert_binding_internal(
+            provider,
+            subject,
+            display_name,
+            None,
+            None,
+            email,
+            email_verified,
+            is_private_relay,
+            now_secs,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_binding_internal(
+        &self,
+        provider: &str,
+        subject: &str,
+        display_name: &str,
+        dlt_entity_id: Option<&str>,
+        dlt_template_id: Option<&str>,
+        email: Option<&str>,
+        email_verified: bool,
+        is_private_relay: bool,
+        now_secs: Timestamp,
+    ) -> Result<(UserId, bool), AuthError> {
+        let normalized_email: Option<String> = email
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| e.to_ascii_lowercase());
+        let effective_email_verified = email_verified && normalized_email.is_some();
+
         let mut tx = self
             .pool
             .begin()
@@ -56,10 +153,106 @@ impl PgAuthRepo {
             let uid: i64 = row
                 .try_get("user_id")
                 .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get user_id: {e}")))?;
+            if normalized_email.is_some() || effective_email_verified || is_private_relay {
+                sqlx::query(
+                    "UPDATE auth_bindings
+                     SET email = COALESCE($3, email),
+                         email_verified = CASE WHEN $4 THEN TRUE ELSE email_verified END,
+                         is_private_relay = CASE WHEN $5 THEN TRUE ELSE is_private_relay END
+                     WHERE provider = $1 AND provider_subject = $2",
+                )
+                .bind(provider)
+                .bind(subject)
+                .bind(normalized_email.as_deref())
+                .bind(effective_email_verified)
+                .bind(is_private_relay)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg update binding meta: {e}"))
+                })?;
+            }
             tx.commit()
                 .await
                 .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit: {e}")))?;
             return Ok((UserId(uid as u64), false));
+        }
+
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('poker_auth_user_alloc'))")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg advisory lock: {e}")))?;
+
+        let existing_locked = sqlx::query(
+            "SELECT user_id FROM auth_bindings WHERE provider = $1 AND provider_subject = $2",
+        )
+        .bind(provider)
+        .bind(subject)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg select binding locked: {e}")))?;
+
+        if let Some(row) = existing_locked {
+            let uid: i64 = row
+                .try_get("user_id")
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get user_id: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit: {e}")))?;
+            return Ok((UserId(uid as u64), false));
+        }
+
+        // Auto-link across social providers when both accounts share a verified, non-relay email.
+        let is_social_provider = matches!(provider, "google" | "apple" | "facebook");
+        if is_social_provider && effective_email_verified && !is_private_relay {
+            if let Some(ref norm_email) = normalized_email {
+                let matched_by_email = sqlx::query(
+                    "SELECT user_id
+                     FROM auth_bindings
+                     WHERE LOWER(BTRIM(email)) = $1
+                       AND email_verified = TRUE
+                       AND is_private_relay = FALSE
+                       AND provider IN ('google', 'apple', 'facebook')
+                     ORDER BY user_id ASC
+                     LIMIT 1",
+                )
+                .bind(norm_email)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg select binding by email: {e}"))
+                })?;
+
+                if let Some(row) = matched_by_email {
+                    let existing_uid: i64 = row.try_get("user_id").map_err(|e| {
+                        AuthError::InvalidComplianceInput(format!("pg get matched user_id: {e}"))
+                    })?;
+
+                    sqlx::query(
+                        "INSERT INTO auth_bindings (user_id, provider, provider_subject, dlt_entity_id, dlt_template_id, email, email_verified, is_private_relay, created_at_secs)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    )
+                    .bind(existing_uid)
+                    .bind(provider)
+                    .bind(subject)
+                    .bind(dlt_entity_id)
+                    .bind(dlt_template_id)
+                    .bind(norm_email.as_str())
+                    .bind(true)
+                    .bind(false)
+                    .bind(now_secs.as_secs() as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        AuthError::InvalidComplianceInput(format!("pg insert linked binding: {e}"))
+                    })?;
+
+                    tx.commit()
+                        .await
+                        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit: {e}")))?;
+                    return Ok((UserId(existing_uid as u64), false));
+                }
+            }
         }
 
         let next_row = sqlx::query("SELECT COALESCE(MAX(user_id), 0) + 1 AS next_id FROM users")
@@ -82,14 +275,17 @@ impl PgAuthRepo {
         .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert user: {e}")))?;
 
         sqlx::query(
-            "INSERT INTO auth_bindings (user_id, provider, provider_subject, dlt_entity_id, dlt_template_id, created_at_secs)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO auth_bindings (user_id, provider, provider_subject, dlt_entity_id, dlt_template_id, email, email_verified, is_private_relay, created_at_secs)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(new_uid)
         .bind(provider)
         .bind(subject)
         .bind(dlt_entity_id)
         .bind(dlt_template_id)
+        .bind(normalized_email.as_deref())
+        .bind(effective_email_verified)
+        .bind(is_private_relay)
         .bind(now_secs.as_secs() as i64)
         .execute(&mut *tx)
         .await
@@ -249,6 +445,585 @@ impl PgAuthRepo {
         Ok(out)
     }
 
+    /// Mark a user as globally suspended or unsuspended.
+    ///
+    /// When `suspended == true`, atomically revokes all active refresh tokens and inserts all
+    /// known session IDs into `revoked_sessions` so existing access JWTs fail immediately.
+    pub async fn set_user_suspended(
+        &self,
+        user_id: UserId,
+        suspended: bool,
+    ) -> Result<(), AuthError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin suspend: {e}")))?;
+
+        let res = sqlx::query("UPDATE users SET globally_suspended = $2 WHERE user_id = $1")
+            .bind(user_id.0 as i64)
+            .bind(suspended)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg suspend user: {e}")))?;
+        if res.rows_affected() == 0 {
+            return Err(AuthError::UserNotFound(user_id));
+        }
+
+        if suspended {
+            let now_i64 = SystemClock.now().as_secs() as i64;
+            Self::revoke_all_user_sessions_tx(
+                &mut tx,
+                user_id.0 as i64,
+                now_i64,
+                "account_suspended",
+            )
+            .await?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit suspend: {e}")))?;
+        Ok(())
+    }
+
+    /// Fetch `(display_name, age_verified_18_plus, avatar_id, globally_suspended)` for an existing user.
+    pub async fn get_user_auth_profile(
+        &self,
+        user_id: UserId,
+    ) -> Result<PgSocialUserProfile, AuthError> {
+        let row = sqlx::query(
+            "SELECT display_name, age_verified_18_plus, avatar_id, globally_suspended
+             FROM users WHERE user_id = $1",
+        )
+        .bind(user_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get auth profile: {e}")))?;
+
+        let Some(row) = row else {
+            return Err(AuthError::UserNotFound(user_id));
+        };
+        let display_name: String = row
+            .try_get("display_name")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg display_name: {e}")))?;
+        let age_verified_18_plus: bool = row
+            .try_get("age_verified_18_plus")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg age col: {e}")))?;
+        let avatar_id: Option<String> = row
+            .try_get("avatar_id")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg avatar_id col: {e}")))?;
+        let globally_suspended: bool = row
+            .try_get("globally_suspended")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg suspended col: {e}")))?;
+
+        Ok(PgSocialUserProfile {
+            display_name,
+            age_verified_18_plus,
+            avatar_id,
+            globally_suspended,
+        })
+    }
+
+    /// Issue a short-lived HS256 access JWT and persist a rotating refresh token session in PostgreSQL.
+    pub async fn issue_session_tokens(
+        &self,
+        user_id: UserId,
+        age_verified_18_plus: bool,
+        provider: &str,
+        now_secs: Timestamp,
+    ) -> Result<TokenPair, AuthError> {
+        let session_id = format!("sess_{}", generate_opaque_token(16));
+        let jti = format!("jti_{}", generate_opaque_token(12));
+        let claims = AuthClaims::for_user(
+            user_id,
+            &self.jwt.issuer,
+            now_secs,
+            self.jwt.access_ttl_secs,
+            jti,
+            &session_id,
+            age_verified_18_plus,
+        );
+        let access_token = sign_jwt(&claims, &self.jwt.secret)?;
+        let refresh_token = format!("rt_{}", generate_opaque_token(24));
+        let refresh_hash = sha256(refresh_token.as_bytes());
+        let refresh_expires_at = now_secs.saturating_add_secs(self.jwt.refresh_ttl_secs);
+
+        sqlx::query(
+            "INSERT INTO refresh_tokens
+             (token_hash, user_id, session_id, expires_at_secs, revoked, used, provider, created_at_secs)
+             VALUES ($1, $2, $3, $4, FALSE, FALSE, $5, $6)",
+        )
+        .bind(refresh_hash.as_slice())
+        .bind(user_id.0 as i64)
+        .bind(&session_id)
+        .bind(refresh_expires_at.as_secs() as i64)
+        .bind(provider)
+        .bind(now_secs.as_secs() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert refresh token: {e}")))?;
+
+        Ok(TokenPair {
+            access_token,
+            expires_at: claims.exp,
+            refresh_token,
+            refresh_expires_at,
+            session_id,
+        })
+    }
+
+    /// Atomically rotate a refresh token, detecting replay reuse and revoking compromised session families.
+    pub async fn refresh_session(
+        &self,
+        refresh_token: &str,
+        now_secs: Timestamp,
+    ) -> Result<PgRefreshOutcome, AuthError> {
+        let trimmed = refresh_token.trim();
+        if trimmed.is_empty() {
+            return Err(AuthError::InvalidRefreshToken);
+        }
+        let token_hash = sha256(trimmed.as_bytes());
+        let now_i64 = now_secs.as_secs() as i64;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin refresh: {e}")))?;
+
+        let row = sqlx::query(
+            "SELECT rt.user_id, rt.session_id, rt.expires_at_secs, rt.used, rt.revoked,
+                    rt.replaced_by_hash, rt.provider,
+                    EXISTS(SELECT 1 FROM revoked_sessions rs WHERE rs.session_id = rt.session_id) AS session_revoked
+             FROM refresh_tokens rt
+             WHERE rt.token_hash = $1
+             FOR UPDATE",
+        )
+        .bind(token_hash.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg select refresh: {e}")))?;
+
+        let Some(row) = row else {
+            return Err(AuthError::InvalidRefreshToken);
+        };
+
+        let uid_i64: i64 = row
+            .try_get("user_id")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt user_id: {e}")))?;
+        let user_id = UserId(uid_i64 as u64);
+        let session_id: String = row
+            .try_get("session_id")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt session_id: {e}")))?;
+        let expires_at_secs: i64 = row
+            .try_get("expires_at_secs")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt exp: {e}")))?;
+        let used: bool = row
+            .try_get("used")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt used: {e}")))?;
+        let revoked: bool = row
+            .try_get("revoked")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt revoked: {e}")))?;
+        let replaced_by_hash: Option<Vec<u8>> = row
+            .try_get("replaced_by_hash")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt replaced: {e}")))?;
+        let provider: Option<String> = row
+            .try_get("provider")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt provider: {e}")))?;
+        let session_revoked: bool = row
+            .try_get("session_revoked")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt sess_rev: {e}")))?;
+
+        if used || revoked || replaced_by_hash.is_some() || session_revoked {
+            sqlx::query(
+                "UPDATE refresh_tokens
+                 SET revoked = TRUE, revoked_at_secs = COALESCE(revoked_at_secs, $2)
+                 WHERE session_id = $1",
+            )
+            .bind(&session_id)
+            .bind(now_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoke family: {e}")))?;
+
+            sqlx::query(
+                "INSERT INTO revoked_sessions (session_id, user_id, revoked_at_secs, reason)
+                 VALUES ($1, $2, $3, 'refresh_token_reuse')
+                 ON CONFLICT (session_id) DO NOTHING",
+            )
+            .bind(&session_id)
+            .bind(uid_i64)
+            .bind(now_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert revoked_sid: {e}")))?;
+
+            tx.commit()
+                .await
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit reuse: {e}")))?;
+            return Err(AuthError::RefreshTokenReused);
+        }
+
+        if now_i64 >= expires_at_secs {
+            return Err(AuthError::InvalidRefreshToken);
+        }
+
+        let user_row = sqlx::query(
+            "SELECT display_name, age_verified_18_plus, avatar_id, globally_suspended
+             FROM users WHERE user_id = $1",
+        )
+        .bind(uid_i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg refresh user: {e}")))?;
+
+        let Some(user_row) = user_row else {
+            return Err(AuthError::UserNotFound(user_id));
+        };
+        let display_name: String = user_row
+            .try_get("display_name")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg display_name: {e}")))?;
+        let age_verified_18_plus: bool = user_row
+            .try_get("age_verified_18_plus")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg age col: {e}")))?;
+        let avatar_id: Option<String> = user_row
+            .try_get("avatar_id")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg avatar_id: {e}")))?;
+        let globally_suspended: bool = user_row
+            .try_get("globally_suspended")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg suspended: {e}")))?;
+
+        if globally_suspended {
+            Self::revoke_all_user_sessions_tx(&mut tx, uid_i64, now_i64, "account_suspended").await?;
+            tx.commit().await.map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg commit suspended: {e}"))
+            })?;
+            return Err(AuthError::AccountSuspended {
+                reason: "account globally suspended".to_owned(),
+            });
+        }
+
+        let jti = format!("jti_{}", generate_opaque_token(12));
+        let claims = AuthClaims::for_user(
+            user_id,
+            &self.jwt.issuer,
+            now_secs,
+            self.jwt.access_ttl_secs,
+            jti,
+            &session_id,
+            age_verified_18_plus,
+        );
+        let access_token = sign_jwt(&claims, &self.jwt.secret)?;
+        let new_refresh_token = format!("rt_{}", generate_opaque_token(24));
+        let new_hash = sha256(new_refresh_token.as_bytes());
+        let refresh_expires_at = now_secs.saturating_add_secs(self.jwt.refresh_ttl_secs);
+
+        sqlx::query(
+            "UPDATE refresh_tokens
+             SET used = TRUE, used_at_secs = $2, replaced_by_hash = $3
+             WHERE token_hash = $1",
+        )
+        .bind(token_hash.as_slice())
+        .bind(now_i64)
+        .bind(new_hash.as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg mark rt used: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO refresh_tokens
+             (token_hash, user_id, session_id, expires_at_secs, revoked, used, provider, created_at_secs)
+             VALUES ($1, $2, $3, $4, FALSE, FALSE, $5, $6)",
+        )
+        .bind(new_hash.as_slice())
+        .bind(uid_i64)
+        .bind(&session_id)
+        .bind(refresh_expires_at.as_secs() as i64)
+        .bind(provider.as_deref())
+        .bind(now_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert new rt: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit refresh: {e}")))?;
+
+        Ok(PgRefreshOutcome {
+            user_id,
+            tokens: TokenPair {
+                access_token,
+                expires_at: claims.exp,
+                refresh_token: new_refresh_token,
+                refresh_expires_at,
+                session_id,
+            },
+            display_name,
+            age_verified_18_plus,
+            avatar_id,
+            provider,
+        })
+    }
+
+    /// Revokes either a single session (via `refresh_token` and/or `bearer_claims`) or all sessions
+    /// for the authenticated user (`all_sessions = true`), returning the count of newly revoked sessions.
+    pub async fn logout_session(
+        &self,
+        bearer_claims: Option<&AuthClaims>,
+        refresh_token: Option<&str>,
+        all_sessions: bool,
+        now_secs: Timestamp,
+    ) -> Result<u64, AuthError> {
+        let now_i64 = now_secs.as_secs() as i64;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin logout: {e}")))?;
+
+        if all_sessions {
+            let claims = bearer_claims.ok_or_else(|| {
+                AuthError::Unauthenticated("all_sessions logout requires valid Bearer token".to_owned())
+            })?;
+            let uid_i64 = claims.sub.0 as i64;
+            let mut revoked_count =
+                Self::revoke_all_user_sessions_tx(&mut tx, uid_i64, now_i64, "logout_all").await?;
+            let extra = sqlx::query(
+                "INSERT INTO revoked_sessions (session_id, user_id, revoked_at_secs, reason)
+                 VALUES ($1, $2, $3, 'logout_all')
+                 ON CONFLICT (session_id) DO NOTHING",
+            )
+            .bind(&claims.session_id)
+            .bind(uid_i64)
+            .bind(now_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoke claim sid: {e}")))?
+            .rows_affected();
+            revoked_count += extra;
+
+            tx.commit()
+                .await
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit logout: {e}")))?;
+            return Ok(revoked_count);
+        }
+
+        let mut revoked_count = 0u64;
+        let trimmed_rt = refresh_token.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(rt) = trimmed_rt {
+            let token_hash = sha256(rt.as_bytes());
+            let row = sqlx::query(
+                "SELECT user_id, session_id FROM refresh_tokens WHERE token_hash = $1",
+            )
+            .bind(token_hash.as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg logout rt lookup: {e}")))?;
+
+            let Some(row) = row else {
+                return Err(AuthError::InvalidRefreshToken);
+            };
+            let rt_uid: i64 = row
+                .try_get("user_id")
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt uid: {e}")))?;
+            let rt_sid: String = row
+                .try_get("session_id")
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt sid: {e}")))?;
+
+            if let Some(claims) = bearer_claims {
+                if rt_uid as u64 != claims.sub.0 {
+                    return Err(AuthError::Unauthenticated(
+                        "refresh_token does not belong to Bearer user".to_owned(),
+                    ));
+                }
+            }
+
+            revoked_count += Self::revoke_single_session_tx(&mut tx, &rt_sid, rt_uid, now_i64, "logout").await?;
+
+            if let Some(claims) = bearer_claims {
+                if claims.session_id != rt_sid {
+                    revoked_count += Self::revoke_single_session_tx(
+                        &mut tx,
+                        &claims.session_id,
+                        claims.sub.0 as i64,
+                        now_i64,
+                        "logout",
+                    )
+                    .await?;
+                }
+            }
+        } else if let Some(claims) = bearer_claims {
+            revoked_count += Self::revoke_single_session_tx(
+                &mut tx,
+                &claims.session_id,
+                claims.sub.0 as i64,
+                now_i64,
+                "logout",
+            )
+            .await?;
+        } else {
+            return Err(AuthError::Unauthenticated(
+                "logout requires Bearer token or refresh_token".to_owned(),
+            ));
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit logout: {e}")))?;
+        Ok(revoked_count)
+    }
+
+    /// Processes an Apple Server-to-Server revocation/deletion/email-relay notification event.
+    pub async fn handle_apple_revocation(
+        &self,
+        event: &AppleRevocationEvent,
+        now_secs: Timestamp,
+    ) -> Result<Option<UserId>, AuthError> {
+        let now_i64 = now_secs.as_secs() as i64;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin apple rev: {e}")))?;
+
+        let row = sqlx::query(
+            "SELECT user_id FROM auth_bindings WHERE provider = 'apple' AND provider_subject = $1",
+        )
+        .bind(&event.subject)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg select apple sub: {e}")))?;
+
+        let Some(row) = row else {
+            tx.commit()
+                .await
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit apple rev: {e}")))?;
+            return Ok(None);
+        };
+
+        let uid_i64: i64 = row
+            .try_get("user_id")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg apple uid: {e}")))?;
+
+        match event.event_type {
+            AppleRevocationEventType::ConsentRevoked | AppleRevocationEventType::AccountDelete => {
+                sqlx::query(
+                    "DELETE FROM auth_bindings WHERE provider = 'apple' AND provider_subject = $1",
+                )
+                .bind(&event.subject)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg delete apple binding: {e}"))
+                })?;
+
+                Self::revoke_all_user_sessions_tx(&mut tx, uid_i64, now_i64, "apple_revocation")
+                    .await?;
+            }
+            AppleRevocationEventType::EmailDisabled | AppleRevocationEventType::EmailEnabled => {
+                let is_relay = matches!(event.event_type, AppleRevocationEventType::EmailDisabled);
+                sqlx::query(
+                    "UPDATE auth_bindings SET is_private_relay = $2
+                     WHERE provider = 'apple' AND provider_subject = $1",
+                )
+                .bind(&event.subject)
+                .bind(is_relay)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg update apple relay: {e}"))
+                })?;
+            }
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit apple rev: {e}")))?;
+        Ok(Some(UserId(uid_i64 as u64)))
+    }
+
+    async fn revoke_single_session_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        session_id: &str,
+        user_id: i64,
+        now_i64: i64,
+        reason: &str,
+    ) -> Result<u64, AuthError> {
+        sqlx::query(
+            "UPDATE refresh_tokens
+             SET revoked = TRUE, revoked_at_secs = COALESCE(revoked_at_secs, $2)
+             WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .bind(now_i64)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoke single rt: {e}")))?;
+
+        let inserted = sqlx::query(
+            "INSERT INTO revoked_sessions (session_id, user_id, revoked_at_secs, reason)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (session_id) DO NOTHING",
+        )
+        .bind(session_id)
+        .bind(user_id)
+        .bind(now_i64)
+        .bind(reason)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert revoked_sid: {e}")))?
+        .rows_affected();
+
+        Ok(inserted)
+    }
+
+    async fn revoke_all_user_sessions_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_id: i64,
+        now_i64: i64,
+        reason: &str,
+    ) -> Result<u64, AuthError> {
+        let sids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT session_id FROM refresh_tokens WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg list user sids: {e}")))?;
+
+        sqlx::query(
+            "UPDATE refresh_tokens
+             SET revoked = TRUE, revoked_at_secs = COALESCE(revoked_at_secs, $2)
+             WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .bind(now_i64)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoke user rts: {e}")))?;
+
+        let mut inserted_total = 0u64;
+        for sid in sids {
+            let inserted = sqlx::query(
+                "INSERT INTO revoked_sessions (session_id, user_id, revoked_at_secs, reason)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (session_id) DO NOTHING",
+            )
+            .bind(sid)
+            .bind(user_id)
+            .bind(now_i64)
+            .bind(reason)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert revoked_sid: {e}")))?
+            .rows_affected();
+            inserted_total += inserted;
+        }
+        Ok(inserted_total)
+    }
+
     /// Sign a fresh HS256 access JWT for `user_id` using this repository's [`JwtConfig`].
     pub fn issue_access_token(
         &self,
@@ -285,6 +1060,28 @@ impl AuthPort for PgAuthRepo {
                 return Err(AuthError::Unauthenticated(
                     "anonymous user_id 0 is prohibited".to_owned(),
                 ));
+            }
+            let is_revoked: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM revoked_sessions WHERE session_id = $1 LIMIT 1",
+            )
+            .bind(&claims.session_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoked check: {e}")))?;
+            if is_revoked.is_some() {
+                return Err(AuthError::InvalidToken("session revoked".to_owned()));
+            }
+            let globally_suspended: Option<bool> = sqlx::query_scalar(
+                "SELECT globally_suspended FROM users WHERE user_id = $1",
+            )
+            .bind(claims.sub.0 as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg suspended check: {e}")))?;
+            if globally_suspended == Some(true) {
+                return Err(AuthError::AccountSuspended {
+                    reason: "account globally suspended".to_owned(),
+                });
             }
             Ok(claims)
         })

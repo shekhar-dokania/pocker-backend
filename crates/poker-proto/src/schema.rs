@@ -1334,6 +1334,12 @@ pub struct TableSnapshot {
     pub rit_remaining_ms: u32,
     /// Whether Rabbit Hunt can currently be requested.
     pub rabbit_hunt_available: bool,
+    /// Whether UTG straddles (`2 * big_blind`) are enabled on this table.
+    pub allow_utg_straddle: bool,
+    /// Whether Mississippi (button) straddles (`2 * big_blind`) are enabled on this table.
+    pub allow_mississippi_straddle: bool,
+    /// Whether the viewing player currently has auto-straddle opted in.
+    pub viewer_straddle_opt_in: bool,
 }
 
 impl ProtoMessage for TableSnapshot {
@@ -1368,6 +1374,9 @@ impl ProtoMessage for TableSnapshot {
         encode_bool_field(buf, 24, self.rit_offered);
         encode_u32_field(buf, 25, self.rit_remaining_ms);
         encode_bool_field(buf, 26, self.rabbit_hunt_available);
+        encode_bool_field(buf, 27, self.allow_utg_straddle);
+        encode_bool_field(buf, 28, self.allow_mississippi_straddle);
+        encode_bool_field(buf, 29, self.viewer_straddle_opt_in);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1499,6 +1508,21 @@ impl ProtoMessage for TableSnapshot {
             26 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.rabbit_hunt_available = r.read_bool()?;
+                Ok(true)
+            }
+            27 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.allow_utg_straddle = r.read_bool()?;
+                Ok(true)
+            }
+            28 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.allow_mississippi_straddle = r.read_bool()?;
+                Ok(true)
+            }
+            29 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.viewer_straddle_opt_in = r.read_bool()?;
                 Ok(true)
             }
             _ => Ok(false),

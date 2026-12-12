@@ -320,6 +320,9 @@ mod tests {
             rit_offered: true,
             rit_remaining_ms: 6_500,
             rabbit_hunt_available: false,
+            allow_utg_straddle: true,
+            allow_mississippi_straddle: true,
+            viewer_straddle_opt_in: true,
         };
 
         let cases = vec![

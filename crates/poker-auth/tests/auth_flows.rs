@@ -570,3 +570,47 @@ fn dlt_config_validation_rejects_incomplete_metadata() {
         Err(AuthError::DltConfigurationMissing(_))
     ));
 }
+
+#[test]
+fn facebook_oidc_signin_and_linking_works() {
+    let (_clock, _sms, oidc, svc) = setup_service(8_000_000);
+    oidc.register_token(
+        "fb-tok-1",
+        OidcClaims {
+            provider: OidcProvider::Facebook,
+            subject: "fb-sub-777".to_owned(),
+            email: Some("fbplayer@example.com".to_owned()),
+            email_verified: true,
+            display_name: Some("Maya".to_owned()),
+            is_private_relay: false,
+        },
+    );
+    oidc.register_token(
+        "google-tok-fb",
+        OidcClaims {
+            provider: OidcProvider::Google,
+            subject: "g-sub-fb".to_owned(),
+            email: Some("gplayer@example.com".to_owned()),
+            email_verified: true,
+            display_name: Some("MayaG".to_owned()),
+            is_private_relay: false,
+        },
+    );
+
+    let session = run_async(svc.sign_in_with_oidc(OidcProvider::Facebook, "fb-tok-1", None))
+        .expect("facebook login");
+    assert!(session.is_new_user);
+    assert_eq!(session.account.display_name, "Maya");
+    assert!(matches!(
+        session.account.auth_providers.as_slice(),
+        [AuthBinding::FacebookSub { subject, .. }] if subject == "fb-sub-777"
+    ));
+
+    let linked = run_async(svc.link_oidc_provider(
+        session.account.user_id,
+        OidcProvider::Google,
+        "google-tok-fb",
+    ))
+    .expect("link google to facebook account");
+    assert_eq!(linked.auth_providers.len(), 2);
+}

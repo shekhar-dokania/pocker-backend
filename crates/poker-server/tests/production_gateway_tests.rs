@@ -10,7 +10,7 @@ use std::sync::Arc;
 use poker_auth::{
     AuthPort, AuthServiceConfig, InMemoryAuthService, MockOidcVerifier, MockSmsProvider,
 };
-use poker_billing::{BillingPort, InMemoryBillingService, TableTier};
+use poker_billing::{BillingPort, InMemoryBillingService, TableTier, TickOutcome};
 use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
 use poker_core::TableId;
 use poker_history::InMemoryHistoryStore;
@@ -212,6 +212,8 @@ fn production_http_gateway_health_metrics_age_gate_and_rate_limit() {
             Box::pin(async move { v })
         })),
         redis_leases: None,
+        receipt_verifier: None,
+        social_verifier: None,
     };
 
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
@@ -559,6 +561,523 @@ fn fly_replay_routes_table_http_and_ws_upgrade_to_owning_machine() {
     );
     assert_eq!(st_loop, 404);
     assert!(!head_loop.to_ascii_lowercase().contains("fly-replay:"));
+
+    handle.shutdown();
+}
+
+#[test]
+fn config_parses_billing_and_dev_flags_and_redacts_promo_secret() {
+    let mut env = HashMap::new();
+    env.insert("POKER_TLS_MODE", "proxy");
+    env.insert("POKER_JWT_SECRET", "prod-secret");
+    env.insert("POKER_PROMO_ADMIN_SECRET", "top-secret-promo-key");
+
+    // Default prod config: dev login, beta purchase, unverified IAP, stub web checkout all false.
+    let prod_cfg = ServerConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_owned())).unwrap();
+    assert!(!prod_cfg.allow_dev_login);
+    assert!(!prod_cfg.allow_beta_purchase);
+    assert!(!prod_cfg.allow_unverified_iap);
+    assert!(!prod_cfg.allow_stub_web_checkout);
+    assert_eq!(
+        prod_cfg.promo_admin_secret.as_deref(),
+        Some("top-secret-promo-key")
+    );
+    let dbg = format!("{prod_cfg:?}");
+    assert!(!dbg.contains("top-secret-promo-key"));
+
+    // Enabling POKER_ALLOW_DEV_LOGIN keeps allow_beta_purchase = false unless explicitly enabled.
+    env.insert("POKER_ALLOW_DEV_LOGIN", "true");
+    let dev_cfg = ServerConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_owned())).unwrap();
+    assert!(dev_cfg.allow_dev_login);
+    assert!(!dev_cfg.allow_beta_purchase);
+
+    // Explicit POKER_ALLOW_BETA_PURCHASE=true enables beta purchases.
+    env.insert("POKER_ALLOW_BETA_PURCHASE", "true");
+    let beta_cfg = ServerConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_owned())).unwrap();
+    assert!(beta_cfg.allow_beta_purchase);
+
+    // Explicit POKER_ALLOW_BETA_PURCHASE=false disables beta purchases.
+    env.insert("POKER_ALLOW_BETA_PURCHASE", "false");
+    env.insert("POKER_ALLOW_UNVERIFIED_IAP", "true");
+    env.insert("POKER_ALLOW_STUB_WEB_CHECKOUT", "true");
+    env.insert("POKER_APPLE_VERIFY_URL", "https://apple.example/verify");
+    env.insert("POKER_GOOGLE_VERIFY_URL", "https://google.example/verify");
+    let custom_cfg = ServerConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_owned())).unwrap();
+    assert!(!custom_cfg.allow_beta_purchase);
+    assert!(custom_cfg.allow_unverified_iap);
+    assert!(custom_cfg.allow_stub_web_checkout);
+    assert_eq!(
+        custom_cfg.apple_verify_url.as_deref(),
+        Some("https://apple.example/verify")
+    );
+    assert_eq!(
+        custom_cfg.google_verify_url.as_deref(),
+        Some("https://google.example/verify")
+    );
+}
+
+#[test]
+fn billing_http_catalog_redeem_purchase_receipts_history_and_promo_admin() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let _ = block_on(auth.request_phone_otp("+14155550931", "127.0.0.1")).unwrap();
+    let code1 = sms.last_otp_for("+14155550931").unwrap();
+    let sess1 = auth.verify_phone_otp("+14155550931", &code1, None).unwrap();
+    auth.confirm_age_18_plus(sess1.account.user_id).unwrap();
+    let tok1 = auth
+        .refresh_session(&sess1.tokens.refresh_token)
+        .unwrap()
+        .access_token;
+
+    let _ = block_on(auth.request_phone_otp("+14155550932", "127.0.0.1")).unwrap();
+    let code2 = sms.last_otp_for("+14155550932").unwrap();
+    let sess2 = auth.verify_phone_otp("+14155550932", &code2, None).unwrap();
+    auth.confirm_age_18_plus(sess2.account.user_id).unwrap();
+    let tok2 = auth
+        .refresh_session(&sess2.tokens.refresh_token)
+        .unwrap()
+        .access_token;
+
+    let uid1_billing = poker_billing::UserId::from(sess1.account.user_id.0.to_string());
+    block_on(billing.grant_starter_credits(uid1_billing, 1_700_000_000)).unwrap();
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        clubs as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal as Arc<dyn WalStore>,
+        history,
+    );
+
+    let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
+    cfg.rate_limit_rpm = 500;
+    cfg.allow_dev_login = false;
+    cfg.allow_beta_purchase = true;
+    cfg.promo_admin_secret = Some("secret-promo-admin".to_owned());
+
+    let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
+    let addr = handle.local_addr();
+
+    // 1. GET /v1/billing/catalog requires auth and returns flat 100/25 pricing + 3 packs.
+    let (st, _, _) = send_http(addr, "GET", "/v1/billing/catalog", None, None);
+    assert_eq!(st, 401);
+    let (st, _, body) = send_http(addr, "GET", "/v1/billing/catalog", Some(&tok1), None);
+    assert_eq!(st, 200);
+    let cat: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cat["hourly_rate_centi_credits"], 100);
+    assert_eq!(cat["tick_cost_centi_credits"], 25);
+    assert_eq!(cat["tick_duration_secs"], 900);
+    assert_eq!(cat["starter_grant_centi_credits"], 400);
+    assert_eq!(cat["preflight_min_centi_credits"], 100);
+    assert_eq!(cat["beta_purchase_enabled"], true);
+    assert_eq!(cat["packs"].as_array().unwrap().len(), 3);
+
+    // 2. POST /v1/billing/promo-codes gated by allow_dev_login OR X-Admin-Secret.
+    let promo_req = r#"{
+        "code": "VIP_ONE",
+        "amount_centi_credits": 500,
+        "max_redemptions": 1,
+        "active": true,
+        "description": "Single-use VIP"
+    }"#;
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/promo-codes",
+        Some(&tok1),
+        Some(promo_req),
+    );
+    assert_eq!(st, 403, "body={}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("forbidden"));
+
+    let (st, _, body) = send_http_headers(
+        addr,
+        "POST",
+        "/v1/billing/promo-codes",
+        Some(&tok1),
+        Some(promo_req),
+        &[("X-Admin-Secret", "secret-promo-admin")],
+    );
+    assert_eq!(st, 201, "body={}", String::from_utf8_lossy(&body));
+
+    // Also create expired and inactive promos via admin secret.
+    let (st, _, _) = send_http_headers(
+        addr,
+        "POST",
+        "/v1/billing/promo-codes",
+        Some(&tok1),
+        Some(r#"{"code":"EXPIRED1","amount_centi_credits":100,"expires_at_secs":1000}"#),
+        &[("X-Admin-Secret", "secret-promo-admin")],
+    );
+    assert_eq!(st, 201);
+    let (st, _, _) = send_http_headers(
+        addr,
+        "POST",
+        "/v1/billing/promo-codes",
+        Some(&tok1),
+        Some(r#"{"code":"INACTIVE1","amount_centi_credits":100,"active":false}"#),
+        &[("X-Admin-Secret", "secret-promo-admin")],
+    );
+    assert_eq!(st, 201);
+
+    // 3. POST /v1/billing/redeem validation & error mappings.
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok1),
+        Some(r#"{"code":"bad code!"}"#),
+    );
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("invalid_promo_code"));
+
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok1),
+        Some(r#"{"code":"DOES_NOT_EXIST"}"#),
+    );
+    assert_eq!(st, 404);
+    assert!(String::from_utf8_lossy(&body).contains("promo_not_found"));
+
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok1),
+        Some(r#"{"code":"EXPIRED1"}"#),
+    );
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("invalid_promo_code"));
+
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok1),
+        Some(r#"{"code":"INACTIVE1"}"#),
+    );
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("invalid_promo_code"));
+
+    // Redeem pre-seeded BETA20 with whitespace & lowercase -> normalized +2000 (400 -> 2400).
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok1),
+        Some(r#"{"code":"  beta20  "}"#),
+    );
+    assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+    let red_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(red_json["code"], "BETA20");
+    assert_eq!(red_json["credited_centi_credits"], 2000);
+    assert_eq!(red_json["new_balance_centi_credits"], 2400);
+
+    // Duplicate redemption by same user -> 409 promo_already_redeemed.
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok1),
+        Some(r#"{"code":"BETA20"}"#),
+    );
+    assert_eq!(st, 409);
+    assert!(String::from_utf8_lossy(&body).contains("promo_already_redeemed"));
+
+    // Single-use VIP_ONE redeemed by user 1 -> 2400 + 500 = 2900; user 2 gets 409 promo_exhausted.
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok1),
+        Some(r#"{"code":"vip_one"}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok2),
+        Some(r#"{"code":"VIP_ONE"}"#),
+    );
+    assert_eq!(st, 409);
+    assert!(String::from_utf8_lossy(&body).contains("promo_exhausted"));
+
+    // 4. POST /v1/billing/purchase idempotency & unknown SKU check.
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/purchase",
+        Some(&tok1),
+        Some(r#"{"product_sku":"unknown_pack"}"#),
+    );
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("invalid_receipt"));
+
+    let purchase_body = r#"{
+        "product_sku": "pack_starter_10",
+        "idempotency_key": "550e8400-e29b-41d4-a716-446655440000"
+    }"#;
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/purchase",
+        Some(&tok1),
+        Some(purchase_body),
+    );
+    assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+    let p_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(p_json["provider"], "beta_sandbox");
+    assert_eq!(p_json["credited_centi_credits"], 1000);
+    assert_eq!(p_json["new_balance_centi_credits"], 3900);
+    assert_eq!(p_json["already_processed"], false);
+
+    // Replay same idempotency_key -> already_processed: true, credited_centi_credits: 0.
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/purchase",
+        Some(&tok1),
+        Some(purchase_body),
+    );
+    assert_eq!(st, 200);
+    let p_replay: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(p_replay["credited_centi_credits"], 0);
+    assert_eq!(p_replay["new_balance_centi_credits"], 3900);
+    assert_eq!(p_replay["already_processed"], true);
+
+    // 5. POST /v1/billing/receipts rejects starter_grant/beta_sandbox, binds owner_id to claims.sub, returns 409 on conflict.
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/receipts",
+        Some(&tok1),
+        Some(r#"{"provider":"starter_grant","external_tx_id":"x","product_sku":"starter_grant_4","payload_token":"t"}"#),
+    );
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("invalid_receipt"));
+
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/receipts",
+        Some(&tok1),
+        Some(r#"{"provider":"beta_sandbox","external_tx_id":"x","product_sku":"pack_starter_10","payload_token":"t"}"#),
+    );
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("invalid_receipt"));
+
+    let receipt_body = format!(
+        r#"{{
+            "provider": "google_play",
+            "owner_id": {},
+            "external_tx_id": "GPA.1234-5678",
+            "product_sku": "pack_regular_45",
+            "payload_token": "valid-play-token"
+        }}"#,
+        sess2.account.user_id.0
+    );
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/receipts",
+        Some(&tok1),
+        Some(&receipt_body),
+    );
+    assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+    let r_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // Must ignore body.owner_id and credit authenticated claims.sub (user 1).
+    assert_eq!(r_json["owner_id"], sess1.account.user_id.0);
+    assert_eq!(r_json["credited_centi_credits"], 4500);
+    assert_eq!(r_json["new_balance_centi_credits"], 8400);
+
+    // Different user (tok2) submitting the same external_tx_id -> 409 receipt_conflict.
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/receipts",
+        Some(&tok2),
+        Some(&receipt_body),
+    );
+    assert_eq!(st, 409, "body={}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("receipt_conflict"));
+
+    // 6. Launch a table with pro_tier: true -> flat 100/hr, 25/tick!
+    let launch_payload = r#"{
+        "table_name": "Legacy Pro Flag Table",
+        "pro_tier": true,
+        "max_seats": 6,
+        "small_blind": 10,
+        "big_blind": 20,
+        "min_buyin": 200,
+        "max_buyin": 2000,
+        "action_clock_ms": 15000
+    }"#;
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&tok1),
+        Some(launch_payload),
+    );
+    assert_eq!(st, 201);
+    let launched: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let tid = TableId(launched["table_id"].as_u64().unwrap());
+    let tick_out = handle
+        .trigger_billing_tick(tid, 0, poker_server::now_secs())
+        .unwrap();
+    assert!(matches!(
+        tick_out,
+        TickOutcome::Charged {
+            amount_charged: 25,
+            remaining_balance: 8375,
+            ..
+        }
+    ));
+
+    // 7. GET /v1/billing/history cursor pagination + kind filtering + invalid_filter.
+    let (st, _, body) = send_http(addr, "GET", "/v1/billing/history?kind=bogus", Some(&tok1), None);
+    assert_eq!(st, 400);
+    assert!(String::from_utf8_lossy(&body).contains("invalid_filter"));
+
+    let (st, _, body) = send_http(addr, "GET", "/v1/billing/history?limit=2", Some(&tok1), None);
+    assert_eq!(st, 200);
+    let page1: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(page1["balance_centi_credits"], 8375);
+    assert_eq!(page1["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["has_more"], true);
+    let cursor = page1["next_cursor"].as_u64().unwrap();
+    assert_eq!(page1["entries"][0]["kind"], "table_tick");
+    assert_eq!(page1["entries"][0]["delta_centi_credits"], -25);
+    assert_eq!(page1["entries"][0]["table_id"], tid.0.to_string());
+
+    let (st, _, body) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/billing/history?limit=10&before_entry_id={cursor}"),
+        Some(&tok1),
+        None,
+    );
+    assert_eq!(st, 200);
+    let page2: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(page2["has_more"], false);
+    assert!(page2["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["entry_id"].as_u64().unwrap() < cursor));
+
+    let (st, _, body) = send_http(
+        addr,
+        "GET",
+        "/v1/billing/history?kind=charges",
+        Some(&tok1),
+        None,
+    );
+    assert_eq!(st, 200);
+    let charges: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(charges["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(charges["entries"][0]["kind"], "table_tick");
+
+    let (st, _, body) = send_http(
+        addr,
+        "GET",
+        "/v1/billing/history?kind=promo_redemption",
+        Some(&tok1),
+        None,
+    );
+    assert_eq!(st, 200);
+    let promos: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(promos["entries"].as_array().unwrap().len(), 2);
+
+    handle.shutdown();
+}
+
+#[test]
+fn beta_purchase_disabled_returns_403_and_dev_login_enables_promo_creation() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let _ = block_on(auth.request_phone_otp("+14155550941", "127.0.0.1")).unwrap();
+    let code = sms.last_otp_for("+14155550941").unwrap();
+    let sess = auth.verify_phone_otp("+14155550941", &code, None).unwrap();
+    auth.confirm_age_18_plus(sess.account.user_id).unwrap();
+    let tok = auth
+        .refresh_session(&sess.tokens.refresh_token)
+        .unwrap()
+        .access_token;
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        clubs as Arc<dyn ClubPort>,
+        ledger,
+        billing as Arc<dyn BillingPort>,
+        wal as Arc<dyn WalStore>,
+        history,
+    );
+
+    let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
+    cfg.rate_limit_rpm = 100;
+    cfg.allow_beta_purchase = false;
+    cfg.allow_dev_login = true;
+
+    let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
+    let addr = handle.local_addr();
+
+    let (st, _, body) = send_http(addr, "GET", "/v1/billing/catalog", Some(&tok), None);
+    assert_eq!(st, 200);
+    let cat: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cat["beta_purchase_enabled"], false);
+
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/purchase",
+        Some(&tok),
+        Some(r#"{"product_sku":"pack_starter_10"}"#),
+    );
+    assert_eq!(st, 403, "body={}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("beta_purchase_disabled"));
+
+    // With allow_dev_login=true, POST /v1/billing/promo-codes succeeds even without X-Admin-Secret.
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/promo-codes",
+        Some(&tok),
+        Some(r#"{"code":"DEV15","amount_centi_credits":1500}"#),
+    );
+    assert_eq!(st, 201, "body={}", String::from_utf8_lossy(&body));
 
     handle.shutdown();
 }

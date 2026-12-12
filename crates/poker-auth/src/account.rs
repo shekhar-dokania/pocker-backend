@@ -1,5 +1,5 @@
 //! User account model, authentication provider bindings (`PhoneE164` with `+91` DLT, `GoogleSub`,
-//! `AppleSub`), E.164 phone validation, and Apple revocation events.
+//! `AppleSub`, `FacebookSub`), E.164 phone validation, and Apple revocation events.
 
 use crate::types::{AuthError, Timestamp, UserId};
 
@@ -88,6 +88,13 @@ pub enum AuthBinding {
         /// Whether Apple's Hide My Email relay address is used.
         is_private_relay: bool,
     },
+    /// Facebook Login OIDC / Graph API binding.
+    FacebookSub {
+        /// Facebook user ID / OIDC `sub` claim.
+        subject: String,
+        /// Verified email address, if granted by user.
+        email: Option<String>,
+    },
 }
 
 /// Core authenticated user account record (zero anonymous guest accounts).
@@ -101,7 +108,7 @@ pub struct UserAccount {
     pub age_verified_18_plus: bool,
     /// Timestamp when 18+ age verification was confirmed, if completed.
     pub age_verified_at: Option<Timestamp>,
-    /// Linked authentication bindings (`PhoneE164`, `GoogleSub`, `AppleSub`).
+    /// Linked authentication bindings (`PhoneE164`, `GoogleSub`, `AppleSub`, `FacebookSub`).
     pub auth_providers: Vec<AuthBinding>,
     /// User IDs blocked by this account.
     pub blocked_user_ids: Vec<UserId>,

@@ -4,6 +4,9 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use poker_auth::JwtConfig;
+use poker_infra::{OidcVerifierConfig, ReceiptVerifierConfig};
+
 /// Errors returned when loading or validating [`ServerConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
@@ -98,6 +101,98 @@ pub struct ServerConfig {
     pub json_logs: bool,
     /// Run embedded PostgreSQL migrations automatically on startup (`POKER_RUN_MIGRATIONS`).
     pub run_migrations: bool,
+    /// Allow local/dev passwordless login (`POKER_ALLOW_DEV_LOGIN`, default `false`).
+    pub allow_dev_login: bool,
+    /// Allow `beta_sandbox` credit pack purchases (`POKER_ALLOW_BETA_PURCHASE`, default `false`).
+    pub allow_beta_purchase: bool,
+    /// Allow Apple/Google IAP receipts without configured store verification URL (`POKER_ALLOW_UNVERIFIED_IAP`, default `false`).
+    pub allow_unverified_iap: bool,
+    /// Optional Apple App Store receipt verification endpoint (`POKER_APPLE_VERIFY_URL`).
+    pub apple_verify_url: Option<String>,
+    /// Optional Google Play receipt verification endpoint (`POKER_GOOGLE_VERIFY_URL`).
+    pub google_verify_url: Option<String>,
+    /// Allow deferred Web Checkout stub verification (`POKER_ALLOW_STUB_WEB_CHECKOUT`, default `false`).
+    pub allow_stub_web_checkout: bool,
+    /// Optional admin secret authorizing `POST /v1/billing/promo-codes` (`POKER_PROMO_ADMIN_SECRET`).
+    pub promo_admin_secret: Option<String>,
+    /// Per-owner/IP rate limit per minute on `POST /v1/billing/redeem` (`POKER_REDEEM_RATE_LIMIT_RPM`, default `10`).
+    pub redeem_rate_limit_rpm: u32,
+    /// Expected Apple App Store bundle ID (`POKER_APPLE_BUNDLE_ID`).
+    pub apple_bundle_id: Option<String>,
+    /// App Store Connect API Issuer ID (`POKER_APPLE_ISSUER_ID`).
+    pub apple_issuer_id: Option<String>,
+    /// App Store Connect API Key ID (`POKER_APPLE_KEY_ID`).
+    pub apple_key_id: Option<String>,
+    /// App Store Connect API PKCS#8 ECDSA P-256 private key PEM (`POKER_APPLE_PRIVATE_KEY_PEM`).
+    pub apple_private_key_pem: Option<String>,
+    /// Optional Apple Root CA PEM override for tests (`POKER_APPLE_ROOT_CA_PEM`).
+    pub apple_root_ca_pem: Option<String>,
+    /// Allowed Apple environments (`POKER_APPLE_ALLOWED_ENVIRONMENTS`, default `["Production"]`).
+    pub apple_allowed_environments: Vec<String>,
+    /// Android package name for Google Play Developer API & RTDN (`POKER_GOOGLE_PACKAGE_NAME`).
+    pub google_package_name: Option<String>,
+    /// Google service account email (`POKER_GOOGLE_SERVICE_ACCOUNT_EMAIL`).
+    pub google_service_account_email: Option<String>,
+    /// Google service account PKCS#8 RSA private key PEM (`POKER_GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY_PEM`).
+    pub google_service_account_private_key_pem: Option<String>,
+    /// Google OAuth2 token URL (`POKER_GOOGLE_OAUTH_TOKEN_URL`).
+    pub google_oauth_token_url: String,
+    /// Google Cloud Pub/Sub OIDC JWKS URL (`POKER_GOOGLE_PUBSUB_JWKS_URL`).
+    pub google_pubsub_jwks_url: String,
+    /// Expected `aud` claim for Google Cloud Pub/Sub push OIDC JWTs (`POKER_GOOGLE_PUBSUB_AUDIENCE`).
+    pub google_pubsub_audience: Option<String>,
+    /// Expected `email` claim for Google Cloud Pub/Sub push OIDC JWTs (`POKER_GOOGLE_PUBSUB_SERVICE_ACCOUNT_EMAIL`).
+    pub google_pubsub_service_account_email: Option<String>,
+    /// Public external HTTPS base URL for OAuth callback defaults (`POKER_PUBLIC_BASE_URL`).
+    pub public_base_url: Option<String>,
+    /// Access JWT TTL in seconds (`POKER_JWT_ACCESS_TTL_SECS`, default `900`).
+    pub jwt_access_ttl_secs: u64,
+    /// Refresh token TTL in seconds (`POKER_JWT_REFRESH_TTL_SECS`, default `2592000`).
+    pub jwt_refresh_ttl_secs: u64,
+    /// Primary Google Web OAuth client ID (`POKER_GOOGLE_CLIENT_ID`).
+    pub google_client_id: Option<String>,
+    /// Additional/comma-separated Google OAuth client IDs (`POKER_GOOGLE_CLIENT_IDS`).
+    pub google_client_ids: Vec<String>,
+    /// Google iOS OAuth client ID (`POKER_GOOGLE_IOS_CLIENT_ID`).
+    pub google_ios_client_id: Option<String>,
+    /// Google Android OAuth client ID (`POKER_GOOGLE_ANDROID_CLIENT_ID`).
+    pub google_android_client_id: Option<String>,
+    /// Google Web OAuth client secret (`POKER_GOOGLE_CLIENT_SECRET`).
+    pub google_client_secret: Option<String>,
+    /// Google OAuth redirect URI (`POKER_GOOGLE_REDIRECT_URI`).
+    pub google_redirect_uri: Option<String>,
+    /// Google OIDC JWKS URL (`POKER_GOOGLE_JWKS_URL`).
+    pub google_jwks_url: String,
+    /// Google OAuth2 token URL (`POKER_GOOGLE_TOKEN_URL`).
+    pub google_token_url: String,
+    /// Accepted Apple Bundle/Services IDs (`POKER_APPLE_CLIENT_IDS`).
+    pub apple_client_ids: Vec<String>,
+    /// Apple Sign-In Services ID (`POKER_APPLE_SERVICES_ID`).
+    pub apple_services_id: Option<String>,
+    /// Apple Developer Team ID (`POKER_APPLE_TEAM_ID`).
+    pub apple_team_id: Option<String>,
+    /// Sign in with Apple `.p8` Key ID (`POKER_APPLE_AUTH_KEY_ID`, separate from IAP `POKER_APPLE_KEY_ID`).
+    pub apple_auth_key_id: Option<String>,
+    /// Sign in with Apple `.p8` private key PEM (`POKER_APPLE_AUTH_PRIVATE_KEY_PEM`).
+    pub apple_auth_private_key_pem: Option<String>,
+    /// Sign in with Apple OAuth redirect URI (`POKER_APPLE_REDIRECT_URI`).
+    pub apple_redirect_uri: Option<String>,
+    /// Apple OIDC JWKS URL (`POKER_APPLE_JWKS_URL`).
+    pub apple_jwks_url: String,
+    /// Apple OAuth2 token URL (`POKER_APPLE_TOKEN_URL`).
+    pub apple_token_url: String,
+    /// Facebook App ID (`POKER_FACEBOOK_APP_ID`).
+    pub facebook_app_id: Option<String>,
+    /// Facebook App Secret (`POKER_FACEBOOK_APP_SECRET`).
+    pub facebook_app_secret: Option<String>,
+    /// Facebook Client Token (`POKER_FACEBOOK_CLIENT_TOKEN`).
+    pub facebook_client_token: Option<String>,
+    /// Facebook OAuth redirect URI (`POKER_FACEBOOK_REDIRECT_URI`).
+    pub facebook_redirect_uri: Option<String>,
+    /// Facebook Limited Login OIDC JWKS URL (`POKER_FACEBOOK_JWKS_URL`).
+    pub facebook_jwks_url: String,
+    /// Facebook Graph API base URL (`POKER_FACEBOOK_GRAPH_URL`).
+    pub facebook_graph_url: String,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -128,6 +223,88 @@ impl fmt::Debug for ServerConfig {
             .field("shutdown_grace_secs", &self.shutdown_grace_secs)
             .field("json_logs", &self.json_logs)
             .field("run_migrations", &self.run_migrations)
+            .field("allow_dev_login", &self.allow_dev_login)
+            .field("allow_beta_purchase", &self.allow_beta_purchase)
+            .field("allow_unverified_iap", &self.allow_unverified_iap)
+            .field("apple_verify_url", &self.apple_verify_url)
+            .field("google_verify_url", &self.google_verify_url)
+            .field("allow_stub_web_checkout", &self.allow_stub_web_checkout)
+            .field(
+                "promo_admin_secret",
+                &self.promo_admin_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("redeem_rate_limit_rpm", &self.redeem_rate_limit_rpm)
+            .field("apple_bundle_id", &self.apple_bundle_id)
+            .field("apple_issuer_id", &self.apple_issuer_id)
+            .field("apple_key_id", &self.apple_key_id)
+            .field(
+                "apple_private_key_pem",
+                &self.apple_private_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "apple_root_ca_pem",
+                &self.apple_root_ca_pem.as_ref().map(|_| "[PEM]"),
+            )
+            .field(
+                "apple_allowed_environments",
+                &self.apple_allowed_environments,
+            )
+            .field("google_package_name", &self.google_package_name)
+            .field(
+                "google_service_account_email",
+                &self.google_service_account_email,
+            )
+            .field(
+                "google_service_account_private_key_pem",
+                &self
+                    .google_service_account_private_key_pem
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("google_oauth_token_url", &self.google_oauth_token_url)
+            .field("google_pubsub_jwks_url", &self.google_pubsub_jwks_url)
+            .field("google_pubsub_audience", &self.google_pubsub_audience)
+            .field(
+                "google_pubsub_service_account_email",
+                &self.google_pubsub_service_account_email,
+            )
+            .field("public_base_url", &self.public_base_url)
+            .field("jwt_access_ttl_secs", &self.jwt_access_ttl_secs)
+            .field("jwt_refresh_ttl_secs", &self.jwt_refresh_ttl_secs)
+            .field("google_client_id", &self.google_client_id)
+            .field("google_client_ids", &self.google_client_ids)
+            .field("google_ios_client_id", &self.google_ios_client_id)
+            .field("google_android_client_id", &self.google_android_client_id)
+            .field(
+                "google_client_secret",
+                &self.google_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("google_redirect_uri", &self.google_redirect_uri)
+            .field("google_jwks_url", &self.google_jwks_url)
+            .field("google_token_url", &self.google_token_url)
+            .field("apple_client_ids", &self.apple_client_ids)
+            .field("apple_services_id", &self.apple_services_id)
+            .field("apple_team_id", &self.apple_team_id)
+            .field("apple_auth_key_id", &self.apple_auth_key_id)
+            .field(
+                "apple_auth_private_key_pem",
+                &self.apple_auth_private_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("apple_redirect_uri", &self.apple_redirect_uri)
+            .field("apple_jwks_url", &self.apple_jwks_url)
+            .field("apple_token_url", &self.apple_token_url)
+            .field("facebook_app_id", &self.facebook_app_id)
+            .field(
+                "facebook_app_secret",
+                &self.facebook_app_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "facebook_client_token",
+                &self.facebook_client_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("facebook_redirect_uri", &self.facebook_redirect_uri)
+            .field("facebook_jwks_url", &self.facebook_jwks_url)
+            .field("facebook_graph_url", &self.facebook_graph_url)
             .finish()
     }
 }
@@ -156,6 +333,52 @@ impl ServerConfig {
             shutdown_grace_secs: 5,
             json_logs: false,
             run_migrations: false,
+            allow_dev_login: false,
+            allow_beta_purchase: false,
+            allow_unverified_iap: false,
+            apple_verify_url: None,
+            google_verify_url: None,
+            allow_stub_web_checkout: false,
+            promo_admin_secret: None,
+            redeem_rate_limit_rpm: 10,
+            apple_bundle_id: None,
+            apple_issuer_id: None,
+            apple_key_id: None,
+            apple_private_key_pem: None,
+            apple_root_ca_pem: None,
+            apple_allowed_environments: vec!["Production".to_owned()],
+            google_package_name: None,
+            google_service_account_email: None,
+            google_service_account_private_key_pem: None,
+            google_oauth_token_url: "https://oauth2.googleapis.com/token".to_owned(),
+            google_pubsub_jwks_url: "https://www.googleapis.com/oauth2/v3/certs".to_owned(),
+            google_pubsub_audience: None,
+            google_pubsub_service_account_email: None,
+            public_base_url: None,
+            jwt_access_ttl_secs: 900,
+            jwt_refresh_ttl_secs: 2_592_000,
+            google_client_id: None,
+            google_client_ids: Vec::new(),
+            google_ios_client_id: None,
+            google_android_client_id: None,
+            google_client_secret: None,
+            google_redirect_uri: None,
+            google_jwks_url: "https://www.googleapis.com/oauth2/v3/certs".to_owned(),
+            google_token_url: "https://oauth2.googleapis.com/token".to_owned(),
+            apple_client_ids: Vec::new(),
+            apple_services_id: None,
+            apple_team_id: None,
+            apple_auth_key_id: None,
+            apple_auth_private_key_pem: None,
+            apple_redirect_uri: None,
+            apple_jwks_url: "https://appleid.apple.com/auth/keys".to_owned(),
+            apple_token_url: "https://appleid.apple.com/auth/token".to_owned(),
+            facebook_app_id: None,
+            facebook_app_secret: None,
+            facebook_client_token: None,
+            facebook_redirect_uri: None,
+            facebook_jwks_url: "https://www.facebook.com/.well-known/oauth/openid/jwks/".to_owned(),
+            facebook_graph_url: "https://graph.facebook.com/v20.0".to_owned(),
         }
     }
 
@@ -242,6 +465,103 @@ impl ServerConfig {
             "POKER_RUN_MIGRATIONS",
             true,
         )?;
+        let allow_dev_login = parse_bool_env(
+            non_empty("POKER_ALLOW_DEV_LOGIN"),
+            "POKER_ALLOW_DEV_LOGIN",
+            false,
+        )?;
+        let allow_beta_purchase = parse_bool_env(
+            non_empty("POKER_ALLOW_BETA_PURCHASE"),
+            "POKER_ALLOW_BETA_PURCHASE",
+            false,
+        )?;
+        let allow_unverified_iap = parse_bool_env(
+            non_empty("POKER_ALLOW_UNVERIFIED_IAP"),
+            "POKER_ALLOW_UNVERIFIED_IAP",
+            false,
+        )?;
+        let apple_verify_url = non_empty("POKER_APPLE_VERIFY_URL");
+        let google_verify_url = non_empty("POKER_GOOGLE_VERIFY_URL");
+        let allow_stub_web_checkout = parse_bool_env(
+            non_empty("POKER_ALLOW_STUB_WEB_CHECKOUT"),
+            "POKER_ALLOW_STUB_WEB_CHECKOUT",
+            false,
+        )?;
+        let promo_admin_secret = non_empty("POKER_PROMO_ADMIN_SECRET");
+        let redeem_rate_limit_rpm = parse_u32_env(
+            non_empty("POKER_REDEEM_RATE_LIMIT_RPM"),
+            "POKER_REDEEM_RATE_LIMIT_RPM",
+            10,
+        )?;
+        let apple_bundle_id = non_empty("POKER_APPLE_BUNDLE_ID");
+        let apple_issuer_id = non_empty("POKER_APPLE_ISSUER_ID");
+        let apple_key_id = non_empty("POKER_APPLE_KEY_ID");
+        let apple_private_key_pem = non_empty("POKER_APPLE_PRIVATE_KEY_PEM")
+            .map(|s| s.replace("\\n", "\n"));
+        let apple_root_ca_pem = non_empty("POKER_APPLE_ROOT_CA_PEM")
+            .map(|s| s.replace("\\n", "\n"));
+        let apple_allowed_environments = non_empty("POKER_APPLE_ALLOWED_ENVIRONMENTS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["Production".to_owned()]);
+        let google_package_name = non_empty("POKER_GOOGLE_PACKAGE_NAME");
+        let google_service_account_email = non_empty("POKER_GOOGLE_SERVICE_ACCOUNT_EMAIL");
+        let google_service_account_private_key_pem =
+            non_empty("POKER_GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY_PEM")
+                .map(|s| s.replace("\\n", "\n"));
+        let google_oauth_token_url = non_empty("POKER_GOOGLE_OAUTH_TOKEN_URL")
+            .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_owned());
+        let google_pubsub_jwks_url = non_empty("POKER_GOOGLE_PUBSUB_JWKS_URL")
+            .unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".to_owned());
+        let google_pubsub_audience = non_empty("POKER_GOOGLE_PUBSUB_AUDIENCE");
+        let google_pubsub_service_account_email =
+            non_empty("POKER_GOOGLE_PUBSUB_SERVICE_ACCOUNT_EMAIL");
+        let public_base_url =
+            non_empty("POKER_PUBLIC_BASE_URL").map(|s| s.trim_end_matches('/').to_owned());
+        let jwt_access_ttl_secs = parse_u64_env(
+            non_empty("POKER_JWT_ACCESS_TTL_SECS"),
+            "POKER_JWT_ACCESS_TTL_SECS",
+            900,
+        )?;
+        let jwt_refresh_ttl_secs = parse_u64_env(
+            non_empty("POKER_JWT_REFRESH_TTL_SECS"),
+            "POKER_JWT_REFRESH_TTL_SECS",
+            2_592_000,
+        )?;
+        let google_client_id = non_empty("POKER_GOOGLE_CLIENT_ID");
+        let google_client_ids = parse_csv_env(non_empty("POKER_GOOGLE_CLIENT_IDS"));
+        let google_ios_client_id = non_empty("POKER_GOOGLE_IOS_CLIENT_ID");
+        let google_android_client_id = non_empty("POKER_GOOGLE_ANDROID_CLIENT_ID");
+        let google_client_secret = non_empty("POKER_GOOGLE_CLIENT_SECRET");
+        let google_redirect_uri = non_empty("POKER_GOOGLE_REDIRECT_URI");
+        let google_jwks_url = non_empty("POKER_GOOGLE_JWKS_URL")
+            .unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".to_owned());
+        let google_token_url = non_empty("POKER_GOOGLE_TOKEN_URL")
+            .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_owned());
+        let apple_client_ids = parse_csv_env(non_empty("POKER_APPLE_CLIENT_IDS"));
+        let apple_services_id = non_empty("POKER_APPLE_SERVICES_ID");
+        let apple_team_id = non_empty("POKER_APPLE_TEAM_ID");
+        let apple_auth_key_id = non_empty("POKER_APPLE_AUTH_KEY_ID");
+        let apple_auth_private_key_pem = non_empty("POKER_APPLE_AUTH_PRIVATE_KEY_PEM")
+            .map(|s| s.replace("\\n", "\n"));
+        let apple_redirect_uri = non_empty("POKER_APPLE_REDIRECT_URI");
+        let apple_jwks_url = non_empty("POKER_APPLE_JWKS_URL")
+            .unwrap_or_else(|| "https://appleid.apple.com/auth/keys".to_owned());
+        let apple_token_url = non_empty("POKER_APPLE_TOKEN_URL")
+            .unwrap_or_else(|| "https://appleid.apple.com/auth/token".to_owned());
+        let facebook_app_id = non_empty("POKER_FACEBOOK_APP_ID");
+        let facebook_app_secret = non_empty("POKER_FACEBOOK_APP_SECRET");
+        let facebook_client_token = non_empty("POKER_FACEBOOK_CLIENT_TOKEN");
+        let facebook_redirect_uri = non_empty("POKER_FACEBOOK_REDIRECT_URI");
+        let facebook_jwks_url = non_empty("POKER_FACEBOOK_JWKS_URL")
+            .unwrap_or_else(|| "https://www.facebook.com/.well-known/oauth/openid/jwks/".to_owned());
+        let facebook_graph_url = non_empty("POKER_FACEBOOK_GRAPH_URL")
+            .unwrap_or_else(|| "https://graph.facebook.com/v20.0".to_owned());
 
         let cfg = Self {
             bind_addr,
@@ -263,6 +583,52 @@ impl ServerConfig {
             shutdown_grace_secs,
             json_logs,
             run_migrations,
+            allow_dev_login,
+            allow_beta_purchase,
+            allow_unverified_iap,
+            apple_verify_url,
+            google_verify_url,
+            allow_stub_web_checkout,
+            promo_admin_secret,
+            redeem_rate_limit_rpm,
+            apple_bundle_id,
+            apple_issuer_id,
+            apple_key_id,
+            apple_private_key_pem,
+            apple_root_ca_pem,
+            apple_allowed_environments,
+            google_package_name,
+            google_service_account_email,
+            google_service_account_private_key_pem,
+            google_oauth_token_url,
+            google_pubsub_jwks_url,
+            google_pubsub_audience,
+            google_pubsub_service_account_email,
+            public_base_url,
+            jwt_access_ttl_secs,
+            jwt_refresh_ttl_secs,
+            google_client_id,
+            google_client_ids,
+            google_ios_client_id,
+            google_android_client_id,
+            google_client_secret,
+            google_redirect_uri,
+            google_jwks_url,
+            google_token_url,
+            apple_client_ids,
+            apple_services_id,
+            apple_team_id,
+            apple_auth_key_id,
+            apple_auth_private_key_pem,
+            apple_redirect_uri,
+            apple_jwks_url,
+            apple_token_url,
+            facebook_app_id,
+            facebook_app_secret,
+            facebook_client_token,
+            facebook_redirect_uri,
+            facebook_jwks_url,
+            facebook_graph_url,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -291,6 +657,24 @@ impl ServerConfig {
                 reason: "must be >= 1".to_owned(),
             });
         }
+        if self.redeem_rate_limit_rpm == 0 {
+            return Err(ConfigError::InvalidValue {
+                key: "POKER_REDEEM_RATE_LIMIT_RPM",
+                reason: "must be >= 1".to_owned(),
+            });
+        }
+        if self.jwt_access_ttl_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                key: "POKER_JWT_ACCESS_TTL_SECS",
+                reason: "must be >= 1".to_owned(),
+            });
+        }
+        if self.jwt_refresh_ttl_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                key: "POKER_JWT_REFRESH_TTL_SECS",
+                reason: "must be >= 1".to_owned(),
+            });
+        }
         if let Some(hex) = &self.wal_master_key_hex {
             if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(ConfigError::InvalidValue {
@@ -309,6 +693,189 @@ impl ServerConfig {
             && self.tls_cert_path.is_some()
             && self.tls_key_path.is_some()
     }
+
+    /// Build [`ReceiptVerifierConfig`] from this [`ServerConfig`].
+    #[must_use]
+    pub fn receipt_verifier_config(&self) -> ReceiptVerifierConfig {
+        ReceiptVerifierConfig {
+            apple_verify_url: self.apple_verify_url.clone(),
+            google_verify_url: self.google_verify_url.clone(),
+            allow_stub_web_checkout: self.allow_stub_web_checkout,
+            allow_beta_sandbox: self.allow_beta_purchase,
+            allow_unverified_iap: self.allow_unverified_iap,
+            google_package_name: self.google_package_name.clone(),
+            google_service_account_email: self.google_service_account_email.clone(),
+            google_service_account_private_key_pem: self
+                .google_service_account_private_key_pem
+                .clone(),
+            google_oauth_token_url: self.google_oauth_token_url.clone(),
+            google_pubsub_jwks_url: self.google_pubsub_jwks_url.clone(),
+            google_pubsub_audience: self.google_pubsub_audience.clone(),
+            google_pubsub_service_account_email: self.google_pubsub_service_account_email.clone(),
+            apple_bundle_id: self.apple_bundle_id.clone(),
+            apple_issuer_id: self.apple_issuer_id.clone(),
+            apple_key_id: self.apple_key_id.clone(),
+            apple_private_key_pem: self.apple_private_key_pem.clone(),
+            apple_root_ca_pem: self.apple_root_ca_pem.clone(),
+            apple_allowed_environments: self.apple_allowed_environments.clone(),
+            ..ReceiptVerifierConfig::default()
+        }
+    }
+
+    /// Returns the primary Google Web OAuth client ID (`POKER_GOOGLE_CLIENT_ID` or first entry of `POKER_GOOGLE_CLIENT_IDS`).
+    #[must_use]
+    pub fn primary_google_web_client_id(&self) -> Option<String> {
+        self.google_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.google_client_ids
+                    .iter()
+                    .map(|s| s.trim())
+                    .find(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
+    /// Returns all accepted Google OAuth client IDs (Web + iOS + Android, deduplicated).
+    #[must_use]
+    pub fn effective_google_client_ids(&self) -> Vec<String> {
+        dedup_strings(
+            self.google_client_id
+                .iter()
+                .chain(self.google_client_ids.iter())
+                .chain(self.google_ios_client_id.iter())
+                .chain(self.google_android_client_id.iter()),
+        )
+    }
+
+    /// Returns all accepted Apple Bundle / Services IDs (deduplicated).
+    #[must_use]
+    pub fn effective_apple_client_ids(&self) -> Vec<String> {
+        dedup_strings(
+            self.apple_bundle_id
+                .iter()
+                .chain(self.apple_services_id.iter())
+                .chain(self.apple_client_ids.iter()),
+        )
+    }
+
+    /// Effective Google OAuth redirect URI (`POKER_GOOGLE_REDIRECT_URI` or `{POKER_PUBLIC_BASE_URL}/v1/auth/google/callback`).
+    #[must_use]
+    pub fn effective_google_redirect_uri(&self) -> Option<String> {
+        self.google_redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.public_base_url
+                    .as_deref()
+                    .map(|base| format!("{}/v1/auth/google/callback", base.trim_end_matches('/')))
+            })
+    }
+
+    /// Effective Apple OAuth redirect URI (`POKER_APPLE_REDIRECT_URI` or `{POKER_PUBLIC_BASE_URL}/v1/auth/apple/callback`).
+    #[must_use]
+    pub fn effective_apple_redirect_uri(&self) -> Option<String> {
+        self.apple_redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.public_base_url
+                    .as_deref()
+                    .map(|base| format!("{}/v1/auth/apple/callback", base.trim_end_matches('/')))
+            })
+    }
+
+    /// Effective Facebook OAuth redirect URI (`POKER_FACEBOOK_REDIRECT_URI`, else `{POKER_PUBLIC_BASE_URL}/v1/auth/facebook/callback`, else `"clubpoker://auth/facebook"`).
+    #[must_use]
+    pub fn effective_facebook_redirect_uri(&self) -> String {
+        self.facebook_redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.public_base_url
+                    .as_deref()
+                    .map(|base| format!("{}/v1/auth/facebook/callback", base.trim_end_matches('/')))
+            })
+            .unwrap_or_else(|| "clubpoker://auth/facebook".to_owned())
+    }
+
+    /// Whether Facebook OAuth2 PKCE + Graph API verification is configured (`app_id` and `app_secret` both present).
+    #[must_use]
+    pub fn facebook_oauth_supported(&self) -> bool {
+        self.facebook_app_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .facebook_app_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Build [`JwtConfig`] from this [`ServerConfig`].
+    #[must_use]
+    pub fn jwt_config(&self) -> JwtConfig {
+        JwtConfig {
+            issuer: self.jwt_issuer.clone(),
+            secret: self.jwt_secret.clone().into_bytes(),
+            access_ttl_secs: self.jwt_access_ttl_secs,
+            refresh_ttl_secs: self.jwt_refresh_ttl_secs,
+        }
+    }
+
+    /// Build [`OidcVerifierConfig`] from this [`ServerConfig`].
+    #[must_use]
+    pub fn oidc_verifier_config(&self) -> OidcVerifierConfig {
+        let apple_ids = self.effective_apple_client_ids();
+        OidcVerifierConfig {
+            google_client_id: self.primary_google_web_client_id(),
+            apple_client_id: apple_ids.first().cloned(),
+            google_client_ids: self.effective_google_client_ids(),
+            google_client_secret: self.google_client_secret.clone(),
+            google_jwks_url: self.google_jwks_url.clone(),
+            google_token_url: self.google_token_url.clone(),
+            apple_client_ids: apple_ids,
+            apple_team_id: self.apple_team_id.clone(),
+            apple_auth_key_id: self.apple_auth_key_id.clone(),
+            apple_auth_private_key_pem: self.apple_auth_private_key_pem.clone(),
+            apple_jwks_url: self.apple_jwks_url.clone(),
+            apple_token_url: self.apple_token_url.clone(),
+            facebook_app_id: self.facebook_app_id.clone(),
+            facebook_app_secret: self.facebook_app_secret.clone(),
+            facebook_jwks_url: self.facebook_jwks_url.clone(),
+            facebook_graph_base_url: self.facebook_graph_url.clone(),
+            ..OidcVerifierConfig::default()
+        }
+    }
+}
+
+fn parse_csv_env(val: Option<String>) -> Vec<String> {
+    val.map(|raw| {
+        raw.split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn dedup_strings<'a>(iter: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in iter {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 fn parse_bool_env(

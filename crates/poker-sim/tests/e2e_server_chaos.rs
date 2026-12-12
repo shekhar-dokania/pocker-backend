@@ -503,12 +503,12 @@ fn e2e_chaos_proxy_duplicate_bursts_takeover_and_worker_failover() {
     drain_client(&mut c1);
     assert!(c1.mirror.taken_over);
 
-    // Charge billing tick 0 before failover (500 -> 450).
+    // Charge billing tick 0 before failover (500 -> 475 at flat 25/tick).
     let tick0 = handle.trigger_billing_tick(table_id, 0, 10_000).unwrap();
     assert!(matches!(
         tick0,
         TickOutcome::Charged {
-            remaining_balance: 450,
+            remaining_balance: 475,
             ..
         }
     ));
@@ -528,7 +528,7 @@ fn e2e_chaos_proxy_duplicate_bursts_takeover_and_worker_failover() {
     assert!(matches!(
         tick0_replay,
         TickOutcome::Charged {
-            remaining_balance: 450,
+            remaining_balance: 475,
             idempotent_replay: true,
             ..
         }

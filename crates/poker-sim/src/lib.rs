@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn club_to_pro_plo4_bomb_pot_csv_export_and_share_link_acceptance() {
         let summary = run_club_to_export_acceptance_flow().unwrap();
-        assert_eq!(summary.remaining_centi_credits, 350);
+        assert_eq!(summary.remaining_centi_credits, 375);
         assert!(summary.share_path.starts_with("/h/"));
         assert!(summary.csv_export.contains("Chips In"));
         assert!(summary.csv_export.contains("Net Delta"));

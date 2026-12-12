@@ -17,6 +17,9 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+ring = "0.17"
+rustls-pemfile = { workspace = true }
+base64 = "0.22"
 
 [lints]
 workspace = true

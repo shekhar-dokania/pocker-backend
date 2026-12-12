@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::account::{is_india_phone, DltConfig};
+use crate::account::{is_india_phone, AppleRevocationEvent, DltConfig};
 use crate::types::{AuthError, BoxFuture, Clock, SystemClock, Timestamp};
 
 /// Receipt returned by an SMS provider upon accepting an OTP message.
@@ -154,16 +154,30 @@ impl SmsProviderPort for MockSmsProvider {
     }
 }
 
-/// Supported external OIDC identity providers.
+/// Supported external OIDC / social identity providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OidcProvider {
     /// Google Sign-In.
     Google,
     /// Apple Sign-In.
     Apple,
+    /// Facebook Login.
+    Facebook,
 }
 
-/// Verified identity claims returned by [`OidcVerifierPort`].
+impl OidcProvider {
+    /// Lowercase wire identifier for this provider (`"google"`, `"apple"`, `"facebook"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Apple => "apple",
+            Self::Facebook => "facebook",
+        }
+    }
+}
+
+/// Verified identity claims returned by [`OidcVerifierPort`] and [`SocialAuthVerifierPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidcClaims {
     /// Provider that issued the identity token.
@@ -180,7 +194,7 @@ pub struct OidcClaims {
     pub is_private_relay: bool,
 }
 
-/// Pluggable OIDC ID-token verification port for Google and Apple Sign-In.
+/// Pluggable OIDC ID-token verification port for Google, Apple, and Facebook Sign-In.
 pub trait OidcVerifierPort: Send + Sync {
     /// Verifies `id_token` issued by `provider` and returns normalized [`OidcClaims`].
     fn verify_id_token<'a>(
@@ -190,10 +204,60 @@ pub trait OidcVerifierPort: Send + Sync {
     ) -> BoxFuture<'a, Result<OidcClaims, AuthError>>;
 }
 
-/// Deterministic in-memory mock implementation of [`OidcVerifierPort`].
+/// Parameters for exchanging an OAuth2/PKCE authorization code with an upstream social provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OAuthCodeExchangeRequest<'a> {
+    /// Authorization code returned by the provider's OAuth2 redirect.
+    pub code: &'a str,
+    /// Optional PKCE `code_verifier` matching the authorization request's `code_challenge`.
+    pub code_verifier: Option<&'a str>,
+    /// Optional redirect URI used during authorization.
+    pub redirect_uri: Option<&'a str>,
+    /// Optional OAuth `client_id` used to mint the authorization code.
+    pub client_id: Option<&'a str>,
+    /// Optional raw nonce expected in the returned ID token.
+    pub nonce: Option<&'a str>,
+}
+
+/// Production social authentication verifier port supporting JWKS OIDC ID tokens,
+/// OAuth2/PKCE authorization code exchange, Facebook Graph token validation, and
+/// Apple Server-to-Server revocation JWS verification.
+pub trait SocialAuthVerifierPort: Send + Sync {
+    /// Verifies an OIDC ID token issued by `provider` with an optional raw `nonce` check.
+    fn verify_oidc_id_token<'a>(
+        &'a self,
+        provider: OidcProvider,
+        id_token: &'a str,
+        nonce: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<OidcClaims, AuthError>>;
+
+    /// Exchanges an OAuth2 authorization code at `provider` and returns verified [`OidcClaims`].
+    fn exchange_oauth_code<'a>(
+        &'a self,
+        provider: OidcProvider,
+        request: OAuthCodeExchangeRequest<'a>,
+    ) -> BoxFuture<'a, Result<OidcClaims, AuthError>>;
+
+    /// Verifies a Facebook Graph API user access token (`debug_token` + `/me`).
+    fn verify_facebook_access_token<'a>(
+        &'a self,
+        access_token: &'a str,
+    ) -> BoxFuture<'a, Result<OidcClaims, AuthError>>;
+
+    /// Cryptographically verifies an Apple Sign-In Server-to-Server notification JWS payload.
+    fn verify_apple_revocation_jws<'a>(
+        &'a self,
+        payload: &'a str,
+    ) -> BoxFuture<'a, Result<AppleRevocationEvent, AuthError>>;
+}
+
+/// Deterministic in-memory mock implementation of [`OidcVerifierPort`] and [`SocialAuthVerifierPort`].
 #[derive(Default)]
 pub struct MockOidcVerifier {
     tokens: Mutex<HashMap<(OidcProvider, String), Result<OidcClaims, AuthError>>>,
+    codes: Mutex<HashMap<(OidcProvider, String), Result<OidcClaims, AuthError>>>,
+    facebook_access_tokens: Mutex<HashMap<String, Result<OidcClaims, AuthError>>>,
+    apple_revocations: Mutex<HashMap<String, Result<AppleRevocationEvent, AuthError>>>,
 }
 
 impl MockOidcVerifier {
@@ -221,6 +285,35 @@ impl MockOidcVerifier {
             guard.insert((provider, id_token.into()), Err(error));
         }
     }
+
+    /// Registers a mock OAuth2 authorization code that resolves to `claims`.
+    pub fn register_oauth_code(&self, code: impl Into<String>, claims: OidcClaims) {
+        if let Ok(mut guard) = self.codes.lock() {
+            guard.insert((claims.provider, code.into()), Ok(claims));
+        }
+    }
+
+    /// Registers a mock Facebook Graph access token that resolves to `claims`.
+    pub fn register_facebook_access_token(
+        &self,
+        access_token: impl Into<String>,
+        claims: OidcClaims,
+    ) {
+        if let Ok(mut guard) = self.facebook_access_tokens.lock() {
+            guard.insert(access_token.into(), Ok(claims));
+        }
+    }
+
+    /// Registers a mock Apple S2S revocation JWS payload that resolves to `event`.
+    pub fn register_apple_revocation_payload(
+        &self,
+        payload: impl Into<String>,
+        event: AppleRevocationEvent,
+    ) {
+        if let Ok(mut guard) = self.apple_revocations.lock() {
+            guard.insert(payload.into(), Ok(event));
+        }
+    }
 }
 
 impl OidcVerifierPort for MockOidcVerifier {
@@ -241,6 +334,85 @@ impl OidcVerifierPort for MockOidcVerifier {
                 Some(res) => res.clone(),
                 None => Err(AuthError::InvalidOidcToken(
                     "unrecognized or expired OIDC token".to_owned(),
+                )),
+            }
+        })
+    }
+}
+
+impl SocialAuthVerifierPort for MockOidcVerifier {
+    fn verify_oidc_id_token<'a>(
+        &'a self,
+        provider: OidcProvider,
+        id_token: &'a str,
+        _nonce: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<OidcClaims, AuthError>> {
+        self.verify_id_token(provider, id_token)
+    }
+
+    fn exchange_oauth_code<'a>(
+        &'a self,
+        provider: OidcProvider,
+        request: OAuthCodeExchangeRequest<'a>,
+    ) -> BoxFuture<'a, Result<OidcClaims, AuthError>> {
+        Box::pin(async move {
+            if request.code.trim().is_empty() {
+                return Err(AuthError::InvalidOidcToken("empty authorization code".to_owned()));
+            }
+            let guard = self
+                .codes
+                .lock()
+                .map_err(|_| AuthError::InvalidOidcToken("verifier lock poisoned".to_owned()))?;
+            match guard.get(&(provider, request.code.to_owned())) {
+                Some(res) => res.clone(),
+                None => Err(AuthError::InvalidOidcToken(
+                    "unrecognized OAuth authorization code".to_owned(),
+                )),
+            }
+        })
+    }
+
+    fn verify_facebook_access_token<'a>(
+        &'a self,
+        access_token: &'a str,
+    ) -> BoxFuture<'a, Result<OidcClaims, AuthError>> {
+        Box::pin(async move {
+            if access_token.trim().is_empty() {
+                return Err(AuthError::InvalidOidcToken(
+                    "empty Facebook access token".to_owned(),
+                ));
+            }
+            let guard = self
+                .facebook_access_tokens
+                .lock()
+                .map_err(|_| AuthError::InvalidOidcToken("verifier lock poisoned".to_owned()))?;
+            match guard.get(access_token) {
+                Some(res) => res.clone(),
+                None => Err(AuthError::InvalidOidcToken(
+                    "unrecognized Facebook access token".to_owned(),
+                )),
+            }
+        })
+    }
+
+    fn verify_apple_revocation_jws<'a>(
+        &'a self,
+        payload: &'a str,
+    ) -> BoxFuture<'a, Result<AppleRevocationEvent, AuthError>> {
+        Box::pin(async move {
+            if payload.trim().is_empty() {
+                return Err(AuthError::InvalidOidcToken(
+                    "empty Apple revocation payload".to_owned(),
+                ));
+            }
+            let guard = self
+                .apple_revocations
+                .lock()
+                .map_err(|_| AuthError::InvalidOidcToken("verifier lock poisoned".to_owned()))?;
+            match guard.get(payload) {
+                Some(res) => res.clone(),
+                None => Err(AuthError::InvalidOidcToken(
+                    "unrecognized Apple revocation payload".to_owned(),
                 )),
             }
         })

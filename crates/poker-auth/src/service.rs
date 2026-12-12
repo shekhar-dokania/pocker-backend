@@ -431,6 +431,10 @@ where
                     email: claims.email.clone(),
                     is_private_relay: claims.is_private_relay,
                 },
+                OidcProvider::Facebook => AuthBinding::FacebookSub {
+                    subject: claims.subject.clone(),
+                    email: claims.email.clone(),
+                },
             };
             let account = UserAccount {
                 user_id: uid,
@@ -542,6 +546,10 @@ where
                 subject: claims.subject.clone(),
                 email: claims.email,
                 is_private_relay: claims.is_private_relay,
+            },
+            OidcProvider::Facebook => AuthBinding::FacebookSub {
+                subject: claims.subject.clone(),
+                email: claims.email,
             },
         };
 

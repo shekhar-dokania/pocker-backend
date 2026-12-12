@@ -21,11 +21,11 @@ pub const STANDARD_HOURLY_CENTI_CREDITS: CentiCredits = 100;
 /// 15-minute tick cost for a [`TableTier::Standard`] table (`0.25 Credits / tick`).
 pub const STANDARD_TICK_CENTI_CREDITS: CentiCredits = 25;
 
-/// Hourly burn rate for a [`TableTier::Pro`] table (`2.00 Credits / hour`).
-pub const PRO_HOURLY_CENTI_CREDITS: CentiCredits = 200;
+/// Hourly burn rate for a [`TableTier::Pro`] table (`1.00 Credit / hour`, flat rate).
+pub const PRO_HOURLY_CENTI_CREDITS: CentiCredits = STANDARD_HOURLY_CENTI_CREDITS;
 
-/// 15-minute tick cost for a [`TableTier::Pro`] table (`0.50 Credits / tick`).
-pub const PRO_TICK_CENTI_CREDITS: CentiCredits = 50;
+/// 15-minute tick cost for a [`TableTier::Pro`] table (`0.25 Credits / tick`, flat rate).
+pub const PRO_TICK_CENTI_CREDITS: CentiCredits = STANDARD_TICK_CENTI_CREDITS;
 
 /// Duration of a single billing tick in seconds (`15 minutes`).
 pub const BILLING_TICK_DURATION_SECS: u64 = 15 * 60;
@@ -135,13 +135,14 @@ define_id!(
 
 /// Stake-independent table hosting tier.
 ///
-/// Pricing depends strictly on the feature tier (`Standard` vs `Pro`) and active
-/// 15-minute runtime ticks—never on blind sizes, stakes, or pot amounts.
+/// All hosted tables use a single flat rate (`100` CentiCredits/hr, `25` per 15-min tick)
+/// regardless of blind sizes, stakes, or pot amounts. Both `Standard` and `Pro` variants
+/// are preserved for storage and wire compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TableTier {
-    /// Standard tier: 2–6 seats, NLH, 100 CentiCredits/hr (`25` per 15-min tick).
+    /// Standard tier: 100 CentiCredits/hr (`25` per 15-min tick).
     Standard,
-    /// Pro tier: 2–9 seats, NLH + PLO4, modifiers, 200 CentiCredits/hr (`50` per 15-min tick).
+    /// Legacy Pro tier (flat-rate compatible): 100 CentiCredits/hr (`25` per 15-min tick).
     Pro,
 }
 
@@ -179,6 +180,8 @@ pub enum ReceiptProvider {
     WebCheckout,
     /// One-time new host starter grant (`400` CentiCredits).
     StarterGrant,
+    /// Local/friend beta sandbox pack purchase receipt.
+    BetaSandbox,
 }
 
 /// Consumable Hosting Credit pack SKU definition.
@@ -208,6 +211,200 @@ impl CreditPack {
             },
         ]
     }
+}
+
+/// Rich catalog item describing a purchasable Hosting Credit pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogPack {
+    /// Canonical store/catalog product SKU.
+    pub sku: String,
+    /// Display title for the pack.
+    pub title: String,
+    /// Descriptive subtitle including estimated hosting hours.
+    pub subtitle: String,
+    /// Credits granted in [`CentiCredits`].
+    pub centi_credits: CentiCredits,
+    /// Whole Hosting Credits granted.
+    pub credits: u64,
+    /// Estimated hosting hours at the flat `1 cr/hr` rate.
+    pub estimated_hours: u64,
+    /// Formatted display price (for example `"$4.99"`).
+    pub display_price: String,
+    /// ISO 4217 currency code (for example `"USD"`).
+    pub currency: String,
+    /// Optional merchandising badge (for example `"Popular"` or `"Best Value"`).
+    pub badge: Option<String>,
+}
+
+impl CatalogPack {
+    /// Builds the rich MVP pack catalog from [`CreditPack::mvp_catalog`].
+    pub fn mvp_catalog() -> Vec<Self> {
+        CreditPack::mvp_catalog()
+            .into_iter()
+            .map(|pack| {
+                let credits = pack.centi_credits / CENTI_CREDITS_PER_CREDIT;
+                let estimated_hours = pack.centi_credits / STANDARD_HOURLY_CENTI_CREDITS;
+                let (title, display_price, badge) = match pack.sku.as_str() {
+                    "pack_starter_10" => ("Starter Pack", "$4.99", None),
+                    "pack_regular_45" => ("Regular Pack", "$14.99", Some("Popular")),
+                    "pack_club_125" => ("Club Pack", "$29.99", Some("Best Value")),
+                    _ => ("Credit Pack", "$0.00", None),
+                };
+                Self {
+                    sku: pack.sku,
+                    title: title.to_owned(),
+                    subtitle: format!("{estimated_hours} hosting hours at 1 cr/hr"),
+                    centi_credits: pack.centi_credits,
+                    credits,
+                    estimated_hours,
+                    display_price: display_price.to_owned(),
+                    currency: "USD".to_owned(),
+                    badge: badge.map(str::to_owned),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Configuration for a redeemable Hosting Credit promo/voucher code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromoCodeConfig {
+    /// Canonical promo/voucher code (uppercase `[A-Z0-9_-]`).
+    pub code: String,
+    /// Credits granted upon redemption in [`CentiCredits`].
+    pub amount_centi: CentiCredits,
+    /// Optional global redemption cap across all users (`None` = unlimited).
+    pub max_redemptions: Option<u32>,
+    /// Optional Unix expiration timestamp in seconds (`None` = never expires).
+    pub expires_at_secs: Option<u64>,
+    /// Whether the promo code is currently active.
+    pub active: bool,
+    /// Human-readable description of the voucher.
+    pub description: String,
+    /// Unix creation timestamp in seconds.
+    pub created_at_secs: u64,
+}
+
+/// Outcome returned when a user successfully redeems a promo/voucher code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromoRedeemOutcome {
+    /// Canonical redeemed promo code.
+    pub code: String,
+    /// Amount credited in [`CentiCredits`].
+    pub credited_amount: CentiCredits,
+    /// Owner's Hosting Credit balance after redemption.
+    pub new_balance: CentiCredits,
+}
+
+/// Categorized kind of a Hosting Credit ledger entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CreditLedgerKind {
+    /// One-time signup starter credit grant.
+    StarterGrant,
+    /// Consumable credit pack purchase or IAP receipt grant.
+    PackPurchase,
+    /// Promo/voucher code redemption.
+    PromoRedemption,
+    /// 15-minute table runtime tick deduction.
+    TableTick,
+    /// IAP refund or chargeback credit reversal.
+    RefundReversal,
+    /// Uncategorized ledger adjustment.
+    Other,
+}
+
+impl CreditLedgerKind {
+    /// Returns the canonical wire string for this ledger kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StarterGrant => "starter_grant",
+            Self::PackPurchase => "pack_purchase",
+            Self::PromoRedemption => "promo_redemption",
+            Self::TableTick => "table_tick",
+            Self::RefundReversal => "refund_reversal",
+            Self::Other => "other",
+        }
+    }
+
+    /// Derives [`CreditLedgerKind`] deterministically from an entry `idempotency_key` prefix.
+    pub fn from_idempotency_key(idempotency_key: &str) -> Self {
+        if idempotency_key.starts_with("starter:") {
+            Self::StarterGrant
+        } else if idempotency_key.starts_with("receipt:") {
+            Self::PackPurchase
+        } else if idempotency_key.starts_with("promo:") {
+            Self::PromoRedemption
+        } else if idempotency_key.starts_with("tick:") {
+            Self::TableTick
+        } else if idempotency_key.starts_with("reversal:") {
+            Self::RefundReversal
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Filter applied when querying Hosting Credit transaction history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CreditLedgerFilter {
+    /// Include all ledger entries.
+    #[default]
+    All,
+    /// Include only positive credit additions (`delta_centi > 0`).
+    CreditsOnly,
+    /// Include only negative charges (`delta_centi < 0`).
+    ChargesOnly,
+    /// Include only entries matching a specific [`CreditLedgerKind`].
+    Kind(CreditLedgerKind),
+}
+
+/// Single entry in an Owner's Hosting Credit transaction ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditLedgerEntry {
+    /// Monotonic ledger entry identifier.
+    pub entry_id: u64,
+    /// Wallet Owner identifier.
+    pub owner_id: UserId,
+    /// Signed change in [`CentiCredits`] (`> 0` for credits, `< 0` for charges).
+    pub delta_centi: i64,
+    /// Wallet balance in [`CentiCredits`] immediately after this entry.
+    pub balance_after_centi: CentiCredits,
+    /// Categorized ledger entry kind.
+    pub kind: CreditLedgerKind,
+    /// Human-readable description of the transaction.
+    pub reason: String,
+    /// Associated table identifier for table tick charges, if applicable.
+    pub table_id: Option<String>,
+    /// Unix timestamp in seconds when the entry was recorded.
+    pub created_at_secs: u64,
+}
+
+/// Paginated query for an Owner's Hosting Credit transaction history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditHistoryQuery {
+    /// Wallet Owner identifier.
+    pub owner_id: UserId,
+    /// Maximum number of entries to return.
+    pub limit: usize,
+    /// Optional cursor returning entries with `entry_id < before_entry_id`.
+    pub before_entry_id: Option<u64>,
+    /// Entry filter predicate.
+    pub filter: CreditLedgerFilter,
+}
+
+/// Paginated response of an Owner's Hosting Credit transaction history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditHistoryPage {
+    /// Wallet Owner identifier.
+    pub owner_id: UserId,
+    /// Current wallet balance in [`CentiCredits`].
+    pub balance: CentiCredits,
+    /// Ledger entries ordered newest-first (`entry_id` descending).
+    pub entries: Vec<CreditLedgerEntry>,
+    /// Cursor to pass as `before_entry_id` for the next page, if `has_more` is `true`.
+    pub next_cursor: Option<u64>,
+    /// Whether additional older entries match the query.
+    pub has_more: bool,
 }
 
 /// Unverified store/web purchase payload submitted for verification.
@@ -253,6 +450,54 @@ pub struct ReceiptGrantOutcome {
     pub credited_amount: CentiCredits,
     /// `true` when `(provider, external_tx_id)` had already been granted previously.
     pub already_processed: bool,
+}
+
+/// Request to atomically revoke a previously granted IAP receipt (e.g. Apple/Google refund or chargeback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeReceiptRequest {
+    /// Store provider (`ReceiptProvider::AppleIap` or `ReceiptProvider::GooglePlay`).
+    pub provider: ReceiptProvider,
+    /// Primary external tx ID if known (`transactionId` for Apple, `orderId` for Google if available).
+    pub external_tx_id: Option<String>,
+    /// Optional SHA-256 hex digest of `RawReceipt::payload_token` (used to match Google Play RTDN `purchaseToken`).
+    pub token_hash: Option<String>,
+    /// Human-readable reason recorded on the negative reversal ledger entry.
+    pub reason: String,
+    /// Unix timestamp in seconds when the revocation occurred.
+    pub revoked_at_secs: u64,
+}
+
+/// Outcome of [`BillingPort::revoke_receipt`](crate::BillingPort::revoke_receipt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevokeReceiptOutcome {
+    /// Receipt was transitioned from `Granted` to `Revoked`, wallet deducted, and reversal ledger recorded.
+    Revoked {
+        /// Wallet owner whose credits were reversed.
+        owner_id: UserId,
+        /// Canonical external transaction ID of the revoked receipt.
+        external_tx_id: String,
+        /// Full original receipt amount reversed in [`CentiCredits`].
+        reversed_centi: CentiCredits,
+        /// Actual credits deducted from wallet (`min(old_balance, reversed_centi)`).
+        deducted_centi: CentiCredits,
+        /// Owner's balance after revocation (`>= 0`).
+        new_balance: CentiCredits,
+        /// Whether the wallet is delinquent after revocation (`true` if credits were already consumed).
+        delinquent: bool,
+    },
+    /// Receipt had already been revoked previously (idempotent replay).
+    AlreadyRevoked {
+        /// Wallet owner.
+        owner_id: UserId,
+        /// Canonical external transaction ID of the receipt.
+        external_tx_id: String,
+        /// Owner's current balance.
+        current_balance: CentiCredits,
+        /// Owner's current delinquency status.
+        delinquent: bool,
+    },
+    /// No matching receipt was found for `(provider, external_tx_id / token_hash)`.
+    NotFound,
 }
 
 /// Spend cap configuration for a Club Manager drawing from an Owner's wallet.
@@ -523,6 +768,8 @@ pub struct OwnerWalletSnapshot {
     pub balance: CentiCredits,
     /// Whether the one-time `400` CentiCredit starter grant has been claimed.
     pub starter_grant_claimed: bool,
+    /// Whether a refund/chargeback reversal left the wallet delinquent (blocking launch/resume).
+    pub delinquent: bool,
     /// Identifiers of tables currently in [`TableBillingStatus::Active`].
     pub active_tables: Vec<TableId>,
 }
@@ -601,6 +848,35 @@ pub enum BillingError {
         /// Allowed grace window in milliseconds.
         grace_window_ms: u64,
     },
+    /// Referenced promo/voucher code does not exist.
+    PromoCodeNotFound {
+        /// Requested promo code.
+        code: String,
+    },
+    /// Promo/voucher code is malformed or inactive.
+    PromoCodeInvalid {
+        /// Requested promo code.
+        code: String,
+        /// Validation or status reason.
+        reason: String,
+    },
+    /// Promo/voucher code has passed its expiration timestamp.
+    PromoCodeExpired {
+        /// Expired promo code.
+        code: String,
+    },
+    /// Promo/voucher code has reached its global redemption limit.
+    PromoCodeExhausted {
+        /// Exhausted promo code.
+        code: String,
+    },
+    /// User has already redeemed this promo/voucher code.
+    PromoAlreadyRedeemed {
+        /// Promo code already claimed.
+        code: String,
+        /// Owner identifier that already claimed the code.
+        owner_id: UserId,
+    },
     /// Unexpected internal synchronization or backend error.
     InternalError {
         /// Diagnostic description.
@@ -658,6 +934,15 @@ impl fmt::Display for BillingError {
                 f,
                 "grace window expired for table {table_id}: elapsed {elapsed_ms}ms > {grace_window_ms}ms"
             ),
+            Self::PromoCodeNotFound { code } => write!(f, "promo code not found: {code}"),
+            Self::PromoCodeInvalid { code, reason } => {
+                write!(f, "invalid promo code {code}: {reason}")
+            }
+            Self::PromoCodeExpired { code } => write!(f, "promo code expired: {code}"),
+            Self::PromoCodeExhausted { code } => write!(f, "promo code exhausted: {code}"),
+            Self::PromoAlreadyRedeemed { code, owner_id } => {
+                write!(f, "promo code {code} already redeemed by {owner_id}")
+            }
             Self::InternalError { reason } => write!(f, "internal billing error: {reason}"),
         }
     }

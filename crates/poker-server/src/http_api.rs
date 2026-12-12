@@ -6,12 +6,13 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::header::HeaderName;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -20,18 +21,24 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use metrics_exporter_prometheus::PrometheusHandle;
 use poker_auth::{
-    AuthError, ClubId as AuthClubId, OidcProvider, OidcVerifierPort, Timestamp,
-    UserId as AuthUserId,
+    AuthError, ClubId as AuthClubId, OAuthCodeExchangeRequest, OidcProvider, SocialAuthVerifierPort,
+    Timestamp, UserId as AuthUserId,
 };
 use poker_billing::{
-    BillingError, RawReceipt, ReceiptProvider, TableTier, UserId as BillingUserId,
+    BillingError, CatalogPack, CreditHistoryQuery, CreditLedgerFilter, CreditLedgerKind,
+    CreditPack, PromoCodeConfig, RawReceipt, ReceiptProvider, RevokeReceiptOutcome,
+    RevokeReceiptRequest, TableTier, UserId as BillingUserId, BILLING_TICK_DURATION_SECS,
+    STANDARD_HOURLY_CENTI_CREDITS, STANDARD_TICK_CENTI_CREDITS, STARTER_GRANT_CENTI_CREDITS,
 };
 use poker_clubs::{ClubError, FloorPermission};
 use poker_core::{
     BombPotRule, ClubId, EngineCommand, GrantId, HandId, StraddleKind, TableConfig, UserId, Variant,
 };
 use poker_history::{HistoryError, ShareOptions};
-use poker_infra::{JwksOidcVerifier, OidcVerifierConfig, RedisLeaseCoordinator};
+use poker_infra::{
+    GoogleRtdnEvent, JwksOidcVerifier, ProductionReceiptVerifier, RedisLeaseCoordinator,
+    WebhookVerifyError,
+};
 use poker_ledger::{LedgerActor, LedgerRole};
 use poker_pg::{PersistedTableRecord, PgAuthRepo, PgClubRepo, PgLedgerRepo, PgTableRepo};
 use poker_proto::{ClientEnvelope, ClientPayload, ProtoMessage};
@@ -72,6 +79,10 @@ pub struct ProductionExtras {
     pub readiness_probe: Option<ReadinessProbe>,
     /// Shared Redis lease coordinator used for `Fly-Replay` cross-machine table routing.
     pub redis_leases: Option<Arc<RedisLeaseCoordinator>>,
+    /// Production IAP receipt and signed Apple/Google webhook verifier.
+    pub receipt_verifier: Option<Arc<ProductionReceiptVerifier>>,
+    /// Shared social auth (Google, Apple, Facebook JWKS/OAuth2/Graph) verifier.
+    pub social_verifier: Option<Arc<dyn SocialAuthVerifierPort>>,
 }
 
 #[derive(Clone)]
@@ -85,8 +96,14 @@ struct ApiState {
     pg_ledger: Option<Arc<PgLedgerRepo>>,
     readiness_probe: Option<ReadinessProbe>,
     redis_leases: Option<Arc<RedisLeaseCoordinator>>,
+    receipt_verifier: Arc<ProductionReceiptVerifier>,
+    social_verifier: Arc<dyn SocialAuthVerifierPort>,
     rate_limiter: Arc<IpRateLimiter>,
+    redeem_limiter: Arc<RedeemRateLimiter>,
 }
+
+#[derive(Clone, Copy)]
+struct ClientIp(std::net::IpAddr);
 
 struct IpRateLimiter {
     limit_per_min: u32,
@@ -105,6 +122,18 @@ impl IpRateLimiter {
         let now = Instant::now();
         let window = Duration::from_secs(60);
         let mut guard = self.buckets.lock().expect("rate limiter mutex poisoned");
+        if guard.len() > 4096 {
+            guard.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) >= window {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+        }
         let q = guard.entry(ip).or_default();
         while let Some(&front) = q.front() {
             if now.duration_since(front) >= window {
@@ -117,6 +146,73 @@ impl IpRateLimiter {
             return false;
         }
         q.push_back(now);
+        true
+    }
+}
+
+struct RedeemRateLimiter {
+    limit_per_min: u32,
+    owner_buckets: Mutex<HashMap<u64, VecDeque<Instant>>>,
+    ip_buckets: Mutex<HashMap<std::net::IpAddr, VecDeque<Instant>>>,
+}
+
+impl RedeemRateLimiter {
+    fn new(limit_per_min: u32) -> Self {
+        Self {
+            limit_per_min: limit_per_min.max(1),
+            owner_buckets: Mutex::new(HashMap::new()),
+            ip_buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn prune_queue(q: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn allow(&self, owner_id: u64, ip: std::net::IpAddr) -> bool {
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut owners = self
+            .owner_buckets
+            .lock()
+            .expect("redeem owner limiter mutex poisoned");
+        let mut ips = self
+            .ip_buckets
+            .lock()
+            .expect("redeem ip limiter mutex poisoned");
+
+        if owners.len() > 4096 {
+            owners.retain(|_, q| {
+                Self::prune_queue(q, now, window);
+                !q.is_empty()
+            });
+        }
+        if ips.len() > 4096 {
+            ips.retain(|_, q| {
+                Self::prune_queue(q, now, window);
+                !q.is_empty()
+            });
+        }
+
+        let owner_q = owners.entry(owner_id).or_default();
+        Self::prune_queue(owner_q, now, window);
+        let ip_q = ips.entry(ip).or_default();
+        Self::prune_queue(ip_q, now, window);
+
+        if owner_q.len() >= self.limit_per_min as usize
+            || ip_q.len() >= self.limit_per_min as usize
+        {
+            return false;
+        }
+
+        owner_q.push_back(now);
+        ip_q.push_back(now);
         true
     }
 }
@@ -167,14 +263,29 @@ impl From<AuthError> for ApiError {
             ),
             AuthError::Unauthenticated(_)
             | AuthError::InvalidToken(_)
-            | AuthError::TokenExpired
-            | AuthError::InvalidRefreshToken
-            | AuthError::RefreshTokenReused => {
+            | AuthError::TokenExpired => {
                 Self::new(StatusCode::UNAUTHORIZED, "unauthorized", format!("{err:?}"))
             }
-            AuthError::AccountSuspended { .. } => {
-                Self::new(StatusCode::FORBIDDEN, "forbidden", format!("{err:?}"))
-            }
+            AuthError::InvalidRefreshToken => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_refresh_token",
+                format!("{err:?}"),
+            ),
+            AuthError::RefreshTokenReused => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "refresh_token_reused",
+                format!("{err:?}"),
+            ),
+            AuthError::InvalidOidcToken(_) => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_oidc_token",
+                format!("{err:?}"),
+            ),
+            AuthError::AccountSuspended { .. } => Self::new(
+                StatusCode::FORBIDDEN,
+                "account_suspended",
+                format!("{err:?}"),
+            ),
             AuthError::OtpRateLimited { retry_after_secs }
             | AuthError::OtpLockedOut { retry_after_secs } => Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -256,21 +367,35 @@ impl From<HistoryError> for ApiError {
 impl From<BillingError> for ApiError {
     fn from(err: BillingError) -> Self {
         match err {
-            BillingError::InvalidReceipt { .. } => Self::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_receipt",
-                format!("{err:?}"),
-            ),
+            BillingError::ReceiptConflict { .. } => {
+                Self::new(StatusCode::CONFLICT, "receipt_conflict", err.to_string())
+            }
+            BillingError::InvalidReceipt { .. } => {
+                Self::new(StatusCode::BAD_REQUEST, "invalid_receipt", err.to_string())
+            }
+            BillingError::InvalidInput { .. } => {
+                Self::new(StatusCode::BAD_REQUEST, "invalid_input", err.to_string())
+            }
             BillingError::InsufficientCredits { .. } => Self::new(
                 StatusCode::PAYMENT_REQUIRED,
                 "insufficient_credits",
-                format!("{err:?}"),
+                err.to_string(),
             ),
-            other => Self::new(
-                StatusCode::BAD_REQUEST,
-                "billing_error",
-                format!("{other:?}"),
+            BillingError::PromoCodeNotFound { .. } => {
+                Self::new(StatusCode::NOT_FOUND, "promo_not_found", err.to_string())
+            }
+            BillingError::PromoCodeInvalid { .. } | BillingError::PromoCodeExpired { .. } => {
+                Self::new(StatusCode::BAD_REQUEST, "invalid_promo_code", err.to_string())
+            }
+            BillingError::PromoAlreadyRedeemed { .. } => Self::new(
+                StatusCode::CONFLICT,
+                "promo_already_redeemed",
+                err.to_string(),
             ),
+            BillingError::PromoCodeExhausted { .. } => {
+                Self::new(StatusCode::CONFLICT, "promo_exhausted", err.to_string())
+            }
+            other => Self::new(StatusCode::BAD_REQUEST, "billing_error", other.to_string()),
         }
     }
 }
@@ -283,6 +408,15 @@ pub fn build_router(
 ) -> Router {
     let prometheus = extras.prometheus.unwrap_or_else(telemetry::init_prometheus);
     let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit_rpm));
+    let redeem_limiter = Arc::new(RedeemRateLimiter::new(config.redeem_rate_limit_rpm));
+    let receipt_verifier = extras.receipt_verifier.unwrap_or_else(|| {
+        Arc::new(ProductionReceiptVerifier::new(
+            config.receipt_verifier_config(),
+        ))
+    });
+    let social_verifier = extras
+        .social_verifier
+        .unwrap_or_else(|| Arc::new(JwksOidcVerifier::new(config.oidc_verifier_config())));
     let cors = build_cors_layer(&config.cors_allowed_origins);
 
     let state = ApiState {
@@ -295,7 +429,10 @@ pub fn build_router(
         pg_ledger: extras.pg_ledger,
         readiness_probe: extras.readiness_probe,
         redis_leases: extras.redis_leases,
+        receipt_verifier,
+        social_verifier,
         rate_limiter,
+        redeem_limiter,
     };
 
     Router::new()
@@ -329,8 +466,23 @@ pub fn build_router(
             "/v1/clubs/{club_id}/ledger/tables",
             get(list_club_cycle_tables_handler),
         )
+        .route("/v1/auth/providers", get(auth_providers_handler))
         .route("/v1/auth/google", post(google_auth_handler))
+        .route("/v1/auth/google/callback", get(google_callback_get_handler))
+        .route("/v1/auth/apple", post(apple_auth_handler))
+        .route(
+            "/v1/auth/apple/callback",
+            get(apple_callback_get_handler).post(apple_callback_post_handler),
+        )
+        .route("/v1/auth/apple/revocation", post(apple_revocation_handler))
+        .route("/v1/auth/facebook", post(facebook_auth_handler))
+        .route(
+            "/v1/auth/facebook/callback",
+            get(facebook_callback_get_handler),
+        )
         .route("/v1/auth/dev", post(dev_auth_handler))
+        .route("/v1/auth/refresh", post(refresh_auth_handler))
+        .route("/v1/auth/logout", post(logout_auth_handler))
         .route("/v1/auth/age/confirm", post(confirm_age_handler))
         .route("/v1/users/me", get(get_my_profile_handler))
         .route("/v1/users/me/avatar", put(update_my_avatar_handler))
@@ -390,6 +542,12 @@ pub fn build_router(
         .route("/v1/hands/{hand_id}/share", post(create_share_link_handler))
         .route("/v1/billing/wallet", get(get_wallet_handler))
         .route("/v1/billing/runway", get(get_runway_handler))
+        .route("/v1/billing/catalog", get(get_billing_catalog_handler))
+        .route("/v1/billing/redeem", post(redeem_promo_handler))
+        .route("/v1/billing/purchase", post(purchase_credits_handler))
+        .route("/v1/billing/receipts", post(submit_receipt_handler))
+        .route("/v1/billing/history", get(get_billing_history_handler))
+        .route("/v1/billing/promo-codes", post(create_promo_code_handler))
         .route("/v1/webhooks/apple", post(apple_webhook_handler))
         .route("/v1/webhooks/google", post(google_webhook_handler))
         .layer(middleware::from_fn_with_state(
@@ -404,7 +562,11 @@ pub fn build_router(
 fn build_cors_layer(origins: &[String]) -> CorsLayer {
     let base = CorsLayer::new()
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-admin-secret"),
+        ]);
 
     if origins.is_empty() || origins.iter().any(|o| o == "*") {
         base.allow_origin(Any)
@@ -419,7 +581,7 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
 
 async fn rate_limit_middleware(
     State(state): State<ApiState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
@@ -428,6 +590,7 @@ async fn rate_limit_middleware(
     }
 
     let ip = extract_client_ip(&req, state.config.tls_mode);
+    req.extensions_mut().insert(ClientIp(ip));
 
     if !state.rate_limiter.allow(ip) {
         return ApiError::new(
@@ -1128,9 +1291,208 @@ async fn list_club_cycle_tables_handler(
     })))
 }
 
+#[derive(Serialize)]
+struct GoogleProviderCapabilities {
+    enabled: bool,
+    client_id: Option<String>,
+    ios_client_id: Option<String>,
+    android_client_id: Option<String>,
+    redirect_uri: Option<String>,
+    scopes: [&'static str; 3],
+}
+
+#[derive(Serialize)]
+struct AppleProviderCapabilities {
+    enabled: bool,
+    service_id: Option<String>,
+    bundle_id: Option<String>,
+    redirect_uri: Option<String>,
+    scopes: [&'static str; 2],
+}
+
+#[derive(Serialize)]
+struct FacebookProviderCapabilities {
+    enabled: bool,
+    app_id: Option<String>,
+    redirect_uri: String,
+    oauth_supported: bool,
+    limited_login_supported: bool,
+    scopes: [&'static str; 2],
+}
+
+#[derive(Serialize)]
+struct AuthProvidersResponse {
+    dev_login_enabled: bool,
+    google: GoogleProviderCapabilities,
+    apple: AppleProviderCapabilities,
+    facebook: FacebookProviderCapabilities,
+}
+
+async fn auth_providers_handler(State(state): State<ApiState>) -> impl IntoResponse {
+    let cfg = &state.config;
+    let google_enabled = !cfg.effective_google_client_ids().is_empty();
+    let apple_enabled = !cfg.effective_apple_client_ids().is_empty();
+    let fb_enabled = cfg
+        .facebook_app_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    Json(AuthProvidersResponse {
+        dev_login_enabled: cfg.allow_dev_login,
+        google: GoogleProviderCapabilities {
+            enabled: google_enabled,
+            client_id: cfg.primary_google_web_client_id(),
+            ios_client_id: cfg.google_ios_client_id.clone(),
+            android_client_id: cfg.google_android_client_id.clone(),
+            redirect_uri: cfg.effective_google_redirect_uri(),
+            scopes: ["openid", "email", "profile"],
+        },
+        apple: AppleProviderCapabilities {
+            enabled: apple_enabled,
+            service_id: cfg.apple_services_id.clone(),
+            bundle_id: cfg.apple_bundle_id.clone(),
+            redirect_uri: cfg.effective_apple_redirect_uri(),
+            scopes: ["name", "email"],
+        },
+        facebook: FacebookProviderCapabilities {
+            enabled: fb_enabled,
+            app_id: cfg.facebook_app_id.clone(),
+            redirect_uri: cfg.effective_facebook_redirect_uri(),
+            oauth_supported: cfg.facebook_oauth_supported(),
+            limited_login_supported: fb_enabled,
+            scopes: ["public_profile", "email"],
+        },
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AuthResponse {
+    access_token: String,
+    expires_at_secs: u64,
+    refresh_token: String,
+    refresh_expires_at_secs: u64,
+    session_id: String,
+    user_id: u64,
+    display_name: String,
+    age_verified_18_plus: bool,
+    is_new_user: bool,
+    avatar_id: Option<String>,
+    provider: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_login_session(
+    state: &ApiState,
+    pg_auth: &PgAuthRepo,
+    provider: &str,
+    subject: &str,
+    initial_display_name: &str,
+    email: Option<&str>,
+    email_verified: bool,
+    is_private_relay: bool,
+    auto_confirm_18_plus: bool,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let now = now_secs();
+    let (user_id, is_new_user) = pg_auth
+        .upsert_social_binding(
+            provider,
+            subject,
+            initial_display_name,
+            email,
+            email_verified,
+            is_private_relay,
+            Timestamp::from_secs(now),
+        )
+        .await?;
+
+    let mut profile = pg_auth.get_user_auth_profile(user_id).await?;
+    if profile.globally_suspended {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "account_suspended",
+            "account globally suspended",
+        ));
+    }
+
+    if auto_confirm_18_plus && !profile.age_verified_18_plus {
+        pg_auth
+            .confirm_age_18_plus(user_id, Timestamp::from_secs(now))
+            .await?;
+        profile.age_verified_18_plus = true;
+    }
+
+    let _ = state
+        .handle
+        .services()
+        .billing
+        .grant_starter_credits(BillingUserId::from(user_id.0.to_string()), now)
+        .await;
+
+    if let Some(ref av) = profile.avatar_id {
+        if !av.is_empty() {
+            if let Ok(mut map) = state.handle.services().avatars.write() {
+                map.insert(UserId(user_id.0), av.clone());
+            }
+        }
+    }
+
+    let tokens = pg_auth
+        .issue_session_tokens(
+            user_id,
+            profile.age_verified_18_plus,
+            provider,
+            Timestamp::from_secs(now),
+        )
+        .await?;
+
+    Ok(Json(AuthResponse {
+        access_token: tokens.access_token,
+        expires_at_secs: tokens.expires_at.as_secs(),
+        refresh_token: tokens.refresh_token,
+        refresh_expires_at_secs: tokens.refresh_expires_at.as_secs(),
+        session_id: tokens.session_id,
+        user_id: user_id.0,
+        display_name: profile.display_name,
+        age_verified_18_plus: profile.age_verified_18_plus,
+        is_new_user,
+        avatar_id: profile.avatar_id,
+        provider: provider.to_owned(),
+    }))
+}
+
+fn resolve_display_name(
+    candidates: &[Option<&str>],
+    email: Option<&str>,
+) -> String {
+    for c in candidates {
+        if let Some(trimmed) = c.map(str::trim).filter(|s| !s.is_empty()) {
+            return trimmed.chars().take(32).collect();
+        }
+    }
+    if let Some(prefix) = email
+        .and_then(|e| e.split('@').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return prefix.chars().take(32).collect();
+    }
+    "Player".to_owned()
+}
+
 #[derive(Deserialize)]
 struct GoogleAuthRequest {
-    id_token: String,
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    code_verifier: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
     #[serde(default)]
     display_name: Option<String>,
 }
@@ -1146,64 +1508,463 @@ async fn google_auth_handler(
             "PostgreSQL auth repository not configured",
         )
     })?;
-    let google_client_id = std::env::var("POKER_GOOGLE_CLIENT_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let verifier = JwksOidcVerifier::new(OidcVerifierConfig {
-        google_client_id,
-        ..OidcVerifierConfig::default()
-    });
-    let oidc = verifier
-        .verify_id_token(OidcProvider::Google, body.id_token.trim())
-        .await?;
 
-    let chosen_name = body
-        .display_name
+    let id_token = body.id_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let code = body.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let oidc = if let Some(tok) = id_token {
+        state
+            .social_verifier
+            .verify_oidc_id_token(OidcProvider::Google, tok, body.nonce.as_deref())
+            .await?
+    } else if let Some(auth_code) = code {
+        state
+            .social_verifier
+            .exchange_oauth_code(
+                OidcProvider::Google,
+                OAuthCodeExchangeRequest {
+                    code: auth_code,
+                    code_verifier: body.code_verifier.as_deref(),
+                    redirect_uri: body.redirect_uri.as_deref(),
+                    client_id: body.client_id.as_deref(),
+                    nonce: body.nonce.as_deref(),
+                },
+            )
+            .await?
+    } else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "id_token or code is required",
+        ));
+    };
+
+    let chosen_name = resolve_display_name(
+        &[body.display_name.as_deref(), oidc.display_name.as_deref()],
+        oidc.email.as_deref(),
+    );
+
+    complete_login_session(
+        &state,
+        pg_auth,
+        "google",
+        &oidc.subject,
+        &chosen_name,
+        oidc.email.as_deref(),
+        oidc.email_verified,
+        false,
+        false,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct AppleAuthRequest {
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default, alias = "code")]
+    authorization_code: Option<String>,
+    #[serde(default)]
+    code_verifier: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    full_name: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+async fn apple_auth_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<AppleAuthRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pg_auth = state.pg_auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL auth repository not configured",
+        )
+    })?;
+
+    let id_token = body.id_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let auth_code = body
+        .authorization_code
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(oidc.display_name.as_deref())
-        .or(oidc.email.as_deref())
-        .unwrap_or("Player")
-        .to_owned();
+        .filter(|s| !s.is_empty());
 
-    let now = now_secs();
-    let (user_id, is_new_user) = pg_auth
-        .upsert_user_binding(
-            "google",
-            &oidc.subject,
-            &chosen_name,
-            None,
-            None,
-            Timestamp::from_secs(now),
+    let oidc = if let Some(tok) = id_token {
+        state
+            .social_verifier
+            .verify_oidc_id_token(OidcProvider::Apple, tok, body.nonce.as_deref())
+            .await?
+    } else if let Some(code) = auth_code {
+        state
+            .social_verifier
+            .exchange_oauth_code(
+                OidcProvider::Apple,
+                OAuthCodeExchangeRequest {
+                    code,
+                    code_verifier: body.code_verifier.as_deref(),
+                    redirect_uri: body.redirect_uri.as_deref(),
+                    client_id: body.client_id.as_deref(),
+                    nonce: body.nonce.as_deref(),
+                },
+            )
+            .await?
+    } else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "id_token or authorization_code is required",
+        ));
+    };
+
+    let chosen_name = resolve_display_name(
+        &[
+            body.full_name.as_deref(),
+            body.display_name.as_deref(),
+            oidc.display_name.as_deref(),
+        ],
+        oidc.email.as_deref(),
+    );
+
+    complete_login_session(
+        &state,
+        pg_auth,
+        "apple",
+        &oidc.subject,
+        &chosen_name,
+        oidc.email.as_deref(),
+        oidc.email_verified,
+        oidc.is_private_relay,
+        false,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct FacebookAuthRequest {
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    code_verifier: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+async fn facebook_auth_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<FacebookAuthRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pg_auth = state.pg_auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL auth repository not configured",
+        )
+    })?;
+
+    let id_token = body.id_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let code = body.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let access_token = body
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let oidc = if let Some(tok) = id_token {
+        state
+            .social_verifier
+            .verify_oidc_id_token(OidcProvider::Facebook, tok, body.nonce.as_deref())
+            .await?
+    } else if let Some(auth_code) = code {
+        if !state.config.facebook_oauth_supported() {
+            return Err(ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "facebook_oauth_not_configured",
+                "Facebook OAuth2 requires POKER_FACEBOOK_APP_ID and POKER_FACEBOOK_APP_SECRET",
+            ));
+        }
+        state
+            .social_verifier
+            .exchange_oauth_code(
+                OidcProvider::Facebook,
+                OAuthCodeExchangeRequest {
+                    code: auth_code,
+                    code_verifier: body.code_verifier.as_deref(),
+                    redirect_uri: body.redirect_uri.as_deref(),
+                    client_id: None,
+                    nonce: body.nonce.as_deref(),
+                },
+            )
+            .await?
+    } else if let Some(fb_tok) = access_token {
+        if !state.config.facebook_oauth_supported() {
+            return Err(ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "facebook_oauth_not_configured",
+                "Facebook Graph API verification requires POKER_FACEBOOK_APP_ID and POKER_FACEBOOK_APP_SECRET",
+            ));
+        }
+        state
+            .social_verifier
+            .verify_facebook_access_token(fb_tok)
+            .await?
+    } else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "id_token, code, or access_token is required",
+        ));
+    };
+
+    let chosen_name = resolve_display_name(
+        &[body.display_name.as_deref(), oidc.display_name.as_deref()],
+        oidc.email.as_deref(),
+    );
+
+    complete_login_session(
+        &state,
+        pg_auth,
+        "facebook",
+        &oidc.subject,
+        &chosen_name,
+        oidc.email.as_deref(),
+        oidc.email_verified,
+        false,
+        false,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct RefreshAuthRequest {
+    refresh_token: String,
+}
+
+async fn refresh_auth_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<RefreshAuthRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pg_auth = state.pg_auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL auth repository not configured",
+        )
+    })?;
+    let outcome = pg_auth
+        .refresh_session(&body.refresh_token, Timestamp::from_secs(now_secs()))
+        .await?;
+
+    Ok(Json(AuthResponse {
+        access_token: outcome.tokens.access_token,
+        expires_at_secs: outcome.tokens.expires_at.as_secs(),
+        refresh_token: outcome.tokens.refresh_token,
+        refresh_expires_at_secs: outcome.tokens.refresh_expires_at.as_secs(),
+        session_id: outcome.tokens.session_id,
+        user_id: outcome.user_id.0,
+        display_name: outcome.display_name,
+        age_verified_18_plus: outcome.age_verified_18_plus,
+        is_new_user: false,
+        avatar_id: outcome.avatar_id,
+        provider: outcome.provider.unwrap_or_else(|| "session".to_owned()),
+    }))
+}
+
+#[derive(Deserialize)]
+struct LogoutAuthRequest {
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    all_sessions: bool,
+}
+
+async fn logout_auth_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<LogoutAuthRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pg_auth = state.pg_auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL auth repository not configured",
+        )
+    })?;
+
+    let has_refresh = body
+        .refresh_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let bearer_res = authenticate_bearer(&headers, &state).await;
+    let bearer_claims = if body.all_sessions || !has_refresh {
+        Some(bearer_res?)
+    } else {
+        bearer_res.ok()
+    };
+
+    let revoked_sessions = pg_auth
+        .logout_session(
+            bearer_claims.as_ref(),
+            body.refresh_token.as_deref(),
+            body.all_sessions,
+            Timestamp::from_secs(now_secs()),
         )
         .await?;
 
-    let _ = state
-        .handle
-        .services()
-        .billing
-        .grant_starter_credits(BillingUserId::from(user_id.0.to_string()), now)
-        .await;
+    Ok(Json(serde_json::json!({
+        "logged_out": true,
+        "revoked_sessions": revoked_sessions,
+    })))
+}
 
-    let (display_name, age_verified, avatar_id) = pg_auth.get_user_profile_with_avatar(user_id).await?;
-    if let Some(ref av) = avatar_id {
-        if !av.is_empty() {
-            if let Ok(mut map) = state.handle.services().avatars.write() {
-                map.insert(UserId(user_id.0), av.clone());
-            }
-        }
-    }
-    let access_token = pg_auth.issue_access_token(user_id, age_verified)?;
+#[derive(Deserialize)]
+struct AppleRevocationPayload {
+    payload: String,
+}
+
+async fn apple_revocation_handler(
+    State(state): State<ApiState>,
+    Json(body): Json<AppleRevocationPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pg_auth = state.pg_auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL auth repository not configured",
+        )
+    })?;
+    let event = state
+        .social_verifier
+        .verify_apple_revocation_jws(&body.payload)
+        .await?;
+    let user_id = pg_auth
+        .handle_apple_revocation(&event, Timestamp::from_secs(now_secs()))
+        .await?;
 
     Ok(Json(serde_json::json!({
-        "access_token": access_token,
-        "user_id": user_id.0,
-        "display_name": display_name,
-        "age_verified_18_plus": age_verified,
-        "is_new_user": is_new_user,
-        "avatar_id": avatar_id,
+        "status": "ok",
+        "user_id": user_id.map(|u| u.0),
     })))
+}
+
+const ALLOWED_OAUTH_CALLBACK_KEYS: &[&str] = &[
+    "code",
+    "id_token",
+    "state",
+    "user",
+    "scope",
+    "error",
+    "error_description",
+    "error_reason",
+];
+
+fn build_oauth_relay_redirect(provider: &str, pairs: Vec<(String, String)>) -> Response {
+    let mut query_parts = Vec::new();
+    for (k, v) in pairs {
+        if ALLOWED_OAUTH_CALLBACK_KEYS.contains(&k.as_str()) {
+            query_parts.push(format!("{}={}", percent_encode_oauth(&k), percent_encode_oauth(&v)));
+        }
+    }
+    let location = if query_parts.is_empty() {
+        format!("clubpoker://auth/{provider}")
+    } else {
+        format!("clubpoker://auth/{provider}?{}", query_parts.join("&"))
+    };
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&location) {
+        resp_headers.insert(header::LOCATION, val);
+    }
+    (StatusCode::SEE_OTHER, resp_headers, "").into_response()
+}
+
+fn percent_encode_oauth(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn parse_urlencoded_pairs(raw: &str) -> Vec<(String, String)> {
+    raw.split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode_oauth(k), percent_decode_oauth(v))
+        })
+        .collect()
+}
+
+fn percent_decode_oauth(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+async fn google_callback_get_handler(
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> impl IntoResponse {
+    build_oauth_relay_redirect("google", pairs)
+}
+
+async fn apple_callback_get_handler(
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> impl IntoResponse {
+    build_oauth_relay_redirect("apple", pairs)
+}
+
+async fn apple_callback_post_handler(body: Bytes) -> impl IntoResponse {
+    let raw = String::from_utf8_lossy(&body);
+    let pairs = parse_urlencoded_pairs(&raw);
+    build_oauth_relay_redirect("apple", pairs)
+}
+
+async fn facebook_callback_get_handler(
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> impl IntoResponse {
+    build_oauth_relay_redirect("facebook", pairs)
 }
 
 #[derive(Deserialize)]
@@ -1215,10 +1976,7 @@ async fn dev_auth_handler(
     State(state): State<ApiState>,
     Json(body): Json<DevAuthRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let allow_dev = std::env::var("POKER_ALLOW_DEV_LOGIN")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    if !allow_dev {
+    if !state.config.allow_dev_login {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "dev_login_disabled",
@@ -1241,37 +1999,18 @@ async fn dev_auth_handler(
         ));
     }
     let subject = format!("dev:{}", name.to_ascii_lowercase());
-    let now = now_secs();
-    let (user_id, is_new_user) = pg_auth
-        .upsert_user_binding("dev", &subject, name, None, None, Timestamp::from_secs(now))
-        .await?;
-    pg_auth
-        .confirm_age_18_plus(user_id, Timestamp::from_secs(now))
-        .await?;
-    let _ = state
-        .handle
-        .services()
-        .billing
-        .grant_starter_credits(BillingUserId::from(user_id.0.to_string()), now)
-        .await;
-
-    let (saved_name, _age_ok, avatar_id) = pg_auth.get_user_profile_with_avatar(user_id).await?;
-    if let Some(ref av) = avatar_id {
-        if !av.is_empty() {
-            if let Ok(mut map) = state.handle.services().avatars.write() {
-                map.insert(UserId(user_id.0), av.clone());
-            }
-        }
-    }
-    let access_token = pg_auth.issue_access_token(user_id, true)?;
-    Ok(Json(serde_json::json!({
-        "access_token": access_token,
-        "user_id": user_id.0,
-        "display_name": saved_name,
-        "age_verified_18_plus": true,
-        "is_new_user": is_new_user,
-        "avatar_id": avatar_id,
-    })))
+    complete_login_session(
+        &state,
+        pg_auth,
+        "dev",
+        &subject,
+        name,
+        None,
+        false,
+        false,
+        true,
+    )
+    .await
 }
 
 /// Curated allowlist of preset avatar identifiers supported by clients.
@@ -1925,11 +2664,8 @@ struct LaunchTableConfigFields {
 
 impl LaunchTableConfigFields {
     fn tier(&self) -> TableTier {
-        if self.pro_tier {
-            TableTier::Pro
-        } else {
-            TableTier::Standard
-        }
+        let _ = self.pro_tier;
+        TableTier::Standard
     }
 
     fn into_table_config(self) -> (TableConfig, Option<String>) {
@@ -2516,14 +3252,33 @@ async fn list_active_tables_handler(
                 continue;
             }
         }
-        let can_terminate = can_terminate_table(&state, &m, claims.sub).await;
-        let terminating = state
+        let ledger_snap = state
             .handle
             .snapshot_table_ledger_async(m.table_id)
             .await
+            .ok();
+        let terminating = ledger_snap
+            .as_ref()
             .map(|s| s.terminating)
             .unwrap_or(false);
         if let Ok(view) = state.handle.project_table_view_async(m.table_id, None).await {
+            if m.club_id.is_none() {
+                let is_owner_or_launcher =
+                    m.owner_id.0 == claims.sub.0 || m.launched_by.0 == claims.sub.0;
+                let is_seated = view
+                    .seats
+                    .iter()
+                    .flatten()
+                    .any(|s| s.player_id.0 == claims.sub.0);
+                let participated = ledger_snap
+                    .as_ref()
+                    .map(|s| s.entries.iter().any(|p| p.user_id.0 == claims.sub.0))
+                    .unwrap_or(false);
+                if !is_owner_or_launcher && !is_seated && !participated {
+                    continue;
+                }
+            }
+            let can_terminate = can_terminate_table(&state, &m, claims.sub).await;
             rows.push(serde_json::json!({
                 "table_id": m.table_id.0,
                 "room_code": m.room_code,
@@ -3329,6 +4084,7 @@ async fn get_wallet_handler(
         "owner_id": claims.sub.0,
         "balance_centi_credits": snap.balance,
         "starter_grant_claimed": snap.starter_grant_claimed,
+        "delinquent": snap.delinquent,
         "active_tables": snap.active_tables.into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
     })))
 }
@@ -3350,40 +4106,233 @@ async fn get_runway_handler(
     })))
 }
 
+async fn get_billing_catalog_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _claims = authenticate_bearer(&headers, &state).await?;
+    let packs: Vec<serde_json::Value> = CatalogPack::mvp_catalog()
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "sku": p.sku,
+                "title": p.title,
+                "subtitle": p.subtitle,
+                "centi_credits": p.centi_credits,
+                "credits": p.credits,
+                "estimated_hours": p.estimated_hours,
+                "display_price": p.display_price,
+                "currency": p.currency,
+                "badge": p.badge,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "hourly_rate_centi_credits": STANDARD_HOURLY_CENTI_CREDITS,
+        "tick_cost_centi_credits": STANDARD_TICK_CENTI_CREDITS,
+        "tick_duration_secs": BILLING_TICK_DURATION_SECS,
+        "starter_grant_centi_credits": STARTER_GRANT_CENTI_CREDITS,
+        "preflight_min_centi_credits": TableTier::Standard.preflight_required_credits(),
+        "beta_purchase_enabled": state.config.allow_beta_purchase,
+        "packs": packs,
+    })))
+}
+
+fn normalize_promo_code_input(raw: &str) -> Result<String, ApiError> {
+    let code = raw.trim().to_ascii_uppercase();
+    if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_promo_code",
+            "promo code must be 1..=64 characters of [A-Z0-9_-]",
+        ));
+    }
+    Ok(code)
+}
+
 #[derive(Deserialize)]
-struct WebhookReceiptPayload {
-    external_tx_id: String,
-    owner_id: u64,
+struct RedeemPromoPayload {
+    code: String,
+}
+
+async fn redeem_promo_handler(
+    headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
+    State(state): State<ApiState>,
+    Json(body): Json<RedeemPromoPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let ip = client_ip
+        .map(|Extension(ClientIp(addr))| addr)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !state.redeem_limiter.allow(claims.sub.0, ip) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "promo redemption rate limit exceeded",
+        ));
+    }
+    let code = normalize_promo_code_input(&body.code)?;
+    let uid = BillingUserId::from(claims.sub.0.to_string());
+    let outcome = state
+        .handle
+        .services()
+        .billing
+        .redeem_promo_code(uid, code, now_secs())
+        .await?;
+    Ok(Json(serde_json::json!({
+        "owner_id": claims.sub.0,
+        "code": outcome.code,
+        "credited_centi_credits": outcome.credited_amount,
+        "new_balance_centi_credits": outcome.new_balance,
+    })))
+}
+
+fn provider_wire_name(provider: ReceiptProvider) -> &'static str {
+    match provider {
+        ReceiptProvider::BetaSandbox => "beta_sandbox",
+        ReceiptProvider::GooglePlay => "google_play",
+        ReceiptProvider::AppleIap => "apple_iap",
+        ReceiptProvider::WebCheckout => "web_checkout",
+        ReceiptProvider::StarterGrant => "starter_grant",
+    }
+}
+
+fn parse_purchase_provider(raw: Option<&str>) -> Result<ReceiptProvider, ApiError> {
+    let s = raw.unwrap_or("beta_sandbox").trim();
+    match s {
+        "beta_sandbox" => Ok(ReceiptProvider::BetaSandbox),
+        "google_play" => Ok(ReceiptProvider::GooglePlay),
+        "apple_iap" => Ok(ReceiptProvider::AppleIap),
+        "web_checkout" => Ok(ReceiptProvider::WebCheckout),
+        other => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_receipt",
+            format!("unsupported purchase provider '{other}'"),
+        )),
+    }
+}
+
+fn parse_iap_receipt_provider(raw: &str) -> Result<ReceiptProvider, ApiError> {
+    match raw.trim() {
+        "google_play" => Ok(ReceiptProvider::GooglePlay),
+        "apple_iap" => Ok(ReceiptProvider::AppleIap),
+        "web_checkout" => Ok(ReceiptProvider::WebCheckout),
+        other => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_receipt",
+            format!("unsupported receipt provider '{other}'"),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct PurchaseCreditsPayload {
     product_sku: String,
-    payload_token: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    external_tx_id: Option<String>,
+    #[serde(default)]
+    payload_token: Option<String>,
+    #[serde(default)]
     issued_at_secs: Option<u64>,
 }
 
-async fn apple_webhook_handler(
+async fn purchase_credits_handler(
+    headers: HeaderMap,
     State(state): State<ApiState>,
-    Json(body): Json<WebhookReceiptPayload>,
+    Json(body): Json<PurchaseCreditsPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
-    handle_receipt_webhook(ReceiptProvider::AppleIap, body, &state).await
-}
+    static NEXT_BETA_TX_SEQ: AtomicU64 = AtomicU64::new(1);
 
-async fn google_webhook_handler(
-    State(state): State<ApiState>,
-    Json(body): Json<WebhookReceiptPayload>,
-) -> Result<impl IntoResponse, ApiError> {
-    handle_receipt_webhook(ReceiptProvider::GooglePlay, body, &state).await
-}
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let provider = parse_purchase_provider(body.provider.as_deref())?;
+    let sku = body.product_sku.trim().to_owned();
+    if !CreditPack::mvp_catalog().iter().any(|p| p.sku == sku) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_receipt",
+            format!("unknown_sku: '{sku}'"),
+        ));
+    }
 
-async fn handle_receipt_webhook(
-    provider: ReceiptProvider,
-    body: WebhookReceiptPayload,
-    state: &ApiState,
-) -> Result<impl IntoResponse, ApiError> {
+    if provider == ReceiptProvider::BetaSandbox && !state.config.allow_beta_purchase {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "beta_purchase_disabled",
+            "Beta sandbox purchases are disabled on this server",
+        ));
+    }
+
+    let (external_tx_id, payload_token) = if provider == ReceiptProvider::BetaSandbox {
+        let tx_id = body
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                body.external_tx_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let seq = NEXT_BETA_TX_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!("beta-{}-{}-{seq}", claims.sub.0, now_ms())
+            });
+        let token = body
+            .payload_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("beta-sandbox-ok")
+            .to_owned();
+        (tx_id, token)
+    } else {
+        let tx_id = body
+            .external_tx_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_receipt",
+                    "external_tx_id is required",
+                )
+            })?
+            .to_owned();
+        let token = body
+            .payload_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_receipt",
+                    "payload_token is required",
+                )
+            })?
+            .to_owned();
+        (tx_id, token)
+    };
+
     let raw = RawReceipt {
         provider,
-        external_tx_id: body.external_tx_id,
-        owner_id: BillingUserId::from(body.owner_id.to_string()),
-        product_sku: body.product_sku,
-        payload_token: body.payload_token,
+        external_tx_id: external_tx_id.clone(),
+        owner_id: BillingUserId::from(claims.sub.0.to_string()),
+        product_sku: sku.clone(),
+        payload_token,
         issued_at_secs: body.issued_at_secs.unwrap_or_else(now_secs),
     };
     let outcome = state
@@ -3392,11 +4341,428 @@ async fn handle_receipt_webhook(
         .billing
         .verify_and_grant_receipt(raw)
         .await?;
+
     Ok(Json(serde_json::json!({
-        "new_balance": outcome.new_balance,
-        "credited_amount": outcome.credited_amount,
+        "owner_id": claims.sub.0,
+        "provider": provider_wire_name(provider),
+        "product_sku": sku,
+        "external_tx_id": external_tx_id,
+        "credited_centi_credits": outcome.credited_amount,
+        "new_balance_centi_credits": outcome.new_balance,
         "already_processed": outcome.already_processed,
     })))
+}
+
+#[derive(Deserialize)]
+struct SubmitReceiptPayload {
+    provider: String,
+    external_tx_id: String,
+    product_sku: String,
+    payload_token: String,
+    #[serde(default)]
+    issued_at_secs: Option<u64>,
+}
+
+async fn submit_receipt_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<SubmitReceiptPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let provider = parse_iap_receipt_provider(&body.provider)?;
+    let external_tx_id = body.external_tx_id.trim().to_owned();
+    let product_sku = body.product_sku.trim().to_owned();
+    let payload_token = body.payload_token.trim().to_owned();
+    if external_tx_id.is_empty() || product_sku.is_empty() || payload_token.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_receipt",
+            "external_tx_id, product_sku, and payload_token must be non-empty",
+        ));
+    }
+
+    let raw = RawReceipt {
+        provider,
+        external_tx_id: external_tx_id.clone(),
+        owner_id: BillingUserId::from(claims.sub.0.to_string()),
+        product_sku: product_sku.clone(),
+        payload_token,
+        issued_at_secs: body.issued_at_secs.unwrap_or_else(now_secs),
+    };
+    let outcome = state
+        .handle
+        .services()
+        .billing
+        .verify_and_grant_receipt(raw)
+        .await?;
+
+    Ok(Json(serde_json::json!({
+        "owner_id": claims.sub.0,
+        "provider": provider_wire_name(provider),
+        "product_sku": product_sku,
+        "external_tx_id": external_tx_id,
+        "credited_centi_credits": outcome.credited_amount,
+        "new_balance_centi_credits": outcome.new_balance,
+        "already_processed": outcome.already_processed,
+    })))
+}
+
+#[derive(Deserialize)]
+struct BillingHistoryQueryParams {
+    limit: Option<u32>,
+    before_entry_id: Option<i64>,
+    kind: Option<String>,
+}
+
+async fn get_billing_history_handler(
+    headers: HeaderMap,
+    Query(q): Query<BillingHistoryQueryParams>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let limit = q.limit.unwrap_or(30).clamp(1, 100) as usize;
+    let before_entry_id = match q.before_entry_id {
+        None => None,
+        Some(v) if v > 0 => Some(v as u64),
+        Some(_) => Some(0),
+    };
+    let filter = match q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("all") => CreditLedgerFilter::All,
+        Some("credits") => CreditLedgerFilter::CreditsOnly,
+        Some("charges") => CreditLedgerFilter::ChargesOnly,
+        Some("starter_grant") => CreditLedgerFilter::Kind(CreditLedgerKind::StarterGrant),
+        Some("pack_purchase") => CreditLedgerFilter::Kind(CreditLedgerKind::PackPurchase),
+        Some("promo_redemption") => CreditLedgerFilter::Kind(CreditLedgerKind::PromoRedemption),
+        Some("table_tick") => CreditLedgerFilter::Kind(CreditLedgerKind::TableTick),
+        Some("refund_reversal") => CreditLedgerFilter::Kind(CreditLedgerKind::RefundReversal),
+        Some(other) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_filter",
+                format!("unknown history filter '{other}'"),
+            ));
+        }
+    };
+
+    let uid = BillingUserId::from(claims.sub.0.to_string());
+    let page = state
+        .handle
+        .services()
+        .billing
+        .list_credit_history(CreditHistoryQuery {
+            owner_id: uid,
+            limit,
+            before_entry_id,
+            filter,
+        })
+        .await?;
+
+    let entries: Vec<serde_json::Value> = page
+        .entries
+        .into_iter()
+        .map(|e| {
+            serde_json::json!({
+                "entry_id": e.entry_id,
+                "delta_centi_credits": e.delta_centi,
+                "balance_after_centi_credits": e.balance_after_centi,
+                "kind": e.kind.as_str(),
+                "reason": e.reason,
+                "table_id": e.table_id,
+                "created_at_secs": e.created_at_secs,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "owner_id": claims.sub.0,
+        "balance_centi_credits": page.balance,
+        "entries": entries,
+        "next_cursor": page.next_cursor,
+        "has_more": page.has_more,
+    })))
+}
+
+const fn default_promo_active() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct CreatePromoCodePayload {
+    code: String,
+    amount_centi_credits: u64,
+    #[serde(default)]
+    max_redemptions: Option<u32>,
+    #[serde(default)]
+    expires_at_secs: Option<u64>,
+    #[serde(default = "default_promo_active")]
+    active: bool,
+    #[serde(default)]
+    description: String,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn create_promo_code_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<CreatePromoCodePayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let header_secret = headers
+        .get("x-admin-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let authorized = match &state.config.promo_admin_secret {
+        Some(expected) => header_secret
+            .is_some_and(|provided| constant_time_eq(expected.as_bytes(), provided.as_bytes())),
+        None => state.config.allow_dev_login,
+    };
+    if !authorized {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "promo code creation is forbidden",
+        ));
+    }
+
+    let code = normalize_promo_code_input(&body.code)?;
+    if body.amount_centi_credits == 0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "amount_centi_credits must be greater than zero",
+        ));
+    }
+    if body.max_redemptions == Some(0) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "max_redemptions must be greater than zero when specified",
+        ));
+    }
+
+    state
+        .handle
+        .services()
+        .billing
+        .create_promo_code(PromoCodeConfig {
+            code: code.clone(),
+            amount_centi: body.amount_centi_credits,
+            max_redemptions: body.max_redemptions,
+            expires_at_secs: body.expires_at_secs,
+            active: body.active,
+            description: body.description.clone(),
+            created_at_secs: now_secs(),
+        })
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "code": code,
+            "amount_centi_credits": body.amount_centi_credits,
+            "max_redemptions": body.max_redemptions,
+            "expires_at_secs": body.expires_at_secs,
+            "active": body.active,
+            "description": body.description,
+        })),
+    ))
+}
+
+#[derive(Deserialize)]
+struct AppleWebhookPayload {
+    #[serde(rename = "signedPayload")]
+    signed_payload: String,
+}
+
+fn map_webhook_verify_error(err: WebhookVerifyError) -> ApiError {
+    match err {
+        WebhookVerifyError::Unauthorized(msg) => {
+            ApiError::new(StatusCode::UNAUTHORIZED, "invalid_webhook_signature", msg)
+        }
+        WebhookVerifyError::BadRequest(msg) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "bad_request", msg)
+        }
+    }
+}
+
+fn revoke_outcome_response(outcome: RevokeReceiptOutcome, fallback_tx_id: &str) -> Response {
+    match outcome {
+        RevokeReceiptOutcome::Revoked {
+            owner_id,
+            external_tx_id,
+            reversed_centi,
+            deducted_centi,
+            new_balance,
+            delinquent,
+        } => Json(serde_json::json!({
+            "status": "revoked",
+            "revoked": true,
+            "already_processed": false,
+            "owner_id": owner_id.0,
+            "external_tx_id": external_tx_id,
+            "reversed_centi_credits": reversed_centi,
+            "deducted_centi_credits": deducted_centi,
+            "new_balance": new_balance,
+            "delinquent": delinquent,
+        }))
+        .into_response(),
+        RevokeReceiptOutcome::AlreadyRevoked {
+            owner_id,
+            external_tx_id,
+            current_balance,
+            delinquent,
+        } => Json(serde_json::json!({
+            "status": "already_processed",
+            "revoked": true,
+            "already_processed": true,
+            "owner_id": owner_id.0,
+            "external_tx_id": external_tx_id,
+            "new_balance": current_balance,
+            "delinquent": delinquent,
+        }))
+        .into_response(),
+        RevokeReceiptOutcome::NotFound => Json(serde_json::json!({
+            "status": "ignored",
+            "revoked": false,
+            "already_processed": false,
+            "reason": "receipt_not_found",
+            "external_tx_id": fallback_tx_id,
+        }))
+        .into_response(),
+    }
+}
+
+async fn apple_webhook_handler(
+    State(state): State<ApiState>,
+    raw_body: Bytes,
+) -> Result<Response, ApiError> {
+    let body: AppleWebhookPayload = serde_json::from_slice(&raw_body).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("invalid Apple webhook JSON: {e}"),
+        )
+    })?;
+    let signed_payload = body.signed_payload.trim();
+    if signed_payload.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "signedPayload must be non-empty",
+        ));
+    }
+
+    let notif = state
+        .receipt_verifier
+        .verify_apple_notification_v2(signed_payload)
+        .map_err(map_webhook_verify_error)?;
+
+    match notif.notification_type.as_str() {
+        "REFUND" | "REVOKE" => {
+            let outcome = state
+                .handle
+                .services()
+                .billing
+                .revoke_receipt(RevokeReceiptRequest {
+                    provider: ReceiptProvider::AppleIap,
+                    external_tx_id: Some(notif.transaction_id.clone()),
+                    token_hash: None,
+                    reason: format!("Apple {} ({})", notif.notification_type, notif.product_id),
+                    revoked_at_secs: now_secs(),
+                })
+                .await?;
+            Ok(revoke_outcome_response(outcome, &notif.transaction_id))
+        }
+        other => Ok(Json(serde_json::json!({
+            "status": "ignored",
+            "revoked": false,
+            "already_processed": false,
+            "notification_type": other,
+            "notification_uuid": notif.notification_uuid,
+        }))
+        .into_response()),
+    }
+}
+
+async fn google_webhook_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    raw_body: Bytes,
+) -> Result<Response, ApiError> {
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let rtdn = state
+        .receipt_verifier
+        .verify_google_pubsub_rtdn(auth_header, &raw_body)
+        .await
+        .map_err(map_webhook_verify_error)?;
+
+    match rtdn.event {
+        GoogleRtdnEvent::OneTimeProduct {
+            notification_type,
+            purchase_token,
+            sku,
+        } if notification_type == 2 || notification_type == 12 => {
+            let token_hash =
+                poker_auth::crypto::hex_encode(&poker_auth::sha256(purchase_token.as_bytes()));
+            let reason = match sku.as_deref() {
+                Some(s) => format!("Google Play RTDN revocation ({s})"),
+                None => "Google Play RTDN revocation".to_owned(),
+            };
+            let outcome = state
+                .handle
+                .services()
+                .billing
+                .revoke_receipt(RevokeReceiptRequest {
+                    provider: ReceiptProvider::GooglePlay,
+                    external_tx_id: None,
+                    token_hash: Some(token_hash),
+                    reason,
+                    revoked_at_secs: now_secs(),
+                })
+                .await?;
+            Ok(revoke_outcome_response(outcome, ""))
+        }
+        GoogleRtdnEvent::VoidedPurchase {
+            purchase_token,
+            order_id,
+        } => {
+            let token_hash =
+                poker_auth::crypto::hex_encode(&poker_auth::sha256(purchase_token.as_bytes()));
+            let fallback = order_id.clone().unwrap_or_default();
+            let outcome = state
+                .handle
+                .services()
+                .billing
+                .revoke_receipt(RevokeReceiptRequest {
+                    provider: ReceiptProvider::GooglePlay,
+                    external_tx_id: order_id,
+                    token_hash: Some(token_hash),
+                    reason: "Google Play RTDN revocation".to_owned(),
+                    revoked_at_secs: now_secs(),
+                })
+                .await?;
+            Ok(revoke_outcome_response(outcome, &fallback))
+        }
+        _ => Ok(Json(serde_json::json!({
+            "status": "ignored",
+            "revoked": false,
+            "already_processed": false,
+            "package_name": rtdn.package_name,
+        }))
+        .into_response()),
+    }
 }
 
 #[allow(dead_code)]

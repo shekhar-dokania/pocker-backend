@@ -1501,12 +1501,15 @@ name = "poker-infra"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "base64 0.22.1",
  "poker-auth",
  "poker-billing",
  "poker-core",
  "poker-wal",
  "redis",
  "reqwest",
+ "ring",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tokio",

@@ -10,7 +10,7 @@ use std::time::Duration;
 use poker_auth::{
     AuthPort, AuthServiceConfig, InMemoryAuthService, MockOidcVerifier, MockSmsProvider,
 };
-use poker_billing::{BillingPort, InMemoryBillingService, TableTier, TickOutcome};
+use poker_billing::{BillingNotification, BillingPort, InMemoryBillingService, TableTier, TickOutcome};
 use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
 use poker_core::{
     BetAction, BombPotRule, ClubId, EngineCommand, ProjectedHoleCards, TableConfig, UserId, Variant,
@@ -462,9 +462,9 @@ fn club_launch_billing_ticks_http_exports_and_worker_failover() {
         .unwrap();
     block_on(clubs.redeem_invite(&invite.code, p2_id, "Shark2")).unwrap();
 
-    // Seed 250 CentiCredits for Pro table (200/hr preflight, 50/tick):
-    // Tick 0 -> 200, Tick 1 -> 150, Tick 2 -> 100, Tick 3 -> 50 (15m warning), Tick 4 -> 0, Tick 5 -> BalanceExhausted!
-    billing.seed_balance(poker_billing::UserId::from(owner_id.0.to_string()), 250);
+    // Seed 125 CentiCredits for flat-rate table (100/hr preflight, 25/tick):
+    // Tick 0 -> 100, Tick 1 -> 75, Tick 2 -> 50, Tick 3 -> 25, Tick 4 -> 0, Tick 5 -> BalanceExhausted!
+    billing.seed_balance(poker_billing::UserId::from(owner_id.0.to_string()), 125);
 
     let services = ServerServices::from_concrete(
         Arc::clone(&auth) as Arc<dyn AuthPort>,
@@ -539,12 +539,12 @@ fn club_launch_billing_ticks_http_exports_and_worker_failover() {
     assert_eq!(pre_crash_view.board_a.len(), 3);
     assert_eq!(pre_crash_view.board_b.as_ref().unwrap().len(), 3);
 
-    // Charge tick 0 before crash (250 -> 200)
+    // Charge tick 0 before crash (125 -> 100)
     let t0 = handle.trigger_billing_tick(table_id, 0, 10_000).unwrap();
     assert!(matches!(
         t0,
         TickOutcome::Charged {
-            remaining_balance: 200,
+            remaining_balance: 100,
             ..
         }
     ));
@@ -567,12 +567,12 @@ fn club_launch_billing_ticks_http_exports_and_worker_failover() {
         post_crash_view.action_deadline_ms.unwrap() > pre_crash_view.action_deadline_ms.unwrap()
     );
 
-    // Replaying tick 0 after failover is 100% idempotent (balance remains 200)!
+    // Replaying tick 0 after failover is 100% idempotent (balance remains 100)!
     let t0_replay = handle.trigger_billing_tick(table_id, 0, 10_005).unwrap();
     assert!(matches!(
         t0_replay,
         TickOutcome::Charged {
-            remaining_balance: 200,
+            remaining_balance: 100,
             idempotent_replay: true,
             ..
         }
@@ -1269,6 +1269,427 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
         )
     });
     assert!(!handle.project_table_view(table_id, None).unwrap().paused);
+
+    handle.shutdown();
+}
+
+#[test]
+fn zero_balance_pause_reconnect_topup_resume_and_unpaid_tick_retry() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let billing = Arc::new(InMemoryBillingService::new());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        Arc::new(InMemoryClubLedger::default()),
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        Arc::new(poker_wal::InMemoryWalStore::new()),
+        Arc::new(InMemoryHistoryStore::default()),
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+919876543291");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+919876543292");
+    let billing_uid = poker_billing::UserId::from(u1.0.to_string());
+    billing.seed_balance(billing_uid.clone(), 100);
+
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+    let (table_id, _code) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "Zero Balance Resume Test".into(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "Host".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "Guest".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    let now = poker_server::now_secs();
+    for idx in 0..4u64 {
+        let out = handle
+            .trigger_billing_tick(table_id, idx, now + idx * 900)
+            .unwrap();
+        assert!(matches!(out, TickOutcome::Charged { .. }));
+    }
+
+    // Tick 4 exhausts credits between hands -> immediate pause with zero_balance=true.
+    let exhausted = handle
+        .trigger_billing_tick(table_id, 4, now + 3_600)
+        .unwrap();
+    assert!(matches!(exhausted, TickOutcome::BalanceExhausted { .. }));
+    let pause_notice = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(
+                    n.notice,
+                    Some(SessionNoticeKind::TablePaused(ref p)) if p.zero_balance
+                )
+        )
+    });
+    assert!(matches!(
+        pause_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
+    assert!(handle.project_table_view(table_id, None).unwrap().paused);
+
+    // Reconnecting client must receive TablePausedNotice { zero_balance: true }!
+    let mut c1_reconn = TestWsClient::connect(handle.local_addr());
+    c1_reconn.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: true,
+        client_protocol_version: 1,
+    }));
+    let reconn_notice = c1_reconn.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(
+                    n.notice,
+                    Some(SessionNoticeKind::TablePaused(ref p)) if p.zero_balance
+                )
+        )
+    });
+    assert!(matches!(
+        reconn_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
+
+    // Attempting to unpause BEFORE topping up emits Moderation notice and leaves table paused!
+    c1_reconn.pending.clear();
+    c1_reconn.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: false,
+            reason: String::new(),
+        })),
+    }));
+    let mod_notice = c1_reconn.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(n.notice, Some(SessionNoticeKind::Moderation(_)))
+        )
+    });
+    assert!(matches!(
+        mod_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
+    assert!(handle.project_table_view(table_id, None).unwrap().paused);
+
+    // Top up within the 10-minute grace window via promo redemption (+1000 centi-credits).
+    let redeem = block_on(billing.redeem_promo_code(
+        billing_uid,
+        "HOMEGAME10".to_owned(),
+        poker_server::now_secs(),
+    ))
+    .unwrap();
+    assert_eq!(redeem.new_balance, 1_000);
+
+    // Now FloorCommand unpause succeeds via resume_table_after_topup!
+    c1_reconn.pending.clear();
+    c1_reconn.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: false,
+            reason: String::new(),
+        })),
+    }));
+    let resumed_snap = c1_reconn.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s)) if !s.is_paused
+        )
+    });
+    assert!(matches!(
+        resumed_snap.payload,
+        Some(ServerPayload::Snapshot(_))
+    ));
+    assert!(!handle.project_table_view(table_id, None).unwrap().paused);
+
+    // Retrying unpaid tick 4 succeeds and charges 25 centi-credits (1000 -> 975).
+    let retry_tick4 = handle
+        .trigger_billing_tick(table_id, 4, poker_server::now_secs())
+        .unwrap();
+    assert!(matches!(
+        retry_tick4,
+        TickOutcome::Charged {
+            tick_index: 4,
+            remaining_balance: 975,
+            idempotent_replay: false,
+            ..
+        }
+    ));
+
+    // Manual floor pause after recovery uses zero_balance: false.
+    c1_reconn.pending.clear();
+    c1_reconn.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Break".into(),
+        })),
+    }));
+    let manual_pause = c1_reconn.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(
+                    n.notice,
+                    Some(SessionNoticeKind::TablePaused(ref p)) if !p.zero_balance
+                )
+        )
+    });
+    assert!(matches!(
+        manual_pause.payload,
+        Some(ServerPayload::Notice(_))
+    ));
+
+    handle.shutdown();
+}
+
+#[test]
+fn mid_hand_balance_exhausted_across_timer_ticks_emits_single_pause_after_hand() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let billing = Arc::new(InMemoryBillingService::new());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        Arc::new(InMemoryClubLedger::default()),
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        Arc::new(poker_wal::InMemoryWalStore::new()),
+        Arc::new(InMemoryHistoryStore::default()),
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+919876543293");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+919876543294");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 100);
+
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+    let (table_id, _code) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "Mid-Hand Timer Guard".into(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "Host".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "Guest".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0xAB; 32],
+                force_bomb_pot: false,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    // Drain credits (ticks 0..=3) and trigger BalanceExhausted on tick 4 mid-hand.
+    let now = poker_server::now_secs();
+    for idx in 0..4u64 {
+        let out = handle
+            .trigger_billing_tick(table_id, idx, now + idx * 900)
+            .unwrap();
+        assert!(matches!(out, TickOutcome::Charged { .. }));
+    }
+    let exhausted = handle
+        .trigger_billing_tick(table_id, 4, now + 3_600)
+        .unwrap();
+    assert!(matches!(exhausted, TickOutcome::BalanceExhausted { .. }));
+
+    // Wait across multiple 50ms actor timer intervals while the hand is still active.
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(!handle.project_table_view(table_id, None).unwrap().paused);
+    assert_eq!(
+        billing
+            .notifications()
+            .iter()
+            .filter(|n| matches!(n, BillingNotification::TablePaused { .. }))
+            .count(),
+        1,
+        "mid-hand timer ticks must not emit duplicate billing TablePaused notifications"
+    );
+
+    // Ensure no premature TablePaused notice was sent over WS during the active hand.
+    c1.pending.clear();
+    c1.send_envelope(ClientPayload::Ping(Ping { client_ts_ms: 42 }));
+    let pong = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Pong(_))));
+    assert!(matches!(pong.payload, Some(ServerPayload::Pong(_))));
+    assert!(
+        !c1.pending.iter().any(|e| matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(n.notice, Some(SessionNoticeKind::TablePaused(_)))
+        )),
+        "TablePaused notice must not fire before the active hand finishes"
+    );
+
+    // Finish the active hand -> table pauses cleanly ONCE.
+    let v = handle.project_table_view(table_id, None).unwrap();
+    let seat = v.acting_seat.unwrap();
+    let pid = v.seats[seat as usize].as_ref().unwrap().player_id;
+    let hid = v.current_hand_id.unwrap().0;
+    let tok = v.turn_token.unwrap();
+    if pid == UserId(u1.0) {
+        c1.send_envelope(ClientPayload::Action(PlayerAction {
+            hand_id: hid,
+            turn_token: tok,
+            action_kind: ActionKind::Fold,
+            amount: 0,
+        }));
+    } else {
+        c2.send_envelope(ClientPayload::Action(PlayerAction {
+            hand_id: hid,
+            turn_token: tok,
+            action_kind: ActionKind::Fold,
+            amount: 0,
+        }));
+    }
+
+    let pause_notice = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(
+                    n.notice,
+                    Some(SessionNoticeKind::TablePaused(ref p)) if p.zero_balance
+                )
+        )
+    });
+    assert!(matches!(
+        pause_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
+    assert!(handle.project_table_view(table_id, None).unwrap().paused);
+
+    // Wait across additional 50ms timer ticks after hand completion and verify no duplicate WS/billing pause notices.
+    std::thread::sleep(Duration::from_millis(200));
+    c1.pending.clear();
+    c1.send_envelope(ClientPayload::Ping(Ping { client_ts_ms: 99 }));
+    let _ = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Pong(_))));
+    assert!(!c1.pending.iter().any(|e| matches!(
+        e.payload,
+        Some(ServerPayload::Notice(ref n))
+            if matches!(n.notice, Some(SessionNoticeKind::TablePaused(_)))
+    )));
+    assert_eq!(
+        billing
+            .notifications()
+            .iter()
+            .filter(|n| matches!(n, BillingNotification::TablePaused { .. }))
+            .count(),
+        1
+    );
 
     handle.shutdown();
 }

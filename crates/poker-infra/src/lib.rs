@@ -15,8 +15,9 @@ pub mod redis_coord;
 
 pub use nats_wal::{EnvMasterKeyProvider, NatsWalConfig, NatsWalStore};
 pub use providers::{
-    JwksOidcVerifier, OidcVerifierConfig, ProductionReceiptVerifier, ReceiptVerifierConfig,
-    StubIndiaDltSmsProvider,
+    GoogleRtdnEvent, JwksOidcVerifier, OidcVerifierConfig, ProductionReceiptVerifier,
+    ReceiptVerifierConfig, StubIndiaDltSmsProvider, VerifiedAppleNotification, VerifiedGoogleRtdn,
+    WebhookVerifyError,
 };
 pub use pubsub::{ClusterEvent, NatsClusterBus};
 pub use redis_coord::{RedisDeviceRegistry, RedisLeaseCoordinator, RedisOtpRateLimiter};

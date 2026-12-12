@@ -207,6 +207,7 @@ struct SessionMeter {
     last_meter_ms: u64,
     pending_pause_after_hand: Option<(String, bool)>,
     suppress_next_pause_notice: bool,
+    paused_zero_balance: bool,
 }
 
 /// Messages processed sequentially by the single-writer [`TableActor`] Tokio task.
@@ -653,7 +654,11 @@ impl TableActor {
         ports: ActorPorts,
         initial_server_seq: u64,
     ) -> Self {
-        let mut meter = SessionMeter::default();
+        let mut meter = SessionMeter {
+            paused_zero_balance: wal.state().paused
+                && wal.state().pause_reason.as_deref() == Some("Hosting credits depleted"),
+            ..SessionMeter::default()
+        };
         if wal.state().hand_counter > 0 {
             meter.first_hand_dealt = true;
             meter.billing_activated = true;
@@ -1001,7 +1006,7 @@ impl TableActor {
                 ServerPayload::Notice(SessionNotice {
                     notice: Some(SessionNoticeKind::TablePaused(TablePausedNotice {
                         reason,
-                        zero_balance: false,
+                        zero_balance: self.meter.paused_zero_balance,
                     })),
                 }),
             );
@@ -1071,6 +1076,65 @@ impl TableActor {
                 // Already handled during socket join.
             }
             ClientPayload::Action(pa) => {
+                if pa.action_kind == ActionKind::PostStraddle {
+                    let cfg = &self.wal.state().config;
+                    if !cfg.allow_utg_straddle && !cfg.allow_mississippi_straddle {
+                        self.send_action_ack(
+                            conn_id,
+                            client_msg_id,
+                            pa.hand_id,
+                            pa.turn_token,
+                            false,
+                            false,
+                            ActionRejectReason::IllegalAction,
+                            t_ms,
+                        );
+                        return;
+                    }
+                    let enabled = pa.amount > 0;
+                    match self
+                        .apply_and_broadcast(
+                            EngineCommand::SetStraddle {
+                                player_id: user_id,
+                                enabled,
+                                now_ms: t_ms,
+                            },
+                            t_ms,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            self.send_action_ack(
+                                conn_id,
+                                client_msg_id,
+                                pa.hand_id,
+                                pa.turn_token,
+                                true,
+                                false,
+                                ActionRejectReason::None,
+                                t_ms,
+                            );
+                            if let Some(client) = self.clients.get(&conn_id) {
+                                let snap = self.build_snapshot_envelope(Some(user_id), t_ms);
+                                client.outbound.push_envelope(&snap);
+                            }
+                        }
+                        Err(_) => {
+                            self.send_action_ack(
+                                conn_id,
+                                client_msg_id,
+                                pa.hand_id,
+                                pa.turn_token,
+                                false,
+                                false,
+                                ActionRejectReason::IllegalAction,
+                                t_ms,
+                            );
+                        }
+                    }
+                    return;
+                }
+
                 let current_hand = self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0);
 
                 if pa.hand_id != current_hand {
@@ -1350,7 +1414,7 @@ impl TableActor {
 
     async fn handle_floor_command(
         &mut self,
-        _conn_id: ConnId,
+        conn_id: ConnId,
         actor: UserId,
         kind: FloorControlKind,
         t_ms: u64,
@@ -1395,15 +1459,58 @@ impl TableActor {
 
         match kind {
             FloorControlKind::Pause(p) => {
-                let cmd = if p.paused {
-                    EngineCommand::PauseTable {
-                        reason: p.reason,
-                        now_ms: t_ms,
-                    }
+                if p.paused {
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::PauseTable {
+                                reason: p.reason,
+                                now_ms: t_ms,
+                            },
+                            t_ms,
+                        )
+                        .await;
                 } else {
-                    EngineCommand::ResumeTable { now_ms: t_ms }
-                };
-                let _ = self.apply_and_broadcast(cmd, t_ms).await;
+                    if self.meter.paused_zero_balance {
+                        let b_tid =
+                            poker_billing::TableId::from(self.metadata.table_id.0.to_string());
+                        if let Err(err) = self
+                            .ports
+                            .billing
+                            .resume_table_after_topup(b_tid, now_secs())
+                            .await
+                        {
+                            let msg = match err {
+                                poker_billing::BillingError::InsufficientCredits {
+                                    required,
+                                    available,
+                                } => format!(
+                                    "Cannot resume table: insufficient hosting credits (need {required}, have {available} centi-credits). Please top up first."
+                                ),
+                                poker_billing::BillingError::GraceWindowExpired { .. } => {
+                                    "Cannot resume table: 10-minute zero-balance grace window expired."
+                                        .to_owned()
+                                }
+                                other => format!("Cannot resume table: {other}"),
+                            };
+                            let notice = ServerEnvelope::new(
+                                self.server_seq,
+                                t_ms,
+                                ServerPayload::Notice(SessionNotice {
+                                    notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
+                                        message: msg,
+                                    })),
+                                }),
+                            );
+                            if let Some(c) = self.clients.get(&conn_id) {
+                                c.outbound.push_envelope(&notice);
+                            }
+                            return;
+                        }
+                    }
+                    let _ = self
+                        .apply_and_broadcast(EngineCommand::ResumeTable { now_ms: t_ms }, t_ms)
+                        .await;
+                }
             }
             FloorControlKind::BombPot(bp) => {
                 let _ = self
@@ -1610,6 +1717,9 @@ impl TableActor {
     }
 
     async fn pause_with_notice(&mut self, reason: String, zero_balance: bool, t_ms: u64) {
+        if zero_balance {
+            self.meter.paused_zero_balance = true;
+        }
         self.meter.suppress_next_pause_notice = true;
         let _ = Box::pin(self.apply_and_broadcast(
             EngineCommand::PauseTable {
@@ -2103,6 +2213,7 @@ impl TableActor {
                 }
             }
             EngineEvent::TableResumed => {
+                self.meter.paused_zero_balance = false;
                 self.record_human_activity(t_ms);
                 if !self.pending_terminate && self.wal.state().hand.is_none() {
                     let eligible_players = self
@@ -2188,6 +2299,13 @@ impl TableActor {
         } else {
             state.hand.as_ref().and_then(|h| h.straddle.map(|(s, _)| s))
         };
+        let viewer_straddle_opt_in = viewer.is_some_and(|uid| {
+            state
+                .seats
+                .iter()
+                .flatten()
+                .any(|s| s.player_id == uid && s.straddle_enabled)
+        });
 
         let seats = pv
             .seats
@@ -2311,6 +2429,9 @@ impl TableActor {
                         && l.rabbit_hunt_cards.is_none()
                         && l.record.board_a.len() < 5
                 }),
+            allow_utg_straddle: pv.config.allow_utg_straddle,
+            allow_mississippi_straddle: pv.config.allow_mississippi_straddle,
+            viewer_straddle_opt_in,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -2409,7 +2530,10 @@ impl TableActor {
         let elapsed_ms = cur_ms.saturating_sub(self.meter.last_meter_ms);
         self.meter.last_meter_ms = cur_ms;
 
-        if self.meter.billing_activated && !self.wal.state().paused {
+        if self.meter.billing_activated
+            && !self.wal.state().paused
+            && self.meter.pending_pause_after_hand.is_none()
+        {
             let active_players = self
                 .wal
                 .state()
@@ -2426,8 +2550,12 @@ impl TableActor {
                     self.meter.active_elapsed_ms / poker_billing::BILLING_TICK_DURATION_MS;
                 while self.meter.next_tick_index <= expected_tick {
                     let tick_idx = self.meter.next_tick_index;
-                    self.meter.next_tick_index += 1;
-                    let _ = self.execute_billing_tick(tick_idx, now_secs()).await;
+                    match self.execute_billing_tick(tick_idx, now_secs()).await {
+                        Ok(TickOutcome::Charged { .. }) => {}
+                        Ok(TickOutcome::BalanceExhausted { .. })
+                        | Ok(TickOutcome::ManagerCapExceeded { .. })
+                        | Err(_) => break,
+                    }
                 }
             } else {
                 self.meter.idle_elapsed_ms += elapsed_ms;
@@ -2495,6 +2623,7 @@ impl TableActor {
             } => {
                 let _ = self.wal.record_billing_tick(tick_index, t_ms).await;
                 self.meter.next_tick_index = self.meter.next_tick_index.max(tick_index + 1);
+                self.meter.pending_pause_after_hand = None;
                 if newly_emitted_warning.is_some() {
                     let notice = ServerEnvelope::new(
                         self.server_seq,
