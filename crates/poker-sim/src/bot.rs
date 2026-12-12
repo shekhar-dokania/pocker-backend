@@ -380,8 +380,8 @@ impl PokerBot {
                 return Some(BetAction::Check);
             }
             if hand.current_bet == 0 {
-                let max_allowed = match state.config.variant {
-                    Variant::Nlh => seat.stack,
+                let max_allowed = match state.active_variant() {
+                    Variant::Nlh | Variant::Roe => seat.stack,
                     Variant::Plo4 => {
                         plo_max_street_bet(0, seat.street_bet, pot_total_with_street)
                             .min(seat.stack)
@@ -403,8 +403,8 @@ impl PokerBot {
                     return Some(BetAction::Check);
                 }
                 let max_stack_target = seat.street_bet.saturating_add(seat.stack);
-                let max_allowed = match state.config.variant {
-                    Variant::Nlh => max_stack_target,
+                let max_allowed = match state.active_variant() {
+                    Variant::Nlh | Variant::Roe => max_stack_target,
                     Variant::Plo4 => plo_max_street_bet(
                         hand.current_bet,
                         seat.street_bet,
@@ -436,8 +436,8 @@ impl PokerBot {
             Some(BetAction::Call)
         } else {
             let max_stack_target = seat.street_bet.saturating_add(seat.stack);
-            let max_allowed = match state.config.variant {
-                Variant::Nlh => max_stack_target,
+            let max_allowed = match state.active_variant() {
+                Variant::Nlh | Variant::Roe => max_stack_target,
                 Variant::Plo4 => plo_max_street_bet(
                     hand.current_bet,
                     seat.street_bet,

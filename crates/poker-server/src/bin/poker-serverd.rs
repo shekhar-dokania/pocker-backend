@@ -169,11 +169,36 @@ async fn build_production_services(
             push_dispatcher,
         ));
         let notify_hub_for_actor = Arc::clone(&notification_hub);
+        let pg_club_for_notify = Arc::clone(&pg_club);
         let notify_hook: TableNotificationHook = Arc::new(move |ev: TableNotificationEvent| {
             let hub = Arc::clone(&notify_hub_for_actor);
+            let pg_club = Arc::clone(&pg_club_for_notify);
             tokio::spawn(async move {
+                let mut recipients = ev.recipient_user_ids;
+                if ev.kind == "TABLE_RESUMED" {
+                    if let Some(cid) = ev.club_id {
+                        if let Ok(members) = pg_club
+                            .list_active_member_ids(poker_auth::ClubId(cid))
+                            .await
+                        {
+                            recipients.extend(members.into_iter().map(|u| u.0));
+                        }
+                    }
+                } else if ev.kind == "TABLE_BUYIN_REQUEST" {
+                    if let Some(cid) = ev.club_id {
+                        if let Ok(admins) = pg_club
+                            .list_club_admin_ids(poker_auth::ClubId(cid))
+                            .await
+                        {
+                            recipients.extend(admins.into_iter().map(|u| u.0));
+                        }
+                    }
+                }
+                if let Some(excluded) = ev.exclude_user_id {
+                    recipients.retain(|&uid| uid != excluded);
+                }
                 hub.notify_users(
-                    ev.recipient_user_ids,
+                    recipients,
                     &ev.kind,
                     ev.club_id,
                     ev.table_id,
@@ -237,8 +262,12 @@ async fn build_production_services(
         services.on_notify = Some(Arc::new(move |ev: TableNotificationEvent| {
             let hub = Arc::clone(&notify_hub_for_actor);
             tokio::spawn(async move {
+                let mut recipients = ev.recipient_user_ids;
+                if let Some(excluded) = ev.exclude_user_id {
+                    recipients.retain(|&uid| uid != excluded);
+                }
                 hub.notify_users(
-                    ev.recipient_user_ids,
+                    recipients,
                     &ev.kind,
                     ev.club_id,
                     ev.table_id,

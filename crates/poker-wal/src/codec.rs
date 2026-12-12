@@ -11,8 +11,10 @@ use poker_core::{
 use crate::crypto::WalCipher;
 use crate::types::{TransferId, WalEntry, WalError, WalPayload};
 
-const SNAPSHOT_MAGIC: [u8; 4] = *b"PWS1";
-const WAL_FRAME_MAGIC: [u8; 4] = *b"PWF1";
+const SNAPSHOT_MAGIC_V1: [u8; 4] = *b"PWS1";
+const SNAPSHOT_MAGIC_V2: [u8; 4] = *b"PWS2";
+const WAL_FRAME_MAGIC_V1: [u8; 4] = *b"PWF1";
+const WAL_FRAME_MAGIC_V2: [u8; 4] = *b"PWF2";
 const MAX_SNAPSHOT_UNCOMPRESSED_LEN: usize = 16 * 1024 * 1024;
 const MAX_COLLECTION_LEN: usize = 65_536;
 
@@ -53,7 +55,7 @@ pub fn encode_snapshot(data: &WalSnapshotData) -> Result<Vec<u8>, WalError> {
         ));
     }
     let mut raw = Vec::new();
-    raw.extend_from_slice(&SNAPSHOT_MAGIC);
+    raw.extend_from_slice(&SNAPSHOT_MAGIC_V2);
     write_u64(&mut raw, data.wal_seq);
     write_u64(&mut raw, data.timestamp_ms);
     write_table_state_base(&mut raw, &data.base_state);
@@ -88,16 +90,21 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
     }
     let raw = decompress_bytes(body)?;
     let mut cur = Cursor::new(&raw);
-    if cur.read_fixed::<4>()? != SNAPSHOT_MAGIC {
+    let magic = cur.read_fixed::<4>()?;
+    let version = if magic == SNAPSHOT_MAGIC_V2 {
+        2
+    } else if magic == SNAPSHOT_MAGIC_V1 {
+        1
+    } else {
         return Err(WalError::CorruptedPayload("invalid snapshot magic".into()));
-    }
+    };
     let wal_seq = cur.read_u64()?;
     let timestamp_ms = cur.read_u64()?;
-    let base_state = read_table_state_base(&mut cur)?;
+    let base_state = read_table_state_base(&mut cur, version)?;
     let cmd_len = cur.read_len()?;
     let mut hand_commands = Vec::with_capacity(cmd_len);
     for _ in 0..cmd_len {
-        hand_commands.push(read_engine_command(&mut cur)?);
+        hand_commands.push(read_engine_command(&mut cur, version)?);
     }
     let ticks_len = cur.read_len()?;
     let mut applied_billing_ticks = BTreeSet::new();
@@ -155,7 +162,7 @@ fn snapshot_aad(table_id: TableId, wal_seq: u64) -> [u8; 16] {
 /// Encodes a single [`WalEntry`] into a length-prefixed, CRC32-protected frame.
 pub fn encode_wal_frame(entry: &WalEntry) -> Vec<u8> {
     let mut payload = Vec::new();
-    payload.extend_from_slice(&WAL_FRAME_MAGIC);
+    payload.extend_from_slice(&WAL_FRAME_MAGIC_V2);
     write_u64(&mut payload, entry.table_id.0);
     write_u64(&mut payload, entry.wal_seq);
     write_u64(&mut payload, entry.timestamp_ms);
@@ -242,13 +249,18 @@ pub fn decode_wal_frames(
 
 fn decode_wal_entry_body(payload: &[u8]) -> Result<WalEntry, WalError> {
     let mut cur = Cursor::new(payload);
-    if cur.read_fixed::<4>()? != WAL_FRAME_MAGIC {
+    let magic = cur.read_fixed::<4>()?;
+    let version = if magic == WAL_FRAME_MAGIC_V2 {
+        2
+    } else if magic == WAL_FRAME_MAGIC_V1 {
+        1
+    } else {
         return Err(WalError::CorruptedPayload("invalid WAL frame magic".into()));
-    }
+    };
     let table_id = TableId(cur.read_u64()?);
     let wal_seq = cur.read_u64()?;
     let timestamp_ms = cur.read_u64()?;
-    let payload = read_wal_payload(&mut cur)?;
+    let payload = read_wal_payload(&mut cur, version)?;
     if !cur.is_empty() {
         return Err(WalError::CorruptedPayload("trailing bytes in WAL entry".into()));
     }
@@ -559,14 +571,16 @@ fn write_wal_payload(buf: &mut Vec<u8>, payload: &WalPayload) {
     }
 }
 
-fn read_wal_payload(cur: &mut Cursor<'_>) -> Result<WalPayload, WalError> {
+fn read_wal_payload(cur: &mut Cursor<'_>, version: u8) -> Result<WalPayload, WalError> {
     match cur.read_u8()? {
         0 => {
             let club_id = read_opt(cur, |c| Ok(ClubId(c.read_u64()?)))?;
-            let config = read_table_config(cur)?;
+            let config = read_table_config(cur, version)?;
             Ok(WalPayload::TableCreated { club_id, config })
         }
-        1 => Ok(WalPayload::CommandWithSeed(read_engine_command(cur)?)),
+        1 => Ok(WalPayload::CommandWithSeed(read_engine_command(
+            cur, version,
+        )?)),
         2 => Ok(WalPayload::BillingTick(cur.read_u64()?)),
         3 => Ok(WalPayload::LedgerGrant(TransferId(cur.read_u64()?))),
         4 => Ok(WalPayload::Scrubbed),
@@ -576,14 +590,25 @@ fn read_wal_payload(cur: &mut Cursor<'_>) -> Result<WalPayload, WalError> {
     }
 }
 
+fn variant_to_u8(v: Variant) -> u8 {
+    match v {
+        Variant::Nlh => 0,
+        Variant::Plo4 => 1,
+        Variant::Roe => 2,
+    }
+}
+
+fn variant_from_u8(v: u8) -> Result<Variant, WalError> {
+    match v {
+        0 => Ok(Variant::Nlh),
+        1 => Ok(Variant::Plo4),
+        2 => Ok(Variant::Roe),
+        other => Err(WalError::CorruptedPayload(format!("invalid variant {other}"))),
+    }
+}
+
 fn write_table_config(buf: &mut Vec<u8>, cfg: &TableConfig) {
-    write_u8(
-        buf,
-        match cfg.variant {
-            Variant::Nlh => 0,
-            Variant::Plo4 => 1,
-        },
-    );
+    write_u8(buf, variant_to_u8(cfg.variant));
     write_u8(buf, cfg.max_seats);
     write_u64(buf, cfg.small_blind);
     write_u64(buf, cfg.big_blind);
@@ -616,14 +641,12 @@ fn write_table_config(buf: &mut Vec<u8>, cfg: &TableConfig) {
         }
     });
     write_bool(buf, cfg.allow_rabbit_hunt);
+    write_bool(buf, cfg.require_buyin_approval);
+    write_u8(buf, cfg.timebank_max_chips);
 }
 
-fn read_table_config(cur: &mut Cursor<'_>) -> Result<TableConfig, WalError> {
-    let variant = match cur.read_u8()? {
-        0 => Variant::Nlh,
-        1 => Variant::Plo4,
-        other => return Err(WalError::CorruptedPayload(format!("invalid variant {other}"))),
-    };
+fn read_table_config(cur: &mut Cursor<'_>, version: u8) -> Result<TableConfig, WalError> {
+    let variant = variant_from_u8(cur.read_u8()?)?;
     let max_seats = cur.read_u8()?;
     let small_blind = cur.read_u64()?;
     let big_blind = cur.read_u64()?;
@@ -653,6 +676,11 @@ fn read_table_config(cur: &mut Cursor<'_>) -> Result<TableConfig, WalError> {
         ))),
     })?;
     let allow_rabbit_hunt = cur.read_bool()?;
+    let (require_buyin_approval, timebank_max_chips) = if version >= 2 {
+        (cur.read_bool()?, cur.read_u8()?)
+    } else {
+        (false, if timebank_initial_ms > 0 { 3 } else { 0 })
+    };
 
     Ok(TableConfig {
         variant,
@@ -665,6 +693,7 @@ fn read_table_config(cur: &mut Cursor<'_>) -> Result<TableConfig, WalError> {
         max_buyin,
         action_clock_ms,
         timebank_initial_ms,
+        timebank_max_chips,
         timebank_replenish_hands,
         disconnect_grace_ms,
         allow_utg_straddle,
@@ -672,6 +701,7 @@ fn read_table_config(cur: &mut Cursor<'_>) -> Result<TableConfig, WalError> {
         allow_run_it_twice,
         bomb_pot_rule,
         allow_rabbit_hunt,
+        require_buyin_approval,
     })
 }
 
@@ -968,7 +998,7 @@ fn write_engine_command(buf: &mut Vec<u8>, cmd: &EngineCommand) {
     }
 }
 
-fn read_engine_command(cur: &mut Cursor<'_>) -> Result<EngineCommand, WalError> {
+fn read_engine_command(cur: &mut Cursor<'_>, version: u8) -> Result<EngineCommand, WalError> {
     match cur.read_u8()? {
         0 => Ok(EngineCommand::SeatPlayer {
             player_id: UserId(cur.read_u64()?),
@@ -1062,7 +1092,7 @@ fn read_engine_command(cur: &mut Cursor<'_>) -> Result<EngineCommand, WalError> 
             now_ms: cur.read_u64()?,
         }),
         18 => Ok(EngineCommand::UpdateRules {
-            next_config: read_table_config(cur)?,
+            next_config: read_table_config(cur, version)?,
             now_ms: cur.read_u64()?,
         }),
         19 => Ok(EngineCommand::Tick {
@@ -1126,13 +1156,17 @@ fn write_table_state_base(buf: &mut Vec<u8>, state: &TableState) {
     write_u64(buf, state.total_out);
     write_u64(buf, state.rit_offer_timeout_ms);
     write_u64(buf, state.waitlist_claim_timeout_ms);
+    write_u8(buf, variant_to_u8(state.roe_current_variant));
+    write_opt(buf, state.roe_orbit_anchor_seat.as_ref(), |b, s| {
+        write_u8(b, *s)
+    });
 }
 
-fn read_table_state_base(cur: &mut Cursor<'_>) -> Result<TableState, WalError> {
+fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState, WalError> {
     let table_id = TableId(cur.read_u64()?);
     let club_id = read_opt(cur, |c| Ok(ClubId(c.read_u64()?)))?;
-    let config = read_table_config(cur)?;
-    let pending_config = read_opt(cur, read_table_config)?;
+    let config = read_table_config(cur, version)?;
+    let pending_config = read_opt(cur, |c| read_table_config(c, version))?;
     let phase = match cur.read_u8()? {
         0 => TablePhase::WaitingForHand,
         1 => TablePhase::Betting,
@@ -1145,7 +1179,7 @@ fn read_table_state_base(cur: &mut Cursor<'_>) -> Result<TableState, WalError> {
     let seat_len = cur.read_len()?;
     let mut seats = Vec::with_capacity(seat_len);
     for _ in 0..seat_len {
-        seats.push(read_opt(cur, read_seat_state)?);
+        seats.push(read_opt(cur, |c| read_seat_state(c, version, &config))?);
     }
     let waitlist_len = cur.read_len()?;
     let mut waitlist = VecDeque::with_capacity(waitlist_len);
@@ -1170,11 +1204,28 @@ fn read_table_state_base(cur: &mut Cursor<'_>) -> Result<TableState, WalError> {
     let total_out = cur.read_u64()?;
     let rit_offer_timeout_ms = cur.read_u64()?;
     let waitlist_claim_timeout_ms = cur.read_u64()?;
+    let (roe_current_variant, roe_orbit_anchor_seat) = if version >= 2 {
+        (
+            variant_from_u8(cur.read_u8()?)?,
+            read_opt(cur, Cursor::read_u8)?,
+        )
+    } else {
+        (
+            if config.variant.is_roe() {
+                Variant::Nlh
+            } else {
+                config.variant
+            },
+            None,
+        )
+    };
 
     Ok(TableState {
         table_id,
         club_id,
         config,
+        roe_current_variant,
+        roe_orbit_anchor_seat,
         pending_config,
         phase,
         paused,
@@ -1219,9 +1270,14 @@ fn write_seat_state(buf: &mut Vec<u8>, s: &SeatState) {
     }
     write_u8(buf, s.revealed_mask);
     write_opt(buf, s.pre_action.as_ref(), write_pre_action);
+    write_u8(buf, s.timebank_chips);
 }
 
-fn read_seat_state(cur: &mut Cursor<'_>) -> Result<SeatState, WalError> {
+fn read_seat_state(
+    cur: &mut Cursor<'_>,
+    version: u8,
+    config: &TableConfig,
+) -> Result<SeatState, WalError> {
     let player_id = UserId(cur.read_u64()?);
     let display_name = cur.read_string()?;
     let stack = cur.read_u64()?;
@@ -1249,6 +1305,15 @@ fn read_seat_state(cur: &mut Cursor<'_>) -> Result<SeatState, WalError> {
     }
     let revealed_mask = cur.read_u8()?;
     let pre_action = read_opt(cur, read_pre_action)?;
+    let timebank_chips = if version >= 2 {
+        cur.read_u8()?
+    } else if config.timebank_initial_ms > 0 && timebank_ms > 0 {
+        timebank_ms
+            .div_ceil(config.timebank_initial_ms)
+            .min(u64::from(config.timebank_max_chips)) as u8
+    } else {
+        0
+    };
 
     Ok(SeatState {
         player_id,
@@ -1262,6 +1327,7 @@ fn read_seat_state(cur: &mut Cursor<'_>) -> Result<SeatState, WalError> {
         straddle_enabled,
         connected,
         timebank_ms,
+        timebank_chips,
         in_hand,
         hand_starting_stack,
         folded,

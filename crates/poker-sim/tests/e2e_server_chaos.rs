@@ -48,6 +48,7 @@ fn plo_bomb_pot_config() -> TableConfig {
         max_buyin: 20_000,
         action_clock_ms: Some(15_000),
         timebank_initial_ms: 30_000,
+        timebank_max_chips: 3,
         timebank_replenish_hands: 10,
         disconnect_grace_ms: 25_000,
         allow_utg_straddle: true,
@@ -58,6 +59,7 @@ fn plo_bomb_pot_config() -> TableConfig {
             double_board: true,
         }),
         allow_rabbit_hunt: true,
+        require_buyin_approval: false,
     }
 }
 

@@ -47,7 +47,7 @@ pub struct ClubGuardrails {
 impl Default for ClubGuardrails {
     fn default() -> Self {
         Self {
-            allowed_variants: vec![Variant::Nlh, Variant::Plo4],
+            allowed_variants: vec![Variant::Nlh, Variant::Plo4, Variant::Roe],
             min_seats: 2,
             max_seats: 9,
             min_small_blind: 1,

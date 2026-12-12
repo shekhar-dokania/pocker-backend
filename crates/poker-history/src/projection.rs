@@ -112,6 +112,7 @@ pub fn render_text_summary(replay: &RedactedHandReplay) -> String {
     let variant_str = match replay.variant {
         Variant::Nlh => "NLH",
         Variant::Plo4 => "PLO4",
+        Variant::Roe => "ROE",
     };
 
     let mut flags = Vec::new();

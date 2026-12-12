@@ -170,6 +170,7 @@ pub fn evaluate_seat_hand(
             )
             .ok()
         }
+        Variant::Roe => None,
     }
 }
 

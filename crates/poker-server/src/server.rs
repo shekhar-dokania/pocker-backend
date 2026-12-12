@@ -30,9 +30,9 @@ use poker_wal::{InMemoryWalStore, WalStore};
 
 use crate::actor::{
     spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, AvatarRegistry,
-    SharedWalStore, TableActorHandle, TableFinalizedHook, TableLedgerSessionEntry,
-    TableLedgerSnapshot, TableMetadata, TableNotificationHook, TableSessionClosedHook,
-    TerminateTableOutcome,
+    ChipRequestKind, DecidedChipRequest, PendingChipRequest, SharedWalStore, TableActorHandle,
+    TableFinalizedHook, TableLedgerSessionEntry, TableLedgerSnapshot, TableMetadata,
+    TableNotificationHook, TableSessionClosedHook, TerminateTableOutcome,
 };
 use crate::executor::{block_on, now_ms, now_secs, spawn_task};
 use crate::routing::{RegionDirectory, REGION_HYDERABAD, REGION_MUMBAI};
@@ -1133,6 +1133,50 @@ impl ServerHandle {
         let handle = self.get_actor(table_id)?;
         handle
             .project_view_async(viewer)
+            .await
+            .map_err(ServerError::Engine)
+    }
+
+    /// Submit a pending buy-in or reload request awaiting floor approval on `table_id`.
+    pub async fn submit_chip_request_async(
+        &self,
+        table_id: TableId,
+        kind: ChipRequestKind,
+        user_id: UserId,
+        display_name: String,
+        seat: u8,
+        amount: u64,
+    ) -> Result<PendingChipRequest, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .submit_chip_request_async(kind, user_id, display_name, seat, amount, now_ms())
+            .await
+            .map_err(ServerError::Engine)
+    }
+
+    /// List pending buy-in and reload requests on `table_id`.
+    pub async fn list_chip_requests_async(
+        &self,
+        table_id: TableId,
+    ) -> Result<Vec<PendingChipRequest>, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .list_chip_requests_async()
+            .await
+            .map_err(ServerError::Engine)
+    }
+
+    /// Approve or decline a pending buy-in or reload request on `table_id`.
+    pub async fn decide_chip_request_async(
+        &self,
+        table_id: TableId,
+        request_id: u64,
+        actor_id: UserId,
+        approve: bool,
+    ) -> Result<DecidedChipRequest, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .decide_chip_request_async(request_id, actor_id, approve, now_ms())
             .await
             .map_err(ServerError::Engine)
     }

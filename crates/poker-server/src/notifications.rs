@@ -531,12 +531,22 @@ pub fn should_deliver_notification(
     }
     match kind {
         "CLUB_TABLE_STARTED" => prefs.club_table_started,
+        "TABLE_RESUMED" => {
+            if club_id.is_some() {
+                prefs.club_table_started
+            } else {
+                prefs.table_alerts
+            }
+        }
         "CLUB_JOIN_REQUEST" => prefs.club_join_requests,
         "CLUB_JOIN_DECISION" | "CLUB_ROLE_CHANGED" | "CLUB_MEMBER_REMOVED" => {
             prefs.membership_updates
         }
         "CLUB_LEDGER_CLOSED" => prefs.ledger_updates,
-        "TABLE_PLAYER_KICKED" | "LOW_HOSTING_CREDITS" => prefs.table_alerts,
+        "TABLE_PLAYER_KICKED"
+        | "LOW_HOSTING_CREDITS"
+        | "TABLE_BUYIN_REQUEST"
+        | "TABLE_BUYIN_DECISION" => prefs.table_alerts,
         _ => true,
     }
 }
@@ -545,8 +555,11 @@ pub fn should_deliver_notification(
 #[must_use]
 pub fn channel_id_for_kind(kind: &str) -> &'static str {
     match kind {
-        "CLUB_TABLE_STARTED" => "club_games",
-        "CLUB_JOIN_REQUEST" | "CLUB_JOIN_DECISION" => "club_requests",
+        "CLUB_TABLE_STARTED" | "TABLE_RESUMED" => "club_games",
+        "CLUB_JOIN_REQUEST"
+        | "CLUB_JOIN_DECISION"
+        | "TABLE_BUYIN_REQUEST"
+        | "TABLE_BUYIN_DECISION" => "club_requests",
         _ => "club_updates",
     }
 }

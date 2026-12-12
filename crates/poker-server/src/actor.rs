@@ -160,6 +160,60 @@ pub type TableFinalizedHook = Arc<
 /// Shared live user avatar registry (`UserId -> preset avatar_id`).
 pub type AvatarRegistry = Arc<std::sync::RwLock<HashMap<UserId, String>>>;
 
+/// Kind of pending chip request awaiting floor/host approval.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ChipRequestKind {
+    /// Initial table buy-in / seat request.
+    BuyIn,
+    /// Mid-session stack top-up / reload request.
+    Reload,
+}
+
+impl ChipRequestKind {
+    /// Canonical wire string (`"buy_in"` or `"reload"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BuyIn => "buy_in",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+/// Pending buy-in or reload request queued on a [`TableActor`] when `require_buyin_approval` is enabled.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingChipRequest {
+    /// Monotonic per-table request identifier.
+    pub request_id: u64,
+    /// Buy-in or reload.
+    pub kind: ChipRequestKind,
+    /// Requesting player user ID.
+    pub user_id: UserId,
+    /// Display name snapshot.
+    pub display_name: String,
+    /// Target seat index (`0..max_seats`).
+    pub seat: u8,
+    /// Requested chip amount.
+    pub amount: u64,
+    /// Request submission timestamp in milliseconds.
+    pub created_at_ms: u64,
+}
+
+/// Resolution result returned after floor/host decides a [`PendingChipRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecidedChipRequest {
+    /// Decided request identifier.
+    pub request_id: u64,
+    /// Whether the request was approved (`true`) or declined (`false`).
+    pub approved: bool,
+    /// Buy-in or reload.
+    pub kind: ChipRequestKind,
+    /// Requesting player user ID.
+    pub user_id: UserId,
+    /// Requested chip amount.
+    pub amount: u64,
+}
+
 /// Asynchronous notification event emitted by a running [`TableActor`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableNotificationEvent {
@@ -175,6 +229,8 @@ pub struct TableNotificationEvent {
     pub title: String,
     /// Descriptive notification body.
     pub body: String,
+    /// Optional user ID to exclude after any club-wide recipient expansion.
+    pub exclude_user_id: Option<u64>,
 }
 
 /// Optional callback invoked by [`TableActor`] to fan out out-of-band notifications.
@@ -320,6 +376,41 @@ pub enum ActorInput {
         /// Optional step delay in milliseconds (`None` restores adaptive defaults).
         step_ms: Option<u64>,
     },
+    /// Submit a pending buy-in or reload request awaiting floor approval.
+    SubmitChipRequest {
+        /// Buy-in or reload.
+        kind: ChipRequestKind,
+        /// Requesting player user ID.
+        user_id: UserId,
+        /// Display name snapshot.
+        display_name: String,
+        /// Target seat index.
+        seat: u8,
+        /// Requested chip amount.
+        amount: u64,
+        /// Submission timestamp in milliseconds.
+        now_ms: u64,
+        /// Reply channel.
+        reply: oneshot::Sender<Result<PendingChipRequest, String>>,
+    },
+    /// List all pending buy-in/reload requests on this table.
+    ListChipRequests {
+        /// Reply channel.
+        reply: oneshot::Sender<Vec<PendingChipRequest>>,
+    },
+    /// Approve or decline a pending buy-in/reload request.
+    DecideChipRequest {
+        /// Pending request ID.
+        request_id: u64,
+        /// Floor/host actor user ID.
+        actor_id: UserId,
+        /// Whether to approve (`true`) or decline (`false`).
+        approve: bool,
+        /// Decision timestamp in milliseconds.
+        now_ms: u64,
+        /// Reply channel.
+        reply: oneshot::Sender<Result<DecidedChipRequest, String>>,
+    },
     /// Simulate an abrupt worker crash (`SIGKILL`) without clean shutdown.
     CrashImmediately,
     /// Graceful shutdown (optional completion ack after flushing WAL/sockets).
@@ -452,6 +543,64 @@ impl TableActorHandle {
         let _ = self
             .tx
             .send(ActorInput::SetAllInRunoutStepMs { step_ms });
+    }
+
+    /// Submit a pending buy-in or reload request awaiting floor approval.
+    pub async fn submit_chip_request_async(
+        &self,
+        kind: ChipRequestKind,
+        user_id: UserId,
+        display_name: String,
+        seat: u8,
+        amount: u64,
+        now_ms: u64,
+    ) -> Result<PendingChipRequest, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::SubmitChipRequest {
+                kind,
+                user_id,
+                display_name,
+                seat,
+                amount,
+                now_ms,
+                reply,
+            })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped chip request reply".to_owned())?
+    }
+
+    /// List pending buy-in and reload requests on this table.
+    pub async fn list_chip_requests_async(&self) -> Result<Vec<PendingChipRequest>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::ListChipRequests { reply })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped list chip requests reply".to_owned())
+    }
+
+    /// Approve or decline a pending buy-in or reload request.
+    pub async fn decide_chip_request_async(
+        &self,
+        request_id: u64,
+        actor_id: UserId,
+        approve: bool,
+        now_ms: u64,
+    ) -> Result<DecidedChipRequest, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::DecideChipRequest {
+                request_id,
+                actor_id,
+                approve,
+                now_ms,
+                reply,
+            })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped decide chip request reply".to_owned())?
     }
 
     /// Crash the actor loop immediately (simulating worker `SIGKILL`).
@@ -656,6 +805,10 @@ struct TableActor {
     pending_runout: Option<PendingAllInRunout>,
     /// Optional fixed step delay override (`Some(0)` disables all-in runout staging).
     all_in_runout_step_override_ms: Option<u64>,
+    /// Pending buy-in and reload requests when `require_buyin_approval` is enabled.
+    pending_chip_requests: Vec<PendingChipRequest>,
+    /// Monotonic counter for `PendingChipRequest::request_id`.
+    next_chip_request_id: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -668,6 +821,7 @@ struct StagedRunoutSeat {
     hole_cards: Vec<Card>,
     hole_card_count: u32,
     timebank_ms: u64,
+    timebank_chips: u8,
     is_straddling: bool,
     is_contender: bool,
 }
@@ -823,6 +977,8 @@ impl TableActor {
             on_terminated_hook: None,
             pending_runout: None,
             all_in_runout_step_override_ms: configured_all_in_step_override_ms(),
+            pending_chip_requests: Vec::new(),
+            next_chip_request_id: 1,
         }
     }
 
@@ -1126,11 +1282,278 @@ impl TableActor {
             ActorInput::SetAllInRunoutStepMs { step_ms } => {
                 self.all_in_runout_step_override_ms = step_ms;
             }
+            ActorInput::SubmitChipRequest {
+                kind,
+                user_id,
+                display_name,
+                seat,
+                amount,
+                now_ms,
+                reply,
+            } => {
+                let res = self.submit_chip_request(kind, user_id, display_name, seat, amount, now_ms);
+                let _ = reply.send(res);
+            }
+            ActorInput::ListChipRequests { reply } => {
+                let _ = reply.send(self.pending_chip_requests.clone());
+            }
+            ActorInput::DecideChipRequest {
+                request_id,
+                actor_id,
+                approve,
+                now_ms,
+                reply,
+            } => {
+                let res = self
+                    .decide_chip_request(request_id, actor_id, approve, now_ms)
+                    .await;
+                let _ = reply.send(res);
+            }
             ActorInput::RequestTerminate { .. }
             | ActorInput::CrashImmediately
             | ActorInput::Shutdown
             | ActorInput::FlushAndShutdown { .. } => {}
         }
+    }
+
+    fn submit_chip_request(
+        &mut self,
+        kind: ChipRequestKind,
+        user_id: UserId,
+        display_name: String,
+        seat: u8,
+        amount: u64,
+        now_ms: u64,
+    ) -> Result<PendingChipRequest, String> {
+        let state = self.wal.state();
+        let resolved_seat = match kind {
+            ChipRequestKind::BuyIn => {
+                if (seat as usize) >= state.seats.len() {
+                    return Err(format!("InvalidSeat({seat})"));
+                }
+                if state
+                    .seats
+                    .iter()
+                    .flatten()
+                    .any(|s| s.player_id == user_id)
+                {
+                    return Err(format!("PlayerAlreadySeated({})", user_id.0));
+                }
+                if state.seats[seat as usize].is_some() {
+                    return Err(format!("SeatOccupied({seat})"));
+                }
+                if amount < state.config.min_buyin || amount > state.config.max_buyin {
+                    return Err(format!(
+                        "InvalidBuyin: amount {amount} outside [{}..={}]",
+                        state.config.min_buyin, state.config.max_buyin
+                    ));
+                }
+                if !state.waitlist.is_empty() {
+                    return Err("WaitlistPriority".to_owned());
+                }
+                seat
+            }
+            ChipRequestKind::Reload => {
+                let (seat_idx, seat_state) = state
+                    .seats
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, slot)| {
+                        slot.as_ref()
+                            .filter(|s| s.player_id == user_id)
+                            .map(|s| (idx as u8, s))
+                    })
+                    .ok_or_else(|| format!("PlayerNotSeated({})", user_id.0))?;
+                if amount == 0 {
+                    return Err("InvalidAmount: reload amount must be > 0".to_owned());
+                }
+                let total = seat_state
+                    .stack
+                    .saturating_add(seat_state.pending_topup)
+                    .saturating_add(amount);
+                if total > state.config.max_buyin {
+                    return Err(format!(
+                        "InvalidBuyin: reload exceeds max buy-in ({})",
+                        state.config.max_buyin
+                    ));
+                }
+                seat_idx
+            }
+        };
+
+        if self
+            .pending_chip_requests
+            .iter()
+            .any(|r| r.user_id == user_id && r.kind == kind)
+        {
+            return Err("You already have a pending request at this table".to_owned());
+        }
+
+        let request_id = self.next_chip_request_id;
+        self.next_chip_request_id += 1;
+        let req = PendingChipRequest {
+            request_id,
+            kind,
+            user_id,
+            display_name,
+            seat: resolved_seat,
+            amount,
+            created_at_ms: now_ms,
+        };
+        self.pending_chip_requests.push(req.clone());
+        self.broadcast_snapshots_to_all(now_ms);
+
+        if let Some(hook) = &self.ports.on_notify {
+            let mut recipients = vec![self.metadata.owner_id.0, self.metadata.launched_by.0];
+            recipients.sort_unstable();
+            recipients.dedup();
+            recipients.retain(|&uid| uid != user_id.0);
+            let kind_label = match kind {
+                ChipRequestKind::BuyIn => "Buy-In",
+                ChipRequestKind::Reload => "Reload",
+            };
+            hook(TableNotificationEvent {
+                recipient_user_ids: recipients,
+                kind: "TABLE_BUYIN_REQUEST".to_owned(),
+                club_id: self.metadata.club_id.map(|c| c.0),
+                table_id: Some(self.metadata.table_id.0),
+                title: format!("{kind_label} Request"),
+                body: format!(
+                    "{} requested {} chips at {} (Seat {})",
+                    req.display_name,
+                    req.amount,
+                    self.metadata.table_name,
+                    u32::from(req.seat) + 1
+                ),
+                exclude_user_id: Some(user_id.0),
+            });
+        }
+
+        Ok(req)
+    }
+
+    async fn decide_chip_request(
+        &mut self,
+        request_id: u64,
+        _actor_id: UserId,
+        approve: bool,
+        now_ms: u64,
+    ) -> Result<DecidedChipRequest, String> {
+        let pos = self
+            .pending_chip_requests
+            .iter()
+            .position(|r| r.request_id == request_id)
+            .ok_or_else(|| "chip request not found".to_owned())?;
+        let req = self.pending_chip_requests.remove(pos);
+
+        if approve {
+            let apply_res = match req.kind {
+                ChipRequestKind::BuyIn => {
+                    self.apply_and_broadcast(
+                        EngineCommand::SeatPlayer {
+                            player_id: req.user_id,
+                            display_name: req.display_name.clone(),
+                            seat: req.seat,
+                            buyin: req.amount,
+                            now_ms,
+                        },
+                        now_ms,
+                    )
+                    .await
+                }
+                ChipRequestKind::Reload => {
+                    let max_buyin = self.wal.state().config.max_buyin;
+                    let current_total = self
+                        .wal
+                        .state()
+                        .seats
+                        .iter()
+                        .flatten()
+                        .find(|s| s.player_id == req.user_id)
+                        .map(|s| s.stack.saturating_add(s.pending_topup))
+                        .ok_or_else(|| "player is no longer seated".to_owned());
+                    match current_total {
+                        Ok(cur) if cur.saturating_add(req.amount) > max_buyin => {
+                            Err(format!("reload exceeds table max buy-in ({max_buyin})"))
+                        }
+                        Ok(_) => {
+                            self.apply_and_broadcast(
+                                EngineCommand::ApplyStackGrant {
+                                    player_id: req.user_id,
+                                    amount: req.amount,
+                                    grant_id: GrantId(0xA000_0000_0000_0000 | req.request_id),
+                                    now_ms,
+                                },
+                                now_ms,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            if let Err(err) = apply_res {
+                self.broadcast_snapshots_to_all(now_ms);
+                return Err(err);
+            }
+        } else {
+            self.broadcast_snapshots_to_all(now_ms);
+        }
+
+        let (kind_label, msg) = match (req.kind, approve) {
+            (ChipRequestKind::BuyIn, true) => (
+                "Buy-In",
+                format!(
+                    "Your buy-in for {} chips at Seat {} ({}) was approved.",
+                    req.amount,
+                    u32::from(req.seat) + 1,
+                    self.metadata.table_name
+                ),
+            ),
+            (ChipRequestKind::BuyIn, false) => (
+                "Buy-In",
+                format!(
+                    "Your buy-in request for {} chips at {} was declined.",
+                    req.amount, self.metadata.table_name
+                ),
+            ),
+            (ChipRequestKind::Reload, true) => (
+                "Reload",
+                format!(
+                    "Your reload for {} chips at {} was approved.",
+                    req.amount, self.metadata.table_name
+                ),
+            ),
+            (ChipRequestKind::Reload, false) => (
+                "Reload",
+                format!(
+                    "Your reload request for {} chips at {} was declined.",
+                    req.amount, self.metadata.table_name
+                ),
+            ),
+        };
+
+        self.send_moderation_notice_to_user(req.user_id, msg.clone(), now_ms);
+        if let Some(hook) = &self.ports.on_notify {
+            let decision_word = if approve { "Approved" } else { "Declined" };
+            hook(TableNotificationEvent {
+                recipient_user_ids: vec![req.user_id.0],
+                kind: "TABLE_BUYIN_DECISION".to_owned(),
+                club_id: self.metadata.club_id.map(|c| c.0),
+                table_id: Some(self.metadata.table_id.0),
+                title: format!("{kind_label} {decision_word}"),
+                body: msg,
+                exclude_user_id: None,
+            });
+        }
+
+        Ok(DecidedChipRequest {
+            request_id: req.request_id,
+            approved: approve,
+            kind: req.kind,
+            user_id: req.user_id,
+            amount: req.amount,
+        })
     }
 
     async fn handle_client_join(
@@ -1840,9 +2263,36 @@ impl TableActor {
                             return;
                         }
                     }
-                    let _ = self
+                    let was_paused = self.wal.state().paused;
+                    if self
                         .apply_and_broadcast(EngineCommand::ResumeTable { now_ms: t_ms }, t_ms)
-                        .await;
+                        .await
+                        .is_ok()
+                        && was_paused
+                    {
+                        if let Some(hook) = &self.ports.on_notify {
+                            let mut recipients: Vec<u64> = self
+                                .wal
+                                .state()
+                                .seats
+                                .iter()
+                                .flatten()
+                                .map(|s| s.player_id.0)
+                                .filter(|&uid| uid != actor.0)
+                                .collect();
+                            recipients.sort_unstable();
+                            recipients.dedup();
+                            hook(TableNotificationEvent {
+                                recipient_user_ids: recipients,
+                                kind: "TABLE_RESUMED".to_owned(),
+                                club_id: self.metadata.club_id.map(|c| c.0),
+                                table_id: Some(self.metadata.table_id.0),
+                                title: "Table Resumed".to_owned(),
+                                body: format!("{} is back live!", self.metadata.table_name),
+                                exclude_user_id: Some(actor.0),
+                            });
+                        }
+                    }
                 }
             }
             FloorControlKind::BombPot(bp) => {
@@ -1967,6 +2417,7 @@ impl TableActor {
                                     "You were removed from Seat {}{reason_suffix}. You may rejoin an open seat.",
                                     u32::from(expected_seat) + 1
                                 ),
+                                exclude_user_id: None,
                             });
                         }
                     }
@@ -1981,27 +2432,37 @@ impl TableActor {
             }
             FloorControlKind::ApproveBuyIn(ab) => {
                 if let Ok(req_id) = ab.request_id.parse::<u64>() {
-                    let _ = self
-                        .ports
-                        .ledger
-                        .decide_chip_request(
-                            TransferId(req_id),
-                            poker_ledger::UserId(actor.0),
-                            ab.approved,
-                        )
-                        .await;
-                    if ab.approved {
+                    if self
+                        .pending_chip_requests
+                        .iter()
+                        .any(|r| r.request_id == req_id)
+                    {
                         let _ = self
-                            .apply_and_broadcast(
-                                EngineCommand::ApplyStackGrant {
-                                    player_id: UserId(ab.user_id),
-                                    amount: ab.amount,
-                                    grant_id: GrantId(req_id),
-                                    now_ms: t_ms,
-                                },
-                                t_ms,
+                            .decide_chip_request(req_id, actor, ab.approved, t_ms)
+                            .await;
+                    } else {
+                        let _ = self
+                            .ports
+                            .ledger
+                            .decide_chip_request(
+                                TransferId(req_id),
+                                poker_ledger::UserId(actor.0),
+                                ab.approved,
                             )
                             .await;
+                        if ab.approved {
+                            let _ = self
+                                .apply_and_broadcast(
+                                    EngineCommand::ApplyStackGrant {
+                                        player_id: UserId(ab.user_id),
+                                        amount: ab.amount,
+                                        grant_id: GrantId(req_id),
+                                        now_ms: t_ms,
+                                    },
+                                    t_ms,
+                                )
+                                .await;
+                        }
                     }
                 }
             }
@@ -2112,6 +2573,7 @@ impl TableActor {
                         hole_cards: Vec::new(),
                         hole_card_count: 0,
                         timebank_ms: s.timebank_ms,
+                        timebank_chips: s.timebank_chips,
                         is_straddling: straddle_seat == Some(idx as u8),
                         is_contender: false,
                     })
@@ -2276,6 +2738,7 @@ impl TableActor {
                     title: format!("Table paused: {}", self.metadata.table_name),
                     body: "Hosting credits depleted. Top up your wallet to resume the table."
                         .to_owned(),
+                    exclude_user_id: None,
                 });
             }
         }
@@ -2350,6 +2813,8 @@ impl TableActor {
                             .insert(*player_id, seat_state.display_name.clone());
                     }
                 }
+                self.pending_chip_requests
+                    .retain(|r| !(r.user_id == *player_id && r.kind == ChipRequestKind::BuyIn));
                 self.record_human_activity(t_ms);
                 self.broadcast_snapshots_to_all(t_ms);
             }
@@ -2363,6 +2828,8 @@ impl TableActor {
             EngineEvent::PlayerStoodUp {
                 player_id, cashout, ..
             } => {
+                self.pending_chip_requests
+                    .retain(|r| !(r.user_id == *player_id && r.kind == ChipRequestKind::Reload));
                 let chips_in = self.session_chips_in.remove(player_id).unwrap_or(*cashout);
                 self.session_started_ms.remove(player_id);
                 let hands_played = self.session_hands_played.remove(player_id).unwrap_or(0);
@@ -2631,7 +3098,7 @@ impl TableActor {
                                         }
                                     })
                                     .collect();
-                                match state.config.variant {
+                                match state.active_variant() {
                                     Variant::Nlh if visible.len() == 2 => {
                                         poker_eval::eval_nlh_7([visible[0], visible[1]], board).ok()
                                     }
@@ -2963,6 +3430,7 @@ impl TableActor {
                     is_straddling: straddle_seat == Some(s.seat),
                     avatar_id,
                     equity_bps: None,
+                    timebank_chips: u32::from(s.timebank_chips),
                 }
             })
             .collect();
@@ -2982,8 +3450,8 @@ impl TableActor {
         let snap = TableSnapshot {
             table_id: self.metadata.table_id.0.to_string(),
             table_name: self.metadata.table_name.clone(),
-            variant: match pv.config.variant {
-                Variant::Nlh => GameVariant::Nlh,
+            variant: match pv.active_variant {
+                Variant::Nlh | Variant::Roe => GameVariant::Nlh,
                 Variant::Plo4 => GameVariant::Plo4,
             },
             max_seats: u32::from(pv.config.max_seats),
@@ -3042,6 +3510,10 @@ impl TableActor {
                     .map_or(0, |dl| dl.saturating_sub(t_ms).min(u32::MAX as u64) as u32)
             },
             is_timebank_active: !clear_finished_hand && pv.is_timebank_active,
+            is_roe: pv.config.variant.is_roe(),
+            require_buyin_approval: pv.config.require_buyin_approval,
+            pending_buyin_request_count: self.pending_chip_requests.len() as u32,
+            timebank_chip_ms: pv.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -3255,6 +3727,7 @@ impl TableActor {
                                 "About {mins} minute(s) of hosting credits remaining ({} centi-credits left).",
                                 remaining_balance
                             ),
+                            exclude_user_id: None,
                         });
                     }
                 }
@@ -3396,6 +3869,7 @@ impl TableActor {
                 |s| s.connected,
             );
             let timebank_ms = live_seat.map_or(state.config.timebank_initial_ms, |s| s.timebank_ms);
+            let timebank_chips = live_seat.map_or(0, |s| s.timebank_chips);
             let status = if !connected {
                 SeatStatus::Disconnected
             } else if !is_contender {
@@ -3414,6 +3888,7 @@ impl TableActor {
                 hole_cards: p.dealt_hole_cards.clone(),
                 hole_card_count: p.dealt_hole_cards.len() as u32,
                 timebank_ms,
+                timebank_chips,
                 is_straddling: pre_straddle_seat == Some(p.seat),
                 is_contender,
             });
@@ -3628,6 +4103,7 @@ impl TableActor {
                     is_straddling: s.is_straddling,
                     avatar_id,
                     equity_bps,
+                    timebank_chips: u32::from(s.timebank_chips),
                 }
             })
             .collect();
@@ -3636,7 +4112,7 @@ impl TableActor {
             table_id: self.metadata.table_id.0.to_string(),
             table_name: self.metadata.table_name.clone(),
             variant: match runout.variant {
-                Variant::Nlh => GameVariant::Nlh,
+                Variant::Nlh | Variant::Roe => GameVariant::Nlh,
                 Variant::Plo4 => GameVariant::Plo4,
             },
             max_seats: u32::from(state.config.max_seats),
@@ -3669,6 +4145,10 @@ impl TableActor {
             is_all_in_runout: true,
             post_hand_remaining_ms: 0,
             is_timebank_active: false,
+            is_roe: state.config.variant.is_roe(),
+            require_buyin_approval: state.config.require_buyin_approval,
+            pending_buyin_request_count: self.pending_chip_requests.len() as u32,
+            timebank_chip_ms: state.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -3865,7 +4345,7 @@ fn compute_staged_equities(
     }
 
     let eq_variant = match variant {
-        Variant::Nlh => EquityVariant::Nlh,
+        Variant::Nlh | Variant::Roe => EquityVariant::Nlh,
         Variant::Plo4 => EquityVariant::Plo4,
     };
     let hand_slices: Vec<&[Card]> = contenders.iter().map(|s| s.hole_cards.as_slice()).collect();

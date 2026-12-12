@@ -88,6 +88,7 @@ fn default_cfg() -> TableConfig {
         max_buyin: 10_000,
         action_clock_ms: Some(15_000),
         timebank_initial_ms: 30_000,
+        timebank_max_chips: 3,
         timebank_replenish_hands: 10,
         disconnect_grace_ms: 25_000,
         allow_utg_straddle: false,
@@ -95,6 +96,7 @@ fn default_cfg() -> TableConfig {
         allow_run_it_twice: false,
         bomb_pot_rule: None,
         allow_rabbit_hunt: false,
+        require_buyin_approval: false,
     }
 }
 

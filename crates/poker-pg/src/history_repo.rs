@@ -68,6 +68,7 @@ impl PgHistoryRepo {
         let variant_s = match record.variant {
             Variant::Nlh => "Nlh",
             Variant::Plo4 => "Plo4",
+            Variant::Roe => "Roe",
         };
         let table_hand_number = record.hand_id.0 as i64;
 

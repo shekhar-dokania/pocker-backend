@@ -18,7 +18,8 @@ pub mod ws;
 
 pub use actor::{
     spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, AvatarRegistry,
-    SharedWalStore, TableActorHandle, TableMetadata, TableNotificationEvent, TableNotificationHook,
+    ChipRequestKind, DecidedChipRequest, PendingChipRequest, SharedWalStore, TableActorHandle,
+    TableMetadata, TableNotificationEvent, TableNotificationHook,
 };
 pub use config::{ConfigError, ServerConfig, TlsMode};
 pub use executor::{block_on, now_ms, now_secs, runtime_handle, spawn_task};

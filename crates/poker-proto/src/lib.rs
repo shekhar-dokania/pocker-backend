@@ -307,6 +307,7 @@ mod tests {
                     is_straddling: false,
                     avatar_id: "shark".into(),
                     equity_bps: Some(6750),
+                    timebank_chips: 2,
                 },
                 SeatView {
                     seat: 1,
@@ -322,6 +323,7 @@ mod tests {
                     is_straddling: true,
                     avatar_id: String::new(),
                     equity_bps: Some(0),
+                    timebank_chips: 3,
                 },
             ],
             current_bet: 2_400,
@@ -336,6 +338,10 @@ mod tests {
             is_all_in_runout: true,
             post_hand_remaining_ms: 4_250,
             is_timebank_active: true,
+            is_roe: true,
+            require_buyin_approval: true,
+            pending_buyin_request_count: 4,
+            timebank_chip_ms: 30_000,
         };
 
         let cases = vec![

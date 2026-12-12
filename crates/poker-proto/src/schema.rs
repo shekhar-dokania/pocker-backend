@@ -1394,6 +1394,14 @@ pub struct TableSnapshot {
     pub post_hand_remaining_ms: u32,
     /// `true` when the active turn timer is currently using the acting player's timebank.
     pub is_timebank_active: bool,
+    /// `true` when this table is a Round of Each (`ROE`) table.
+    pub is_roe: bool,
+    /// `true` when buy-ins and reloads require floor/host approval.
+    pub require_buyin_approval: bool,
+    /// Number of currently pending buy-in/reload approval requests (for floor badge).
+    pub pending_buyin_request_count: u32,
+    /// Duration of a single discrete timebank chip in milliseconds (`0` if disabled).
+    pub timebank_chip_ms: u32,
 }
 
 impl ProtoMessage for TableSnapshot {
@@ -1434,6 +1442,10 @@ impl ProtoMessage for TableSnapshot {
         encode_bool_field(buf, 30, self.is_all_in_runout);
         encode_u32_field(buf, 31, self.post_hand_remaining_ms);
         encode_bool_field(buf, 32, self.is_timebank_active);
+        encode_bool_field(buf, 33, self.is_roe);
+        encode_bool_field(buf, 34, self.require_buyin_approval);
+        encode_u32_field(buf, 35, self.pending_buyin_request_count);
+        encode_u32_field(buf, 36, self.timebank_chip_ms);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1597,6 +1609,26 @@ impl ProtoMessage for TableSnapshot {
                 self.is_timebank_active = r.read_bool()?;
                 Ok(true)
             }
+            33 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.is_roe = r.read_bool()?;
+                Ok(true)
+            }
+            34 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.require_buyin_approval = r.read_bool()?;
+                Ok(true)
+            }
+            35 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.pending_buyin_request_count = r.read_u32()?;
+                Ok(true)
+            }
+            36 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.timebank_chip_ms = r.read_u32()?;
+                Ok(true)
+            }
             _ => Ok(false),
         })
     }
@@ -1662,6 +1694,8 @@ pub struct SeatView {
     pub avatar_id: String,
     /// Live win-equity in basis points (`0..=10_000`) during an all-in runout.
     pub equity_bps: Option<u32>,
+    /// Remaining discrete timebank chips for this seat.
+    pub timebank_chips: u32,
 }
 
 impl ProtoMessage for SeatView {
@@ -1679,6 +1713,7 @@ impl ProtoMessage for SeatView {
         encode_bool_field(buf, 11, self.is_straddling);
         encode_string_field(buf, 12, &self.avatar_id);
         encode_opt_u32_field(buf, 13, self.equity_bps);
+        encode_u32_field(buf, 14, self.timebank_chips);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1744,6 +1779,11 @@ impl ProtoMessage for SeatView {
             13 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.equity_bps = Some(r.read_u32()?);
+                Ok(true)
+            }
+            14 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.timebank_chips = r.read_u32()?;
                 Ok(true)
             }
             _ => Ok(false),

@@ -19,6 +19,7 @@ fn base_config(variant: Variant) -> TableConfig {
         max_buyin: 10_000,
         action_clock_ms: Some(15_000),
         timebank_initial_ms: 30_000,
+        timebank_max_chips: 3,
         timebank_replenish_hands: 10,
         disconnect_grace_ms: 25_000,
         allow_utg_straddle: false,
@@ -26,6 +27,7 @@ fn base_config(variant: Variant) -> TableConfig {
         allow_run_it_twice: false,
         bomb_pot_rule: None,
         allow_rabbit_hunt: true,
+        require_buyin_approval: false,
     }
 }
 
@@ -953,18 +955,9 @@ fn disconnect_grace_timer_timebank_and_pause() {
         Some(102_000)
     );
 
-    // Expire action clock at 102_000 -> activates timebank (deadline 122_000)
+    // Expire action clock at 102_000 -> NEVER auto-activates timebank; auto-folds Seat 0 directly!
     let evs = apply(&mut state, EngineCommand::Tick { now_ms: 102_000 }).unwrap();
-    assert!(evs.iter().any(|e| matches!(
-        e,
-        EngineEvent::TimebankActivated {
-            deadline_ms: 122_000,
-            ..
-        }
-    )));
-
-    // Expire timebank at 122_000 -> auto-folds Seat 0!
-    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 122_000 }).unwrap();
+    assert!(!evs.iter().any(|e| matches!(e, EngineEvent::TimebankActivated { .. })));
     assert!(evs.iter().any(|e| matches!(
         e,
         EngineEvent::ActionApplied {
@@ -973,6 +966,8 @@ fn disconnect_grace_timer_timebank_and_pause() {
             ..
         }
     )));
+    // Player's unused timebank chips remain intact.
+    assert_eq!(state.seats[0].as_ref().unwrap().timebank_chips, 3);
     assert_eq!(state.phase, TablePhase::BetweenHands);
     assert!(state.is_chip_conserved());
 }
@@ -1197,6 +1192,7 @@ fn randomized_property_100k_hands_conservation_and_redaction() {
             max_buyin: 50_000,
             action_clock_ms: Some(10_000),
             timebank_initial_ms: 10_000,
+            timebank_max_chips: 3,
             timebank_replenish_hands: 5,
             disconnect_grace_ms: 15_000,
             allow_utg_straddle: rng.next_u32().is_multiple_of(2),
@@ -1208,6 +1204,7 @@ fn randomized_property_100k_hands_conservation_and_redaction() {
                 double_board,
             }),
             allow_rabbit_hunt: true,
+            require_buyin_approval: false,
         };
 
         let mut state = TableState::new(TableId(999), Some(ClubId(1)), cfg).unwrap();
@@ -1459,8 +1456,8 @@ fn pick_random_legal_action(
         if roll < 5 || seat.stack == 0 {
             return BetAction::Check;
         }
-        let max_allowed = match state.config.variant {
-            Variant::Nlh => seat.stack,
+        let max_allowed = match state.active_variant() {
+            Variant::Nlh | Variant::Roe => seat.stack,
             Variant::Plo4 => {
                 let pot: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
                     + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
@@ -1489,8 +1486,8 @@ fn pick_random_legal_action(
         }
 
         // Attempt a legal RaiseTo
-        let max_allowed = match state.config.variant {
-            Variant::Nlh => max_stack_target,
+        let max_allowed = match state.active_variant() {
+            Variant::Nlh | Variant::Roe => max_stack_target,
             Variant::Plo4 => {
                 let pot: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
                     + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
@@ -1843,15 +1840,9 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
 
     let (acting_id, _tok, acting_seat) = acting_info(&state);
 
-    // Regular clock expires at 11_000 -> activates timebank WITHOUT sitting out yet.
+    // Regular clock expires at 11_000 -> auto-folds directly AND immediately sets sitting_out = true!
     let evs = apply(&mut state, EngineCommand::Tick { now_ms: 11_000 }).unwrap();
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, EngineEvent::TimebankActivated { seat, .. } if *seat == acting_seat)));
-    assert!(!state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
-
-    // Timebank expires at 16_000 -> auto-folds AND immediately sets sitting_out = true!
-    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 16_000 }).unwrap();
+    assert!(!evs.iter().any(|e| matches!(e, EngineEvent::TimebankActivated { .. })));
     assert!(evs.iter().any(|e| matches!(
         e,
         EngineEvent::ActionApplied {
@@ -2401,6 +2392,12 @@ fn manual_timebank_activation_and_clock_preservation() {
         TableState::new(TableId(914), None, bad_cfg),
         Err(EngineError::InvalidConfig(_))
     ));
+    let mut bad_chips_cfg = base_config(Variant::Nlh);
+    bad_chips_cfg.timebank_max_chips = 11;
+    assert!(matches!(
+        TableState::new(TableId(9140), None, bad_chips_cfg),
+        Err(EngineError::InvalidConfig(_))
+    ));
 
     // timebank_initial_ms == 0 disables timebank.
     let mut zero_tb_cfg = base_config(Variant::Nlh);
@@ -2419,6 +2416,7 @@ fn manual_timebank_activation_and_clock_preservation() {
     .unwrap();
     let (zid, ztok, zseat) = acting_info(&zero_state);
     assert_eq!(zero_state.seats[zseat as usize].as_ref().unwrap().timebank_ms, 0);
+    assert_eq!(zero_state.seats[zseat as usize].as_ref().unwrap().timebank_chips, 0);
     assert!(apply(
         &mut zero_state,
         EngineCommand::ActivateTimebank {
@@ -2430,10 +2428,12 @@ fn manual_timebank_activation_and_clock_preservation() {
     )
     .is_err());
 
-    // Normal timebank: preserves remaining regular clock across manual activation, pause/resume, disconnect/reconnect.
+    // Multi-chip discrete timebank: 3 chips x 30s = 90s; stacking allowed, no fractional deductions, replenishment +1 chip.
     let mut cfg = base_config(Variant::Nlh);
     cfg.action_clock_ms = Some(15_000);
     cfg.timebank_initial_ms = 30_000;
+    cfg.timebank_max_chips = 3;
+    cfg.timebank_replenish_hands = 2;
     cfg.disconnect_grace_ms = 25_000;
     let mut state = TableState::new(TableId(916), None, cfg).unwrap();
     seat_players(&mut state, 2, 1_000);
@@ -2449,6 +2449,8 @@ fn manual_timebank_activation_and_clock_preservation() {
     .unwrap();
     let (pid, tok, seat) = acting_info(&state);
     assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(16_000));
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_chips, 3);
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 90_000);
 
     // Wrong player / stale token rejected.
     let other_id = if pid == UserId(1) { UserId(2) } else { UserId(1) };
@@ -2465,7 +2467,7 @@ fn manual_timebank_activation_and_clock_preservation() {
         Err(EngineError::StaleTurn)
     ));
 
-    // Manual activation at t=4_000 (12s regular left): extends deadline to 46_000 without forfeiting regular clock.
+    // 1st manual activation at t=4_000: consumes 1 chip (leaving 2 chips / 60s), extends deadline 16_000 -> 46_000.
     let evs = apply(
         &mut state,
         EngineCommand::ActivateTimebank {
@@ -2483,11 +2485,35 @@ fn manual_timebank_activation_and_clock_preservation() {
             ..
         }
     )));
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_chips, 2);
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 60_000);
     let pv = project_view(&state, Some(pid));
     assert!(pv.is_timebank_active);
     assert!(pv.using_timebank);
+    assert_eq!(pv.seats[seat as usize].as_ref().unwrap().timebank_chips, 2);
 
-    // Pause at t=6_000 (still 10s regular left): deducts 0 from timebank_ms and saves 10_000 regular ms.
+    // 2nd stacked activation at t=5_000: consumes 1 more chip (leaving 1 chip / 30s), extends deadline 46_000 -> 76_000.
+    let evs = apply(
+        &mut state,
+        EngineCommand::ActivateTimebank {
+            player_id: pid,
+            hand_id: 1,
+            turn_token: tok,
+            now_ms: 5_000,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::TimebankActivated {
+            deadline_ms: 76_000,
+            ..
+        }
+    )));
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_chips, 1);
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 30_000);
+
+    // Pause at t=6_000 (70_000ms left): no fractional deduction from timebank_ms or chips.
     apply(
         &mut state,
         EngineCommand::PauseTable {
@@ -2496,18 +2522,14 @@ fn manual_timebank_activation_and_clock_preservation() {
         },
     )
     .unwrap();
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_chips, 1);
     assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 30_000);
-    assert_eq!(
-        state.hand.as_ref().unwrap().timers.saved_regular_before_timebank_ms,
-        Some(10_000)
-    );
 
-    // Resume at t=100_000 -> action_deadline_ms = 140_000, timebank_started_at_ms = 110_000.
+    // Resume at t=100_000 -> action_deadline_ms = 170_000.
     apply(&mut state, EngineCommand::ResumeTable { now_ms: 100_000 }).unwrap();
-    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(140_000));
-    assert_eq!(state.hand.as_ref().unwrap().timers.timebank_started_at_ms, Some(110_000));
+    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(170_000));
 
-    // Disconnect at t=114_000 (4s into timebank) -> deducts 4_000 ms (leaving 26_000).
+    // Disconnect at t=114_000 -> no fractional deduction from timebank_ms or chips.
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -2517,13 +2539,10 @@ fn manual_timebank_activation_and_clock_preservation() {
         },
     )
     .unwrap();
-    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 26_000);
-    assert_eq!(
-        state.hand.as_ref().unwrap().timers.saved_regular_before_timebank_ms,
-        None
-    );
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_chips, 1);
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 30_000);
 
-    // Reconnect at t=120_000 -> action_deadline_ms = 146_000, timebank_started_at_ms = 120_000.
+    // Reconnect at t=120_000 -> action_deadline_ms = 176_000.
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -2533,22 +2552,35 @@ fn manual_timebank_activation_and_clock_preservation() {
         },
     )
     .unwrap();
-    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(146_000));
-    assert_eq!(state.hand.as_ref().unwrap().timers.timebank_started_at_ms, Some(120_000));
+    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(176_000));
 
-    // Act at t=125_000 (5s more into timebank) -> deducts 5_000 ms (21_000 remaining), resets is_timebank_active.
+    // Act (fold) at t=125_000 -> no fractional deduction (remains 1 chip / 30_000 ms), resets is_timebank_active.
     apply(
         &mut state,
         EngineCommand::PlayerAction {
             player_id: pid,
             turn_token: tok,
-            action: BetAction::Call,
+            action: BetAction::Fold,
             now_ms: 125_000,
         },
     )
     .unwrap();
-    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 21_000);
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_chips, 1);
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 30_000);
     assert!(!project_view(&state, Some(pid)).is_timebank_active);
+
+    // Hand 2 (multiple of replenish_hands=2): adds +1 chip (1 -> 2, 60_000 ms).
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(920),
+            force_bomb_pot: false,
+            now_ms: 130_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_chips, 2);
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 60_000);
 }
 
 #[test]
@@ -2680,4 +2712,173 @@ fn kicked_player_cannot_bypass_mid_hand_autofold_via_set_sit_out_false() {
     assert!(state.seats[1].is_none());
     assert!(state.seats[2].is_none());
     assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn roe_rotates_nlh_and_plo4_every_orbit_and_resets_on_rules_update() {
+    let mut cfg = base_config(Variant::Roe);
+    cfg.max_seats = 3;
+    let mut state = TableState::new(TableId(950), None, cfg.clone()).unwrap();
+    assert!(Variant::Roe.is_roe());
+    assert!(!Variant::Nlh.is_roe());
+    assert_eq!(state.active_variant(), Variant::Nlh);
+    seat_players(&mut state, 3, 2_000);
+
+    // Play 6 hands (2 full 3-player orbits):
+    // Hand 1 (dealer 0): NLH (2 hole cards)
+    // Hand 2 (dealer 1): NLH
+    // Hand 3 (dealer 2): NLH
+    // Hand 4 (dealer 0): flips to PLO4 (4 hole cards)
+    // Hand 5 (dealer 1): PLO4
+    // Hand 6 (dealer 2): PLO4
+    // Hand 7 (dealer 0): flips back to NLH
+    let expected_variants = [
+        Variant::Nlh,
+        Variant::Nlh,
+        Variant::Nlh,
+        Variant::Plo4,
+        Variant::Plo4,
+        Variant::Plo4,
+        Variant::Nlh,
+    ];
+    for (idx, &expected_var) in expected_variants.iter().enumerate() {
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: seed(951 + idx as u64),
+                force_bomb_pot: false,
+                now_ms: 1_000 + (idx as u64) * 100,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.active_variant(), expected_var, "hand {}", idx + 1);
+        let pv = project_view(&state, None);
+        assert_eq!(pv.active_variant, expected_var);
+        let expected_hole_len = if expected_var == Variant::Plo4 { 4 } else { 2 };
+        for slot in state.seats.iter().flatten() {
+            assert_eq!(slot.hole_cards.len(), expected_hole_len);
+        }
+        // Fold down to end hand quickly and check CompletedHandRecord.variant
+        let mut completed_record = None;
+        while state.phase == TablePhase::Betting {
+            let (pid, tok, _) = acting_info(&state);
+            let evs = apply(
+                &mut state,
+                EngineCommand::PlayerAction {
+                    player_id: pid,
+                    turn_token: tok,
+                    action: BetAction::Fold,
+                    now_ms: 1_050 + (idx as u64) * 100,
+                },
+            )
+            .unwrap();
+            for ev in evs {
+                if let EngineEvent::HandCompleted(rec) = ev {
+                    completed_record = Some(rec);
+                }
+            }
+        }
+        assert_eq!(completed_record.unwrap().variant, expected_var);
+    }
+
+    // Switching away to Plo4 and back to Roe resets ROE state to Nlh + anchor None.
+    let mut plo_cfg = cfg.clone();
+    plo_cfg.variant = Variant::Plo4;
+    apply(
+        &mut state,
+        EngineCommand::UpdateRules {
+            next_config: plo_cfg,
+            now_ms: 5_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.active_variant(), Variant::Plo4);
+    assert_eq!(state.roe_orbit_anchor_seat, None);
+
+    apply(
+        &mut state,
+        EngineCommand::UpdateRules {
+            next_config: cfg,
+            now_ms: 5_100,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.active_variant(), Variant::Nlh);
+    assert_eq!(state.roe_orbit_anchor_seat, None);
+}
+
+#[test]
+fn resume_inactive_table_clears_felt_while_mid_hand_resume_preserves_hand() {
+    let cfg = base_config(Variant::Nlh);
+    let mut state = TableState::new(TableId(952), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    // Start hand 1 and play to showdown/fold -> BetweenHands with last_hand populated.
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(952),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    let (p0, t0, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::Fold,
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert!(state.last_hand.is_some());
+
+    // Pause inactive table and resume -> felt must be completely clean!
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Inactivity".into(),
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    apply(&mut state, EngineCommand::ResumeTable { now_ms: 3_000 }).unwrap();
+    assert!(state.last_hand.is_none());
+    assert_eq!(state.phase, TablePhase::WaitingForHand);
+    for s in state.seats.iter().flatten() {
+        assert!(!s.in_hand);
+        assert!(!s.folded);
+        assert!(!s.all_in);
+        assert_eq!(s.street_bet, 0);
+        assert_eq!(s.total_committed, 0);
+        assert!(s.hole_cards.is_empty());
+        assert_eq!(s.revealed_mask, 0);
+        assert_eq!(s.pre_action, None);
+    }
+
+    // Mid-hand pause & resume preserves active hand.
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(953),
+            force_bomb_pot: false,
+            now_ms: 4_000,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Floor pause".into(),
+            now_ms: 4_500,
+        },
+    )
+    .unwrap();
+    apply(&mut state, EngineCommand::ResumeTable { now_ms: 5_500 }).unwrap();
+    assert!(state.hand.is_some());
+    assert_eq!(state.phase, TablePhase::Betting);
 }

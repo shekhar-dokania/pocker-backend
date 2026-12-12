@@ -406,6 +406,13 @@ fn seat_player(
         return Err(EngineError::WaitlistPriority);
     }
 
+    let tb_chips = if state.config.timebank_initial_ms > 0 {
+        state.config.timebank_max_chips
+    } else {
+        0
+    };
+    let timebank_ms = u64::from(tb_chips) * state.config.timebank_initial_ms;
+
     state.seats[seat as usize] = Some(SeatState {
         player_id,
         display_name,
@@ -417,7 +424,8 @@ fn seat_player(
         leaving_after_hand: false,
         straddle_enabled: false,
         connected: true,
-        timebank_ms: state.config.timebank_initial_ms,
+        timebank_ms,
+        timebank_chips: tb_chips,
         in_hand: false,
         hand_starting_stack: 0,
         folded: false,
@@ -597,23 +605,26 @@ fn activate_timebank(
     if hand.timers.grace_deadline_ms.is_some() {
         return Err(EngineError::InvalidAction("disconnect grace active"));
     }
-    if hand.timers.using_timebank {
-        return Err(EngineError::InvalidAction("timebank already active"));
-    }
-    if seat.timebank_ms == 0 {
+    if seat.timebank_chips == 0 || state.config.timebank_initial_ms == 0 {
         return Err(EngineError::InvalidAction("no timebank remaining"));
     }
     let old_adl = hand
         .timers
         .action_deadline_ms
         .ok_or(EngineError::InvalidAction("action clock disabled"))?;
-    let new_dl = old_adl.saturating_add(seat.timebank_ms);
+    let new_dl = old_adl.saturating_add(state.config.timebank_initial_ms);
     if now_ms >= new_dl {
         return Err(EngineError::StaleTurn);
     }
 
+    let seat_mut = state.seats[seat_idx as usize]
+        .as_mut()
+        .ok_or(EngineError::SeatEmpty(seat_idx))?;
+    seat_mut.timebank_chips -= 1;
+    seat_mut.timebank_ms = u64::from(seat_mut.timebank_chips) * state.config.timebank_initial_ms;
+
     hand.timers.using_timebank = true;
-    hand.timers.timebank_started_at_ms = Some(old_adl);
+    hand.timers.timebank_started_at_ms = Some(now_ms);
     hand.timers.saved_regular_before_timebank_ms = None;
     hand.timers.action_deadline_ms = Some(new_dl);
 
@@ -676,23 +687,42 @@ fn start_hand(
     let hand_id = HandId(state.hand_counter);
     state.last_hand = None;
 
-    // Replenish timebanks on cadence.
+    // Replenish timebanks on cadence (+1 discrete chip up to timebank_max_chips).
     if state.config.timebank_replenish_hands > 0
         && state
             .hand_counter
             .is_multiple_of(state.config.timebank_replenish_hands as u64)
+        && state.config.timebank_initial_ms > 0
     {
         for s in state.seats.iter_mut().flatten() {
-            s.timebank_ms = state.config.timebank_initial_ms;
+            if s.timebank_chips < state.config.timebank_max_chips {
+                s.timebank_chips += 1;
+            }
+            s.timebank_ms = u64::from(s.timebank_chips) * state.config.timebank_initial_ms;
         }
     }
 
-    // Advance dealer button clockwise.
-    let dealer_seat = match state.dealer_seat {
+    // Advance dealer button clockwise and rotate ROE variant once per full orbit.
+    let prev_dealer = state.dealer_seat;
+    let dealer_seat = match prev_dealer {
         None => eligible[0],
         Some(prev) => next_in_list_after(prev, &eligible, max_seats),
     };
     state.dealer_seat = Some(dealer_seat);
+
+    if state.config.variant == Variant::Roe {
+        if let (Some(anchor), Some(prev)) = (state.roe_orbit_anchor_seat, prev_dealer) {
+            if cw_dist(prev, dealer_seat, max_seats) >= cw_dist(prev, anchor, max_seats) {
+                state.roe_current_variant = match state.roe_current_variant {
+                    Variant::Nlh => Variant::Plo4,
+                    Variant::Plo4 | Variant::Roe => Variant::Nlh,
+                };
+                state.roe_orbit_anchor_seat = Some(dealer_seat);
+            }
+        } else if state.roe_orbit_anchor_seat.is_none() {
+            state.roe_orbit_anchor_seat = Some(dealer_seat);
+        }
+    }
 
     // Order participants clockwise starting left of dealer.
     let participants = clockwise_from(dealer_seat, &eligible, max_seats);
@@ -741,12 +771,13 @@ fn start_hand(
         s.pre_action = None;
     }
 
+    let active_var = state.active_variant();
     for &seat_idx in &participants {
         if let Some(s) = state.seats[seat_idx as usize].as_mut() {
             s.in_hand = true;
             s.hand_starting_stack = s.stack;
-            match state.config.variant {
-                Variant::Nlh => {
+            match active_var {
+                Variant::Nlh | Variant::Roe => {
                     let cards = deck
                         .deal::<2>()
                         .ok_or(EngineError::InvalidAction("deck exhausted"))?;
@@ -1159,8 +1190,26 @@ fn apply_new_config(state: &mut TableState, next_cfg: TableConfig, events: &mut 
     } else if new_len < state.seats.len() {
         state.seats.truncate(new_len);
     }
+    if next_cfg.variant == Variant::Roe {
+        if state.config.variant != Variant::Roe {
+            state.roe_current_variant = Variant::Nlh;
+            state.roe_orbit_anchor_seat = None;
+        }
+    } else {
+        state.roe_current_variant = next_cfg.variant;
+        state.roe_orbit_anchor_seat = None;
+    }
     state.config = next_cfg.clone();
     events.push(EngineEvent::RulesUpdated { config: next_cfg });
+}
+
+fn cw_dist(from: u8, to: u8, max: u8) -> u8 {
+    let d = (to + max - from) % max;
+    if d == 0 {
+        max
+    } else {
+        d
+    }
 }
 
 fn next_in_list_after(from_seat: u8, list: &[u8], max_seats: u8) -> u8 {
@@ -1549,7 +1598,10 @@ fn player_action(
         pots_sum + street_sum
     };
 
-    // Deduct used timebank if applicable and validate action.
+    let variant = state.active_variant();
+    let big_blind = state.config.big_blind;
+
+    // Validate and apply action.
     let (
         chips_committed,
         new_street_bet,
@@ -1563,17 +1615,8 @@ fn player_action(
             .as_mut()
             .ok_or(EngineError::SeatEmpty(seat_idx))?;
 
-        if hand.timers.using_timebank {
-            if let Some(started) = hand.timers.timebank_started_at_ms {
-                let used = now_ms.saturating_sub(started);
-                seat.timebank_ms = seat.timebank_ms.saturating_sub(used);
-            }
-        }
-
         let current_bet = hand.current_bet;
         let min_inc = hand.min_raise_increment;
-        let variant = state.config.variant;
-        let big_blind = state.config.big_blind;
 
         match action {
             BetAction::Fold => {
@@ -1638,7 +1681,7 @@ fn player_action(
                     return Err(EngineError::InvalidAction("bet amount out of bounds"));
                 }
                 let max_allowed = match variant {
-                    Variant::Nlh => seat.stack,
+                    Variant::Nlh | Variant::Roe => seat.stack,
                     Variant::Plo4 => {
                         plo_max_street_bet(0, seat.street_bet, total_pot_with_street).min(seat.stack)
                     }
@@ -1697,7 +1740,7 @@ fn player_action(
                     ));
                 }
                 let max_allowed = match variant {
-                    Variant::Nlh => max_stack_target,
+                    Variant::Nlh | Variant::Roe => max_stack_target,
                     Variant::Plo4 => {
                         plo_max_street_bet(current_bet, seat.street_bet, total_pot_with_street)
                             .min(max_stack_target)
@@ -1902,7 +1945,7 @@ fn finish_betting_round_inner(
         };
         let all_in_runout = players_with_chips(&state.seats) <= 1;
         settle_showdown(
-            state.config.variant,
+            state.active_variant(),
             state.config.max_seats,
             &mut state.seats,
             &mut hand,
@@ -2148,7 +2191,7 @@ fn run_out_and_settle(
     }
 
     settle_showdown(
-        state.config.variant,
+        state.active_variant(),
         state.config.max_seats,
         &mut state.seats,
         &mut hand,
@@ -2193,7 +2236,7 @@ fn complete_hand(
         timestamp_ms: now_ms,
         table_id: state.table_id,
         club_id: state.club_id,
-        variant: state.config.variant,
+        variant: state.active_variant(),
         small_blind: state.config.small_blind,
         big_blind: state.config.big_blind,
         ante: state.config.ante,
@@ -2369,28 +2412,14 @@ fn set_connection_state(
     }
 
     if state.phase == TablePhase::Betting {
-        let seat = state.seats[seat_idx as usize]
-            .as_mut()
-            .ok_or(EngineError::SeatEmpty(seat_idx))?;
         if let Some(hand) = state.hand.as_mut() {
             if hand.acting_seat == Some(seat_idx) {
                 if !connected {
                     // Pause action clock / timebank and start DisconnectGraceTimer.
                     if let Some(dl) = hand.timers.action_deadline_ms.take() {
                         hand.timers.saved_action_remaining_ms = Some(dl.saturating_sub(now_ms));
-                        if hand.timers.using_timebank {
-                            if let Some(started) = hand.timers.timebank_started_at_ms.take() {
-                                if now_ms >= started {
-                                    let used = now_ms - started;
-                                    seat.timebank_ms = seat.timebank_ms.saturating_sub(used);
-                                    hand.timers.saved_regular_before_timebank_ms = None;
-                                    hand.timers.saved_action_remaining_ms = Some(seat.timebank_ms);
-                                } else {
-                                    hand.timers.saved_regular_before_timebank_ms =
-                                        Some(started - now_ms);
-                                }
-                            }
-                        }
+                        hand.timers.timebank_started_at_ms = None;
+                        hand.timers.saved_regular_before_timebank_ms = None;
                     }
                     if state.paused {
                         hand.timers.saved_grace_remaining_ms =
@@ -2418,13 +2447,7 @@ fn set_connection_state(
                         if !state.paused {
                             hand.timers.action_deadline_ms = Some(now_ms.saturating_add(rem));
                             if hand.timers.using_timebank {
-                                let reg_rem = hand
-                                    .timers
-                                    .saved_regular_before_timebank_ms
-                                    .take()
-                                    .unwrap_or(0);
-                                hand.timers.timebank_started_at_ms =
-                                    Some(now_ms.saturating_add(reg_rem));
+                                hand.timers.timebank_started_at_ms = Some(now_ms);
                             }
                         } else {
                             hand.timers.saved_action_remaining_ms = Some(rem);
@@ -2453,21 +2476,8 @@ fn pause_table(
     if let Some(hand) = state.hand.as_mut() {
         if let Some(dl) = hand.timers.action_deadline_ms.take() {
             hand.timers.saved_action_remaining_ms = Some(dl.saturating_sub(now_ms));
-            if hand.timers.using_timebank {
-                if let Some(started) = hand.timers.timebank_started_at_ms.take() {
-                    if now_ms >= started {
-                        let used = now_ms - started;
-                        if let Some(seat_idx) = hand.acting_seat {
-                            if let Some(seat) = state.seats[seat_idx as usize].as_mut() {
-                                seat.timebank_ms = seat.timebank_ms.saturating_sub(used);
-                            }
-                        }
-                        hand.timers.saved_regular_before_timebank_ms = None;
-                    } else {
-                        hand.timers.saved_regular_before_timebank_ms = Some(started - now_ms);
-                    }
-                }
-            }
+            hand.timers.timebank_started_at_ms = None;
+            hand.timers.saved_regular_before_timebank_ms = None;
         }
         if let Some(dl) = hand.timers.grace_deadline_ms.take() {
             hand.timers.saved_grace_remaining_ms = Some(dl.saturating_sub(now_ms));
@@ -2499,12 +2509,7 @@ fn resume_table(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEven
             if let Some(rem) = hand.timers.saved_action_remaining_ms.take() {
                 hand.timers.action_deadline_ms = Some(now_ms.saturating_add(rem));
                 if hand.timers.using_timebank {
-                    let reg_rem = hand
-                        .timers
-                        .saved_regular_before_timebank_ms
-                        .take()
-                        .unwrap_or(0);
-                    hand.timers.timebank_started_at_ms = Some(now_ms.saturating_add(reg_rem));
+                    hand.timers.timebank_started_at_ms = Some(now_ms);
                 }
             }
         }
@@ -2512,6 +2517,20 @@ fn resume_table(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEven
             if let Some(rem) = rit.paused_remaining_ms.take() {
                 rit.deadline_ms = now_ms.saturating_add(rem);
             }
+        }
+    } else {
+        // Clean felt on resume of an inactive table (preserve mid-hand pause/resume above).
+        state.last_hand = None;
+        state.phase = TablePhase::WaitingForHand;
+        for s in state.seats.iter_mut().flatten() {
+            s.in_hand = false;
+            s.folded = false;
+            s.all_in = false;
+            s.street_bet = 0;
+            s.total_committed = 0;
+            s.hole_cards.clear();
+            s.revealed_mask = 0;
+            s.pre_action = None;
         }
     }
 
@@ -2623,13 +2642,12 @@ fn tick(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEvent>) -> R
 
     if state.phase == TablePhase::Betting {
         // Determine if grace timer or action clock/timebank expired.
-        let (acting_seat, turn_token, grace_dl, action_dl, using_tb) = match state.hand.as_ref() {
+        let (acting_seat, turn_token, grace_dl, action_dl) = match state.hand.as_ref() {
             Some(h) => (
                 h.acting_seat,
                 h.turn_token,
                 h.timers.grace_deadline_ms,
                 h.timers.action_deadline_ms,
-                h.timers.using_timebank,
             ),
             None => return Ok(()),
         };
@@ -2646,43 +2664,7 @@ fn tick(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEvent>) -> R
 
         if let Some(adl) = action_dl {
             if now_ms >= adl {
-                if !using_tb {
-                    let tb = state.seats[seat_idx as usize]
-                        .as_ref()
-                        .map(|s| s.timebank_ms)
-                        .unwrap_or(0);
-                    let pid = state.seats[seat_idx as usize]
-                        .as_ref()
-                        .map(|s| s.player_id)
-                        .unwrap_or(UserId(0));
-                    if tb > 0 {
-                        let tb_dl = adl.saturating_add(tb);
-                        if now_ms >= tb_dl {
-                            if let Some(s) = state.seats[seat_idx as usize].as_mut() {
-                                s.timebank_ms = 0;
-                            }
-                            execute_auto_check_or_fold(
-                                state, seat_idx, turn_token, now_ms, events,
-                            )?;
-                        } else if let Some(hand) = state.hand.as_mut() {
-                            hand.timers.using_timebank = true;
-                            hand.timers.timebank_started_at_ms = Some(adl);
-                            hand.timers.action_deadline_ms = Some(tb_dl);
-                            events.push(EngineEvent::TimebankActivated {
-                                seat: seat_idx,
-                                player_id: pid,
-                                deadline_ms: tb_dl,
-                            });
-                        }
-                    } else {
-                        execute_auto_check_or_fold(state, seat_idx, turn_token, now_ms, events)?;
-                    }
-                } else {
-                    if let Some(s) = state.seats[seat_idx as usize].as_mut() {
-                        s.timebank_ms = 0;
-                    }
-                    execute_auto_check_or_fold(state, seat_idx, turn_token, now_ms, events)?;
-                }
+                execute_auto_check_or_fold(state, seat_idx, turn_token, now_ms, events)?;
             }
         }
     }

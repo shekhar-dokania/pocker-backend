@@ -42,6 +42,7 @@ fn default_cfg(variant: Variant) -> TableConfig {
         max_buyin: 10_000,
         action_clock_ms: Some(15_000),
         timebank_initial_ms: 30_000,
+        timebank_max_chips: 3,
         timebank_replenish_hands: 10,
         disconnect_grace_ms: 25_000,
         allow_utg_straddle: false,
@@ -52,6 +53,7 @@ fn default_cfg(variant: Variant) -> TableConfig {
             double_board: true,
         }),
         allow_rabbit_hunt: true,
+        require_buyin_approval: false,
     }
 }
 
@@ -2537,8 +2539,38 @@ fn ws_manual_timebank_and_http_validation() {
     };
     assert!(ts.is_timebank_active);
     assert!(ts.turn_remaining_ms > 15_000);
+    assert_eq!(ts.timebank_chip_ms, 30_000);
+    assert_eq!(
+        ts.seats.iter().find(|s| s.seat == 0).unwrap().timebank_chips,
+        2
+    );
 
-    // Duplicate ActivateTimebank while already active -> rejected with IllegalAction.
+    // Multi-chip stacking: 2nd and 3rd ActivateTimebank succeed (chips 2 -> 1 -> 0); 4th is rejected with IllegalAction.
+    for expected_remaining_chips in [1u32, 0u32] {
+        c1.send_envelope(ClientPayload::ActivateTimebank(ActivateTimebankCmd {
+            hand_id: hid,
+            turn_token: tok,
+        }));
+        let ack_stack = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+        assert!(matches!(
+            ack_stack.payload,
+            Some(ServerPayload::ActionAck(ActionAck {
+                accepted: true,
+                reason: ActionRejectReason::None,
+                ..
+            }))
+        ));
+        let snap_stack = c1.recv_until(|e| {
+            matches!(
+                e.payload,
+                Some(ServerPayload::Snapshot(ref s))
+                    if s.seats.iter().any(|st| st.seat == 0 && st.timebank_chips == expected_remaining_chips)
+            )
+        });
+        assert!(matches!(snap_stack.payload, Some(ServerPayload::Snapshot(_))));
+    }
+
+    // 4th ActivateTimebank when 0 chips remain -> rejected with IllegalAction.
     c1.send_envelope(ClientPayload::ActivateTimebank(ActivateTimebankCmd {
         hand_id: hid,
         turn_token: tok,

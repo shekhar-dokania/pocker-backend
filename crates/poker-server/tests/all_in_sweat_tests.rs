@@ -203,6 +203,7 @@ fn setup_two_player_table(
                 max_buyin: 5_000,
                 action_clock_ms: Some(15_000),
                 timebank_initial_ms: 30_000,
+                timebank_max_chips: 3,
                 timebank_replenish_hands: 10,
                 disconnect_grace_ms: 30_000,
                 allow_utg_straddle: false,
@@ -210,6 +211,7 @@ fn setup_two_player_table(
                 allow_run_it_twice: allow_rit,
                 bomb_pot_rule: None,
                 allow_rabbit_hunt: true,
+                require_buyin_approval: false,
             },
         })
         .unwrap();

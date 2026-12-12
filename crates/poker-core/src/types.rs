@@ -78,6 +78,16 @@ pub enum Variant {
     Nlh,
     /// Pot-Limit Omaha 4-card (4 hole cards, exact 2-of-4 hand eval, pot-limit bets).
     Plo4,
+    /// Round of Each (`NLH <-> PLO4` alternating every full dealer orbit).
+    Roe,
+}
+
+impl Variant {
+    /// Returns `true` if this variant is Round of Each (`NLH <-> PLO4`).
+    #[inline]
+    pub const fn is_roe(self) -> bool {
+        matches!(self, Self::Roe)
+    }
 }
 
 /// Bomb pot scheduling rule for a table.
@@ -104,7 +114,7 @@ pub enum BombPotRule {
 /// Table rules and timer configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableConfig {
-    /// Game variant (`Nlh` or `Plo4`).
+    /// Game variant (`Nlh`, `Plo4`, or `Roe`).
     pub variant: Variant,
     /// Maximum number of seats (`2..=9`).
     pub max_seats: u8,
@@ -122,8 +132,10 @@ pub struct TableConfig {
     pub max_buyin: u64,
     /// Optional per-turn action clock in milliseconds (`None` = unlimited).
     pub action_clock_ms: Option<u64>,
-    /// Initial and replenished timebank reserve in milliseconds.
+    /// Per-chip timebank duration in milliseconds (`0` disables timebank).
     pub timebank_initial_ms: u64,
+    /// Maximum discrete timebank chips per player (`0..=10`).
+    pub timebank_max_chips: u8,
     /// Number of hands between timebank replenishments (`0` = never replenish).
     pub timebank_replenish_hands: u32,
     /// Grace timer duration in milliseconds when the acting player is disconnected.
@@ -138,6 +150,8 @@ pub struct TableConfig {
     pub bomb_pot_rule: Option<BombPotRule>,
     /// Whether Rabbit Hunting is permitted when a hand ends before the River without showdown.
     pub allow_rabbit_hunt: bool,
+    /// Whether player buy-ins and reloads require floor/host approval (`false` = instant).
+    pub require_buyin_approval: bool,
 }
 
 impl TableConfig {
@@ -162,6 +176,11 @@ impl TableConfig {
         if self.timebank_initial_ms > 120_000 {
             return Err(EngineError::InvalidConfig(
                 "timebank_initial_ms must be <= 120_000",
+            ));
+        }
+        if self.timebank_max_chips > 10 {
+            return Err(EngineError::InvalidConfig(
+                "timebank_max_chips must be <= 10",
             ));
         }
         if let Some(BombPotRule::EveryNHands { n: 0, .. }) = self.bomb_pot_rule {
@@ -1083,6 +1102,8 @@ pub struct SeatView {
     pub all_in: bool,
     /// Remaining timebank reserve in milliseconds.
     pub timebank_ms: u64,
+    /// Remaining discrete timebank chips.
+    pub timebank_chips: u8,
     /// Queued pre-action (redacted to `None` for non-owning viewers).
     pub pre_action: Option<PreAction>,
     /// Redacted hole cards (always visible to owning `viewer`, otherwise masked by `revealed_mask`).
@@ -1102,6 +1123,8 @@ pub struct PlayerView {
     pub viewer: Option<UserId>,
     /// Active table configuration.
     pub config: TableConfig,
+    /// Active concrete gameplay variant (`Nlh` or `Plo4`; reflects current ROE rotation).
+    pub active_variant: Variant,
     /// Current lifecycle phase.
     pub phase: TablePhase,
     /// Whether the table is paused.

@@ -173,6 +173,7 @@ fn build_table_config(idx: usize, seats: u8) -> TableConfig {
         max_buyin: 20_000,
         action_clock_ms: Some(15_000),
         timebank_initial_ms: 30_000,
+        timebank_max_chips: 3,
         timebank_replenish_hands: 10,
         disconnect_grace_ms: 25_000,
         allow_utg_straddle: true,
@@ -188,6 +189,7 @@ fn build_table_config(idx: usize, seats: u8) -> TableConfig {
             None
         },
         allow_rabbit_hunt: true,
+        require_buyin_approval: false,
     }
 }
 
@@ -376,7 +378,7 @@ pub fn run_bench_arena(config: BenchConfig) -> Result<BenchReport, String> {
                         },
                     );
                 } else {
-                    let mask = if state.config.variant == Variant::Plo4 {
+                    let mask = if state.active_variant() == Variant::Plo4 {
                         ShowMask::Custom(0b0011)
                     } else {
                         ShowMask::First
@@ -895,6 +897,7 @@ pub fn run_club_to_export_acceptance_flow() -> Result<ClubAcceptanceSummary, Str
         max_buyin: 20_000,
         action_clock_ms: Some(15_000),
         timebank_initial_ms: 30_000,
+        timebank_max_chips: 3,
         timebank_replenish_hands: 10,
         disconnect_grace_ms: 25_000,
         allow_utg_straddle: true,
@@ -905,6 +908,7 @@ pub fn run_club_to_export_acceptance_flow() -> Result<ClubAcceptanceSummary, Str
             double_board: true,
         }),
         allow_rabbit_hunt: true,
+        require_buyin_approval: false,
     };
     let template = clubs
         .save_table_template(

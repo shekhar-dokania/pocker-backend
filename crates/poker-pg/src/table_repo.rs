@@ -69,12 +69,16 @@ struct TableConfigDto {
     max_buyin: u64,
     action_clock_ms: Option<u64>,
     timebank_initial_ms: u64,
+    #[serde(default)]
+    timebank_max_chips: Option<u8>,
     timebank_replenish_hands: u32,
     disconnect_grace_ms: u64,
     allow_utg_straddle: bool,
     allow_mississippi_straddle: bool,
     allow_run_it_twice: bool,
     allow_rabbit_hunt: bool,
+    #[serde(default)]
+    require_buyin_approval: bool,
 }
 
 impl From<&TableConfig> for TableConfigDto {
@@ -82,6 +86,7 @@ impl From<&TableConfig> for TableConfigDto {
         Self {
             variant: match c.variant {
                 Variant::Plo4 => "Plo4".to_owned(),
+                Variant::Roe => "Roe".to_owned(),
                 Variant::Nlh => "Nlh".to_owned(),
             },
             max_seats: c.max_seats,
@@ -93,21 +98,32 @@ impl From<&TableConfig> for TableConfigDto {
             max_buyin: c.max_buyin,
             action_clock_ms: c.action_clock_ms,
             timebank_initial_ms: c.timebank_initial_ms,
+            timebank_max_chips: Some(c.timebank_max_chips),
             timebank_replenish_hands: c.timebank_replenish_hands,
             disconnect_grace_ms: c.disconnect_grace_ms,
             allow_utg_straddle: c.allow_utg_straddle,
             allow_mississippi_straddle: c.allow_mississippi_straddle,
             allow_run_it_twice: c.allow_run_it_twice,
             allow_rabbit_hunt: c.allow_rabbit_hunt,
+            require_buyin_approval: c.require_buyin_approval,
         }
     }
 }
 
 impl From<TableConfigDto> for TableConfig {
     fn from(d: TableConfigDto) -> Self {
+        let timebank_max_chips = d.timebank_max_chips.unwrap_or_else(|| {
+            if d.timebank_initial_ms > 0 {
+                3
+            } else {
+                0
+            }
+        });
         Self {
             variant: if d.variant.eq_ignore_ascii_case("plo4") {
                 Variant::Plo4
+            } else if d.variant.eq_ignore_ascii_case("roe") {
+                Variant::Roe
             } else {
                 Variant::Nlh
             },
@@ -120,6 +136,7 @@ impl From<TableConfigDto> for TableConfig {
             max_buyin: d.max_buyin,
             action_clock_ms: d.action_clock_ms,
             timebank_initial_ms: d.timebank_initial_ms,
+            timebank_max_chips,
             timebank_replenish_hands: d.timebank_replenish_hands,
             disconnect_grace_ms: d.disconnect_grace_ms,
             allow_utg_straddle: d.allow_utg_straddle,
@@ -127,6 +144,7 @@ impl From<TableConfigDto> for TableConfig {
             allow_run_it_twice: d.allow_run_it_twice,
             bomb_pot_rule: None,
             allow_rabbit_hunt: d.allow_rabbit_hunt,
+            require_buyin_approval: d.require_buyin_approval,
         }
     }
 }

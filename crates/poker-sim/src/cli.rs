@@ -428,6 +428,7 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
                 is_straddling: false,
                 avatar_id: String::new(),
                 equity_bps: None,
+                timebank_chips: u32::from(s.timebank_chips),
             }
         })
         .collect();
@@ -436,8 +437,8 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
     TableSnapshot {
         table_id: format!("tbl-{}", state.table_id.0),
         table_name: "Local Interactive Table".to_owned(),
-        variant: match state.config.variant {
-            Variant::Nlh => GameVariant::Nlh,
+        variant: match state.active_variant() {
+            Variant::Nlh | Variant::Roe => GameVariant::Nlh,
             Variant::Plo4 => GameVariant::Plo4,
         },
         max_seats: u32::from(state.config.max_seats),
@@ -472,6 +473,10 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         is_all_in_runout: false,
         post_hand_remaining_ms: 0,
         is_timebank_active: view.is_timebank_active,
+        is_roe: state.config.variant.is_roe(),
+        require_buyin_approval: state.config.require_buyin_approval,
+        pending_buyin_request_count: 0,
+        timebank_chip_ms: state.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
     }
 }
 
@@ -487,6 +492,7 @@ fn run_local_interactive(user_id: u64) -> Result<(), String> {
         max_buyin: 20_000,
         action_clock_ms: Some(15_000),
         timebank_initial_ms: 30_000,
+        timebank_max_chips: 3,
         timebank_replenish_hands: 10,
         disconnect_grace_ms: 25_000,
         allow_utg_straddle: true,
@@ -494,6 +500,7 @@ fn run_local_interactive(user_id: u64) -> Result<(), String> {
         allow_run_it_twice: true,
         bomb_pot_rule: None,
         allow_rabbit_hunt: true,
+        require_buyin_approval: false,
     };
     let mut state =
         TableState::new(TableId(1), Some(ClubId(1)), cfg).map_err(|e| format!("{e}"))?;

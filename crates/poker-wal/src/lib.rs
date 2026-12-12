@@ -62,6 +62,7 @@ mod tests {
             max_buyin: 20_000,
             action_clock_ms: Some(15_000),
             timebank_initial_ms: 30_000,
+            timebank_max_chips: 3,
             timebank_replenish_hands: 10,
             disconnect_grace_ms: 25_000,
             allow_utg_straddle: false,
@@ -69,6 +70,7 @@ mod tests {
             allow_run_it_twice: allow_rit,
             bomb_pot_rule: None,
             allow_rabbit_hunt: true,
+            require_buyin_approval: false,
         }
     }
 
@@ -600,6 +602,7 @@ mod tests {
             max_buyin: 50_000,
             action_clock_ms: Some(15_000),
             timebank_initial_ms: 30_000,
+            timebank_max_chips: 3,
             timebank_replenish_hands: 5,
             disconnect_grace_ms: 25_000,
             allow_utg_straddle: true,
@@ -611,6 +614,7 @@ mod tests {
                 double_board: true,
             }),
             allow_rabbit_hunt: true,
+            require_buyin_approval: false,
         };
 
         let policy = SnapshotPolicy {
@@ -810,5 +814,185 @@ mod tests {
             block_on(WalTableSession::recover(store, TableId(42), 200_500, policy, None)).unwrap();
         assert_eq!(recovered.wal_seq(), seq_before + 1);
         assert_recovered_conservation(recovered.state()).unwrap();
+    }
+
+    #[test]
+    fn v1_wal_and_snapshot_decode_compat_and_v2_preserves_new_fields() {
+        // Construct a synthetic V1 WAL frame (`PWF1`) with TableCreated and verify decoding.
+        let mut v1_payload = Vec::new();
+        v1_payload.extend_from_slice(b"PWF1");
+        v1_payload.extend_from_slice(&77u64.to_le_bytes()); // table_id
+        v1_payload.extend_from_slice(&1u64.to_le_bytes()); // wal_seq
+        v1_payload.extend_from_slice(&1_000u64.to_le_bytes()); // timestamp_ms
+        v1_payload.push(0); // WalPayload::TableCreated
+        v1_payload.push(0); // club_id: None
+        // V1 TableConfig:
+        v1_payload.push(1); // Variant::Plo4
+        v1_payload.push(6); // max_seats
+        v1_payload.extend_from_slice(&50u64.to_le_bytes()); // sb
+        v1_payload.extend_from_slice(&100u64.to_le_bytes()); // bb
+        v1_payload.extend_from_slice(&0u64.to_le_bytes()); // ante
+        v1_payload.push(0); // bba
+        v1_payload.extend_from_slice(&1_000u64.to_le_bytes()); // min_buyin
+        v1_payload.extend_from_slice(&20_000u64.to_le_bytes()); // max_buyin
+        v1_payload.push(1); // action_clock_ms: Some
+        v1_payload.extend_from_slice(&15_000u64.to_le_bytes());
+        v1_payload.extend_from_slice(&30_000u64.to_le_bytes()); // timebank_initial_ms
+        v1_payload.extend_from_slice(&10u32.to_le_bytes()); // timebank_replenish_hands
+        v1_payload.extend_from_slice(&25_000u64.to_le_bytes()); // disconnect_grace_ms
+        v1_payload.push(0); // allow_utg_straddle
+        v1_payload.push(0); // allow_mississippi_straddle
+        v1_payload.push(1); // allow_run_it_twice
+        v1_payload.push(0); // bomb_pot_rule: None
+        v1_payload.push(1); // allow_rabbit_hunt
+
+        let mut v1_frame = Vec::new();
+        v1_frame.extend_from_slice(&(v1_payload.len() as u32).to_le_bytes());
+        v1_frame.extend_from_slice(&v1_payload);
+        v1_frame.extend_from_slice(&crc32(&v1_payload).to_le_bytes());
+
+        let decoded_v1 = decode_wal_frames(&v1_frame, false).unwrap();
+        assert_eq!(decoded_v1.len(), 1);
+        match &decoded_v1[0].payload {
+            WalPayload::TableCreated { config, .. } => {
+                assert_eq!(config.variant, Variant::Plo4);
+                assert!(!config.require_buyin_approval);
+                assert_eq!(config.timebank_max_chips, 3);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Construct a synthetic V1 snapshot (`PWS1`) with 1 occupied seat and verify decoding.
+        let mut v1_snap = Vec::new();
+        v1_snap.extend_from_slice(b"PWS1");
+        v1_snap.extend_from_slice(&2u64.to_le_bytes()); // wal_seq
+        v1_snap.extend_from_slice(&2_000u64.to_le_bytes()); // timestamp_ms
+        // write_table_state_base V1:
+        v1_snap.extend_from_slice(&77u64.to_le_bytes()); // table_id
+        v1_snap.push(0); // club_id: None
+        v1_snap.extend_from_slice(&v1_payload[30..]); // V1 TableConfig bytes
+        v1_snap.push(0); // pending_config: None
+        v1_snap.push(0); // phase: WaitingForHand
+        v1_snap.push(0); // paused
+        v1_snap.push(0); // pause_reason: None
+        v1_snap.extend_from_slice(&1u32.to_le_bytes()); // seats.len = 1
+        v1_snap.push(1); // seat 0 = Some
+        v1_snap.extend_from_slice(&9u64.to_le_bytes()); // player_id
+        v1_snap.extend_from_slice(&3u32.to_le_bytes()); // display_name len
+        v1_snap.extend_from_slice(b"Bob");
+        v1_snap.extend_from_slice(&5_000u64.to_le_bytes()); // stack
+        v1_snap.extend_from_slice(&0u64.to_le_bytes()); // pending_topup
+        v1_snap.extend_from_slice(&0u64.to_le_bytes()); // street_bet
+        v1_snap.extend_from_slice(&0u64.to_le_bytes()); // total_committed
+        v1_snap.push(0); // sitting_out
+        v1_snap.push(0); // leaving_after_hand
+        v1_snap.push(0); // straddle_enabled
+        v1_snap.push(1); // connected
+        v1_snap.extend_from_slice(&30_000u64.to_le_bytes()); // timebank_ms
+        v1_snap.push(0); // in_hand
+        v1_snap.extend_from_slice(&0u64.to_le_bytes()); // hand_starting_stack
+        v1_snap.push(0); // folded
+        v1_snap.push(0); // all_in
+        v1_snap.push(0); // acted_this_round
+        v1_snap.push(0); // acted_on_full_raise
+        v1_snap.extend_from_slice(&0u32.to_le_bytes()); // hole_cards len
+        v1_snap.push(0); // revealed_mask
+        v1_snap.push(0); // pre_action: None
+        v1_snap.extend_from_slice(&0u32.to_le_bytes()); // waitlist len
+        v1_snap.push(0); // dealer_seat: None
+        v1_snap.extend_from_slice(&0u64.to_le_bytes()); // hand_counter
+        v1_snap.extend_from_slice(&1u64.to_le_bytes()); // next_turn_token
+        v1_snap.push(0); // queued_bomb_pot: None
+        v1_snap.extend_from_slice(&0u32.to_le_bytes()); // grants len
+        v1_snap.extend_from_slice(&5_000u64.to_le_bytes()); // total_in
+        v1_snap.extend_from_slice(&0u64.to_le_bytes()); // total_out
+        v1_snap.extend_from_slice(&8_000u64.to_le_bytes()); // rit_offer_timeout_ms
+        v1_snap.extend_from_slice(&45_000u64.to_le_bytes()); // waitlist_claim_timeout_ms
+        v1_snap.extend_from_slice(&0u32.to_le_bytes()); // hand_commands len
+        v1_snap.extend_from_slice(&0u32.to_le_bytes()); // applied_billing_ticks len
+        v1_snap.extend_from_slice(&0u32.to_le_bytes()); // applied_ledger_grants len
+
+        let mut v1_snap_compressed = compress_bytes(&v1_snap);
+        v1_snap_compressed.extend_from_slice(&crc32(&v1_snap_compressed).to_le_bytes());
+        let decoded_snap = decode_snapshot(&v1_snap_compressed).unwrap();
+        assert_eq!(decoded_snap.base_state.config.variant, Variant::Plo4);
+        assert_eq!(decoded_snap.base_state.config.timebank_max_chips, 3);
+        assert_eq!(
+            decoded_snap.base_state.seats[0].as_ref().unwrap().timebank_chips,
+            1
+        );
+
+        // V2 roundtrip preserves ROE, roe_current_variant, roe_orbit_anchor_seat, require_buyin_approval, timebank_max_chips, timebank_chips.
+        let store = FaultInjectingWalStore::new();
+        let mut cfg = test_config(false);
+        cfg.variant = Variant::Roe;
+        cfg.require_buyin_approval = true;
+        cfg.timebank_max_chips = 5;
+        let mut session = block_on(WalTableSession::create(
+            store.clone(),
+            TableId(88),
+            None,
+            cfg,
+            1_000,
+            SnapshotPolicy {
+                every_n_hands: 1,
+                interval_ms: 0,
+            },
+        ))
+        .unwrap();
+        for (seat, uid, name) in [(0u8, 1u64, "A"), (1, 2, "B")] {
+            block_on(session.apply_command(
+                EngineCommand::SeatPlayer {
+                    player_id: UserId(uid),
+                    display_name: name.into(),
+                    seat,
+                    buyin: 5_000,
+                    now_ms: 1_100,
+                },
+                1_100,
+            ))
+            .unwrap();
+        }
+        // Play 2 hands so ROE rotates from Nlh -> Plo4 on hand 3 (heads-up anchor=0, dealer=1, dealer=0).
+        for h in 0..3 {
+            block_on(session.apply_command(
+                EngineCommand::StartHand {
+                    rng_seed: [h as u8; 32],
+                    force_bomb_pot: false,
+                    now_ms: 2_000 + h * 1_000,
+                },
+                2_000 + h * 1_000,
+            ))
+            .unwrap();
+            if h < 2 {
+                while session.state().hand.is_some() {
+                    let a = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
+                    let pid = session.state().seats[a as usize].as_ref().unwrap().player_id;
+                    let tok = session.state().hand.as_ref().unwrap().turn_token;
+                    block_on(session.apply_command(
+                        EngineCommand::PlayerAction {
+                            player_id: pid,
+                            turn_token: tok,
+                            action: BetAction::Fold,
+                            now_ms: 2_100 + h * 1_000,
+                        },
+                        2_100 + h * 1_000,
+                    ))
+                    .unwrap();
+                }
+            }
+        }
+        assert_eq!(session.state().active_variant(), Variant::Plo4);
+        let expected_state = session.state().clone();
+        let (recovered, _) =
+            block_on(WalTableSession::recover(store, TableId(88), 4_000, SnapshotPolicy::default(), None))
+                .unwrap();
+        assert_eq!(recovered.state(), &expected_state);
+        assert!(recovered.state().config.require_buyin_approval);
+        assert_eq!(recovered.state().config.timebank_max_chips, 5);
+        assert_eq!(
+            recovered.state().seats[0].as_ref().unwrap().timebank_chips,
+            5
+        );
     }
 }

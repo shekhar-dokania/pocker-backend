@@ -245,6 +245,10 @@ message TableSnapshot {
   bool is_all_in_runout = 30;
   uint32 post_hand_remaining_ms = 31;
   bool is_timebank_active = 32;
+  bool is_roe = 33;
+  bool require_buyin_approval = 34;
+  uint32 pending_buyin_request_count = 35;
+  uint32 timebank_chip_ms = 36;
 }
 
 // Pot and eligible seat list.
@@ -268,6 +272,7 @@ message SeatView {
   bool is_straddling = 11;
   string avatar_id = 12;
   optional uint32 equity_bps = 13;
+  uint32 timebank_chips = 14;
 }
 
 // Incremental redacted table state update for low-bandwidth delta sync.

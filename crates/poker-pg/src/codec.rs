@@ -21,6 +21,8 @@ pub(crate) struct TableConfigDto {
     pub max_buyin: u64,
     pub action_clock_ms: Option<u64>,
     pub timebank_initial_ms: u64,
+    #[serde(default)]
+    pub timebank_max_chips: Option<u8>,
     pub timebank_replenish_hands: u32,
     pub disconnect_grace_ms: u64,
     pub allow_utg_straddle: bool,
@@ -28,6 +30,8 @@ pub(crate) struct TableConfigDto {
     pub allow_run_it_twice: bool,
     pub bomb_pot_rule: Option<BombPotRuleDto>,
     pub allow_rabbit_hunt: bool,
+    #[serde(default)]
+    pub require_buyin_approval: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +53,7 @@ impl From<&TableConfig> for TableConfigDto {
             variant: match c.variant {
                 Variant::Nlh => "Nlh".to_owned(),
                 Variant::Plo4 => "Plo4".to_owned(),
+                Variant::Roe => "Roe".to_owned(),
             },
             max_seats: c.max_seats,
             small_blind: c.small_blind,
@@ -59,6 +64,7 @@ impl From<&TableConfig> for TableConfigDto {
             max_buyin: c.max_buyin,
             action_clock_ms: c.action_clock_ms,
             timebank_initial_ms: c.timebank_initial_ms,
+            timebank_max_chips: Some(c.timebank_max_chips),
             timebank_replenish_hands: c.timebank_replenish_hands,
             disconnect_grace_ms: c.disconnect_grace_ms,
             allow_utg_straddle: c.allow_utg_straddle,
@@ -79,15 +85,25 @@ impl From<&TableConfig> for TableConfigDto {
                 },
             }),
             allow_rabbit_hunt: c.allow_rabbit_hunt,
+            require_buyin_approval: c.require_buyin_approval,
         }
     }
 }
 
 impl From<TableConfigDto> for TableConfig {
     fn from(d: TableConfigDto) -> Self {
+        let timebank_max_chips = d.timebank_max_chips.unwrap_or_else(|| {
+            if d.timebank_initial_ms > 0 {
+                3
+            } else {
+                0
+            }
+        });
         Self {
-            variant: if d.variant == "Plo4" {
+            variant: if d.variant.eq_ignore_ascii_case("plo4") {
                 Variant::Plo4
+            } else if d.variant.eq_ignore_ascii_case("roe") {
+                Variant::Roe
             } else {
                 Variant::Nlh
             },
@@ -100,6 +116,7 @@ impl From<TableConfigDto> for TableConfig {
             max_buyin: d.max_buyin,
             action_clock_ms: d.action_clock_ms,
             timebank_initial_ms: d.timebank_initial_ms,
+            timebank_max_chips,
             timebank_replenish_hands: d.timebank_replenish_hands,
             disconnect_grace_ms: d.disconnect_grace_ms,
             allow_utg_straddle: d.allow_utg_straddle,
@@ -120,6 +137,7 @@ impl From<TableConfigDto> for TableConfig {
                 },
             }),
             allow_rabbit_hunt: d.allow_rabbit_hunt,
+            require_buyin_approval: d.require_buyin_approval,
         }
     }
 }
@@ -153,6 +171,7 @@ impl From<&ClubGuardrails> for ClubGuardrailsDto {
                 .map(|v| match v {
                     Variant::Nlh => "Nlh".to_owned(),
                     Variant::Plo4 => "Plo4".to_owned(),
+                    Variant::Roe => "Roe".to_owned(),
                 })
                 .collect(),
             min_seats: g.min_seats,
@@ -181,8 +200,10 @@ impl From<ClubGuardrailsDto> for ClubGuardrails {
                 .allowed_variants
                 .into_iter()
                 .map(|v| {
-                    if v == "Plo4" {
+                    if v.eq_ignore_ascii_case("plo4") {
                         Variant::Plo4
+                    } else if v.eq_ignore_ascii_case("roe") {
+                        Variant::Roe
                     } else {
                         Variant::Nlh
                     }
@@ -705,6 +726,7 @@ impl From<&CompletedHandRecord> for CompletedHandDto {
             variant: match r.variant {
                 Variant::Nlh => "Nlh".to_owned(),
                 Variant::Plo4 => "Plo4".to_owned(),
+                Variant::Roe => "Roe".to_owned(),
             },
             small_blind: r.small_blind,
             big_blind: r.big_blind,
@@ -753,8 +775,10 @@ impl CompletedHandDto {
             timestamp_ms: self.timestamp_ms,
             table_id: TableId(self.table_id),
             club_id: self.club_id.map(ClubId),
-            variant: if self.variant == "Plo4" {
+            variant: if self.variant.eq_ignore_ascii_case("plo4") {
                 Variant::Plo4
+            } else if self.variant.eq_ignore_ascii_case("roe") {
+                Variant::Roe
             } else {
                 Variant::Nlh
             },
@@ -849,6 +873,7 @@ impl From<&RedactedHandReplay> for RedactedReplayDto {
             variant: match r.variant {
                 Variant::Nlh => "Nlh".to_owned(),
                 Variant::Plo4 => "Plo4".to_owned(),
+                Variant::Roe => "Roe".to_owned(),
             },
             small_blind: r.small_blind,
             big_blind: r.big_blind,
@@ -899,8 +924,10 @@ impl RedactedReplayDto {
             timestamp_ms: self.timestamp_ms,
             table_id: TableId(self.table_id),
             club_id: self.club_id.map(ClubId),
-            variant: if self.variant == "Plo4" {
+            variant: if self.variant.eq_ignore_ascii_case("plo4") {
                 Variant::Plo4
+            } else if self.variant.eq_ignore_ascii_case("roe") {
+                Variant::Roe
             } else {
                 Variant::Nlh
             },

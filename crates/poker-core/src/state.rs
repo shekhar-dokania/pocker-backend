@@ -7,7 +7,7 @@ use poker_eval::{Card, Deck};
 use crate::types::{
     BetAction, ClubId, CompletedHandRecord, GrantId, HandId, HandTimelineEntry, PlayerView, Pot,
     PreAction, ProjectedHoleCards, SeatView, StraddleKind, Street, TableConfig, TableId,
-    TablePhase, UserId, DEFAULT_RIT_OFFER_MS, DEFAULT_WAITLIST_CLAIM_MS,
+    TablePhase, UserId, Variant, DEFAULT_RIT_OFFER_MS, DEFAULT_WAITLIST_CLAIM_MS,
 };
 
 /// State of an individual occupied seat at the table.
@@ -35,6 +35,8 @@ pub struct SeatState {
     pub connected: bool,
     /// Remaining personal timebank reserve in milliseconds.
     pub timebank_ms: u64,
+    /// Remaining discrete personal timebank chips.
+    pub timebank_chips: u8,
     /// Whether this seat was dealt into the current/most recent hand.
     pub in_hand: bool,
     /// Stack at the beginning of the current/most recent hand.
@@ -186,6 +188,10 @@ pub struct TableState {
     pub club_id: Option<ClubId>,
     /// Active table configuration.
     pub config: TableConfig,
+    /// Current concrete variant (`Nlh` or `Plo4`) when `config.variant == Variant::Roe`.
+    pub roe_current_variant: Variant,
+    /// Dealer seat index that anchored the current ROE orbit.
+    pub roe_orbit_anchor_seat: Option<u8>,
     /// Pending rules update deferred until the next hand boundary.
     pub pending_config: Option<TableConfig>,
     /// Current lifecycle phase.
@@ -231,10 +237,17 @@ impl TableState {
     ) -> Result<Self, crate::types::EngineError> {
         config.validate()?;
         let max_seats = config.max_seats as usize;
+        let roe_current_variant = if config.variant.is_roe() {
+            Variant::Nlh
+        } else {
+            config.variant
+        };
         Ok(Self {
             table_id,
             club_id,
             config,
+            roe_current_variant,
+            roe_orbit_anchor_seat: None,
             pending_config: None,
             phase: TablePhase::WaitingForHand,
             paused: false,
@@ -253,6 +266,16 @@ impl TableState {
             rit_offer_timeout_ms: DEFAULT_RIT_OFFER_MS,
             waitlist_claim_timeout_ms: DEFAULT_WAITLIST_CLAIM_MS,
         })
+    }
+
+    /// Return the active concrete gameplay variant (`Nlh` or `Plo4`).
+    #[inline]
+    pub const fn active_variant(&self) -> Variant {
+        if self.config.variant.is_roe() {
+            self.roe_current_variant
+        } else {
+            self.config.variant
+        }
     }
 
     /// Return the most recently completed hand record, if any.
@@ -360,6 +383,7 @@ pub fn project_view(state: &TableState, viewer: Option<UserId>) -> PlayerView {
                     folded: s.folded,
                     all_in: s.all_in,
                     timebank_ms: s.timebank_ms,
+                    timebank_chips: s.timebank_chips,
                     pre_action: if is_owner { s.pre_action } else { None },
                     hole_cards,
                 }
@@ -453,6 +477,7 @@ pub fn project_view(state: &TableState, viewer: Option<UserId>) -> PlayerView {
         club_id: state.club_id,
         viewer,
         config: state.config.clone(),
+        active_variant: state.active_variant(),
         phase: state.phase,
         paused: state.paused,
         pause_reason: state.pause_reason.clone(),

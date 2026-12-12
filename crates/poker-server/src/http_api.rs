@@ -34,7 +34,7 @@ use poker_clubs::{ClubError, FloorPermission};
 use poker_core::{
     BombPotRule, ClubId, EngineCommand, GrantId, HandId, StraddleKind, TableConfig, UserId, Variant,
 };
-use poker_history::{HistoryError, ShareOptions};
+use poker_history::{HistoryError, RedactedHandReplay, ShareOptions};
 use poker_infra::{
     GoogleRtdnEvent, JwksOidcVerifier, ProductionReceiptVerifier, RedisLeaseCoordinator,
     WebhookVerifyError,
@@ -53,7 +53,7 @@ use tokio_rustls::TlsAcceptor;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
-use crate::actor::{ActorInput, TableActorHandle};
+use crate::actor::{ActorInput, ChipRequestKind, TableActorHandle};
 use crate::config::ServerConfig;
 use crate::executor::{now_ms, now_secs, spawn_task};
 use crate::notifications::NotificationHub;
@@ -456,6 +456,7 @@ pub fn build_router(
         .route("/metrics", get(metrics_handler))
         .route("/ws", get(ws_upgrade_handler))
         .route("/h/{slug}", get(public_share_handler))
+        .route("/t/{room_code}", get(public_table_invite_landing_handler))
         .route("/join/{club_code}", get(public_club_invite_landing_handler))
         .route("/tables/{id_or_code}", get(resolve_table_handler))
         .route("/clubs/{club_id}/ledger.csv", get(club_ledger_csv_handler))
@@ -561,6 +562,22 @@ pub fn build_router(
         .route("/v1/tables/{id_or_code}/seat", post(seat_player_handler))
         .route("/v1/tables/{id_or_code}/stand", post(stand_up_handler))
         .route("/v1/tables/{id_or_code}/topup", post(topup_player_handler))
+        .route(
+            "/v1/tables/{id_or_code}/buyin-requests",
+            get(list_buyin_requests_handler),
+        )
+        .route(
+            "/v1/tables/{id_or_code}/reload-requests",
+            get(list_buyin_requests_handler),
+        )
+        .route(
+            "/v1/tables/{id_or_code}/buyin-requests/{request_id}/decision",
+            post(decide_buyin_request_handler),
+        )
+        .route(
+            "/v1/tables/{id_or_code}/reload-requests/{request_id}/decision",
+            post(decide_buyin_request_handler),
+        )
         .route("/v1/tables/{id_or_code}/sit-out", post(sit_out_handler))
         .route(
             "/v1/tables/{id_or_code}/start-hand",
@@ -569,6 +586,10 @@ pub fn build_router(
         .route(
             "/v1/tables/{id_or_code}/hands",
             get(list_table_hands_handler),
+        )
+        .route(
+            "/v1/hands/shared/{slug}/replay",
+            get(get_shared_hand_replay_handler),
         )
         .route("/v1/hands/{hand_id}/replay", get(get_hand_replay_handler))
         .route("/v1/hands/{hand_id}/share", post(create_share_link_handler))
@@ -1143,16 +1164,96 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
     outbound.close();
 }
 
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+const fn format_variant_wire(variant: Variant) -> &'static str {
+    match variant {
+        Variant::Nlh => "NLH",
+        Variant::Plo4 => "PLO4",
+        Variant::Roe => "ROE",
+    }
+}
+
+fn resolve_table_name(
+    raw: Option<String>,
+    variant: Variant,
+    small_blind: u64,
+    big_blind: u64,
+    ts_secs: u64,
+) -> String {
+    if let Some(name) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_owned();
+    }
+    let secs_in_day = ts_secs % 86_400;
+    let hours = secs_in_day / 3_600;
+    let minutes = (secs_in_day % 3_600) / 60;
+    format!(
+        "{} {}/{} • {:02}:{:02} UTC",
+        format_variant_wire(variant),
+        small_blind,
+        big_blind,
+        hours,
+        minutes
+    )
+}
+
 async fn public_share_handler(
+    headers: HeaderMap,
     Path(slug): Path<String>,
     State(state): State<ApiState>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let services = state.handle.services();
     services.history_query.flush_pending().await;
     let replay = services
         .history_query
         .get_public_share_replay(&slug)
         .await?;
+    let wants_html = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"));
+    if wants_html {
+        let variant_str = format_variant_wire(replay.variant);
+        let escaped_summary = escape_html(&replay.text_summary);
+        let escaped_slug = escape_html(&slug);
+        let html = format!(
+            r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hand #{hand_id} ({variant_str} {sb}/{bb}) — Club Poker</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #071310; color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 440px; width: 100%; }}
+  h2 {{ margin: 0 0 8px 0; text-align: center; }}
+  .meta {{ color: #d9b25f; font-weight: 600; text-align: center; margin-bottom: 16px; }}
+  pre {{ background: #153128; color: #dbe9e2; padding: 14px; border-radius: 12px; font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; margin: 0 0 20px 0; }}
+  .btn {{ display: inline-block; background: #d9b25f; color: #1b1405; font-weight: 700; text-decoration: none; padding: 14px 24px; border-radius: 12px; width: 100%; box-sizing: border-box; text-align: center; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>Shared Hand Replay</h2>
+    <div class="meta">{variant_str} • {sb}/{bb} • Pot {pot}</div>
+    <pre>{escaped_summary}</pre>
+    <a class="btn" href="clubpoker://h/{escaped_slug}">Open Hand Replay in Club Poker</a>
+  </div>
+</body>
+</html>"#,
+            hand_id = replay.hand_id.0,
+            sb = replay.small_blind,
+            bb = replay.big_blind,
+            pot = replay.total_pot,
+        );
+        return Ok(Html(html).into_response());
+    }
     Ok(Json(serde_json::json!({
         "hand_id": replay.hand_id.0,
         "variant": format!("{:?}", replay.variant),
@@ -1161,7 +1262,70 @@ async fn public_share_handler(
         "total_pot": replay.total_pot,
         "anonymized": replay.anonymized,
         "text_summary": replay.text_summary,
-    })))
+    }))
+    .into_response())
+}
+
+async fn public_table_invite_landing_handler(
+    headers: HeaderMap,
+    Path(room_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    if let Some(replay_resp) = maybe_fly_replay(&state, &headers, &room_code).await? {
+        return Ok(replay_resp);
+    }
+    let tid = state
+        .handle
+        .resolve_table_id(&room_code)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    let meta = state.handle.table_metadata(tid);
+    let view = state.handle.project_table_view_async(tid, None).await.ok();
+    let code = meta
+        .as_ref()
+        .and_then(|m| m.room_code.clone())
+        .unwrap_or_else(|| room_code.trim().to_ascii_uppercase());
+    let table_name = meta
+        .as_ref()
+        .map(|m| m.table_name.clone())
+        .unwrap_or_else(|| format!("Table #{}", tid.0));
+    let escaped_name = escape_html(&table_name);
+    let escaped_code = escape_html(&code);
+    let subtitle = if let Some(v) = view {
+        format!(
+            "{} • {}/{}",
+            format_variant_wire(v.config.variant),
+            v.config.small_blind,
+            v.config.big_blind
+        )
+    } else {
+        "Private Poker Room".to_owned()
+    };
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Join {escaped_name} — Club Poker</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #071310; color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 380px; width: 100%; text-align: center; }}
+  .code {{ font-family: monospace; font-size: 26px; letter-spacing: 3px; color: #d9b25f; background: #153128; padding: 12px 16px; border-radius: 12px; margin: 16px 0; }}
+  .btn {{ display: inline-block; background: #d9b25f; color: #1b1405; font-weight: 700; text-decoration: none; padding: 14px 24px; border-radius: 12px; width: 100%; box-sizing: border-box; }}
+  p {{ color: #9bb8ac; font-size: 14px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>Join {escaped_name}</h2>
+    <p>{subtitle}</p>
+    <div class="code">{escaped_code}</div>
+    <a class="btn" href="clubpoker://t/{escaped_code}">Open in Club Poker</a>
+  </div>
+</body>
+</html>"#
+    );
+    Ok(Html(html).into_response())
 }
 
 async fn resolve_table_handler(
@@ -3171,6 +3335,8 @@ struct LaunchTableConfigFields {
     action_clock_ms: Option<u64>,
     #[serde(default = "default_timebank")]
     timebank_initial_ms: u64,
+    #[serde(default)]
+    timebank_max_chips: Option<u8>,
     #[serde(default = "default_replenish")]
     timebank_replenish_hands: u32,
     #[serde(default = "default_grace")]
@@ -3183,6 +3349,8 @@ struct LaunchTableConfigFields {
     allow_run_it_twice: bool,
     #[serde(default)]
     allow_rabbit_hunt: bool,
+    #[serde(default, alias = "require_reload_approval")]
+    require_buyin_approval: bool,
     region: Option<String>,
 }
 
@@ -3195,6 +3363,15 @@ impl LaunchTableConfigFields {
                 "timebank_initial_ms must be between 0 and 120000 ms",
             ));
         }
+        if let Some(chips) = self.timebank_max_chips {
+            if chips > 10 {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_config",
+                    "timebank_max_chips must be between 0 and 10",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -3206,9 +3383,17 @@ impl LaunchTableConfigFields {
     fn into_table_config(self) -> (TableConfig, Option<String>) {
         let _unused: Option<BombPotRule> = None;
         let _unused2: Option<StraddleKind> = None;
+        let timebank_max_chips = self.timebank_max_chips.unwrap_or_else(|| {
+            if self.timebank_initial_ms > 0 {
+                3
+            } else {
+                0
+            }
+        });
         let cfg = TableConfig {
             variant: match self.variant.as_deref() {
                 Some(v) if v.eq_ignore_ascii_case("plo4") => Variant::Plo4,
+                Some(v) if v.eq_ignore_ascii_case("roe") => Variant::Roe,
                 _ => Variant::Nlh,
             },
             max_seats: self.max_seats,
@@ -3220,6 +3405,7 @@ impl LaunchTableConfigFields {
             max_buyin: self.max_buyin,
             action_clock_ms: self.action_clock_ms,
             timebank_initial_ms: self.timebank_initial_ms,
+            timebank_max_chips,
             timebank_replenish_hands: self.timebank_replenish_hands,
             disconnect_grace_ms: self.disconnect_grace_ms,
             allow_utg_straddle: self.allow_utg_straddle,
@@ -3227,6 +3413,7 @@ impl LaunchTableConfigFields {
             allow_run_it_twice: self.allow_run_it_twice,
             bomb_pot_rule: None,
             allow_rabbit_hunt: self.allow_rabbit_hunt,
+            require_buyin_approval: self.require_buyin_approval,
         };
         (cfg, self.region)
     }
@@ -3237,14 +3424,16 @@ struct LaunchClubTablePayload {
     club_id: u64,
     #[serde(default)]
     owner_id: Option<u64>,
-    table_name: String,
+    #[serde(default)]
+    table_name: Option<String>,
     #[serde(flatten)]
     fields: LaunchTableConfigFields,
 }
 
 #[derive(Deserialize)]
 struct LaunchStandalonePayload {
-    table_name: String,
+    #[serde(default)]
+    table_name: Option<String>,
     #[serde(flatten)]
     fields: LaunchTableConfigFields,
 }
@@ -3275,18 +3464,21 @@ async fn launch_club_table_handler(
     body.fields.validate()?;
     let tier = body.fields.tier();
     let (config, region) = body.fields.into_table_config();
-    let notify_table_name = body.table_name.clone();
-    let notify_variant = if matches!(config.variant, Variant::Plo4) {
-        "PLO4"
-    } else {
-        "NLH"
-    };
+    let resolved_table_name = resolve_table_name(
+        body.table_name,
+        config.variant,
+        config.small_blind,
+        config.big_blind,
+        now_secs(),
+    );
+    let notify_table_name = resolved_table_name.clone();
+    let notify_variant = format_variant_wire(config.variant);
     let (notify_sb, notify_bb) = (config.small_blind, config.big_blind);
     let req = LaunchClubTableRequest {
         club_id: ClubId(body.club_id),
         actor_id: UserId(claims.sub.0),
         owner_id: UserId(body.owner_id.unwrap_or(claims.sub.0)),
-        table_name: body.table_name,
+        table_name: resolved_table_name,
         tier,
         config,
         region,
@@ -3375,9 +3567,16 @@ async fn launch_standalone_table_handler(
     body.fields.validate()?;
     let tier = body.fields.tier();
     let (config, region) = body.fields.into_table_config();
+    let resolved_table_name = resolve_table_name(
+        body.table_name,
+        config.variant,
+        config.small_blind,
+        config.big_blind,
+        now_secs(),
+    );
     let req = LaunchStandaloneTableRequest {
         host_id: UserId(claims.sub.0),
-        table_name: body.table_name,
+        table_name: resolved_table_name,
         tier,
         config,
         region,
@@ -3576,7 +3775,7 @@ async fn list_terminated_tables_handler(
                     "table_name": rec.table_name,
                     "club_id": rec.club_id.map(|c| c.0),
                     "room_code": rec.room_code,
-                    "variant": format!("{:?}", rec.config.variant),
+                    "variant": format_variant_wire(rec.config.variant),
                     "small_blind": rec.config.small_blind,
                     "big_blind": rec.config.big_blind,
                     "max_seats": rec.config.max_seats,
@@ -3613,7 +3812,7 @@ async fn list_terminated_tables_handler(
             "table_name": rec.meta.table_name,
             "club_id": rec.meta.club_id.map(|c| c.0),
             "room_code": rec.meta.room_code,
-            "variant": format!("{:?}", rec.config.variant),
+            "variant": format_variant_wire(rec.config.variant),
             "small_blind": rec.config.small_blind,
             "big_blind": rec.config.big_blind,
             "max_seats": rec.config.max_seats,
@@ -3750,7 +3949,7 @@ async fn get_table_ledger_handler(
             "club_id": meta.club_id.map(|c| c.0),
             "room_code": meta.room_code,
             "status": status,
-            "variant": format!("{:?}", view.config.variant),
+            "variant": format_variant_wire(view.config.variant),
             "small_blind": view.config.small_blind,
             "big_blind": view.config.big_blind,
             "created_at_ms": meta.created_at_ms,
@@ -3806,7 +4005,7 @@ async fn get_table_ledger_handler(
                 "club_id": rec.club_id.map(|c| c.0),
                 "room_code": rec.room_code,
                 "status": "Terminated",
-                "variant": format!("{:?}", rec.config.variant),
+                "variant": format_variant_wire(rec.config.variant),
                 "small_blind": rec.config.small_blind,
                 "big_blind": rec.config.big_blind,
                 "created_at_ms": rec.created_at_ms,
@@ -3838,7 +4037,7 @@ async fn get_table_ledger_handler(
             "club_id": rec.meta.club_id.map(|c| c.0),
             "room_code": rec.meta.room_code,
             "status": "Terminated",
-            "variant": format!("{:?}", rec.config.variant),
+            "variant": format_variant_wire(rec.config.variant),
             "small_blind": rec.config.small_blind,
             "big_blind": rec.config.big_blind,
             "created_at_ms": rec.meta.created_at_ms,
@@ -3910,7 +4109,11 @@ async fn list_active_tables_handler(
                 "room_code": m.room_code,
                 "club_id": m.club_id.map(|c| c.0),
                 "table_name": m.table_name,
-                "variant": format!("{:?}", view.config.variant),
+                "variant": format_variant_wire(view.config.variant),
+                "is_roe": view.config.variant.is_roe(),
+                "require_buyin_approval": view.config.require_buyin_approval,
+                "timebank_initial_ms": view.config.timebank_initial_ms,
+                "timebank_max_chips": view.config.timebank_max_chips,
                 "small_blind": view.config.small_blind,
                 "big_blind": view.config.big_blind,
                 "min_buyin": view.config.min_buyin,
@@ -3931,6 +4134,28 @@ struct SeatPlayerPayload {
     buyin: u64,
     #[serde(default)]
     display_name: Option<String>,
+}
+
+async fn is_table_floor_authorized(
+    state: &ApiState,
+    meta: &crate::actor::TableMetadata,
+    user_id: AuthUserId,
+) -> bool {
+    if let Some(cid) = meta.club_id {
+        state
+            .handle
+            .services()
+            .clubs
+            .authorize_floor_action(
+                AuthClubId(cid.0),
+                user_id,
+                FloorPermission::ManageTableFloor,
+            )
+            .await
+            .is_ok()
+    } else {
+        meta.owner_id.0 == user_id.0 || meta.launched_by.0 == user_id.0
+    }
 }
 
 async fn seat_player_handler(
@@ -3954,7 +4179,8 @@ async fn seat_player_handler(
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
     let mut club_nickname: Option<String> = None;
-    if let Some(meta) = state.handle.table_metadata(tid) {
+    let meta = state.handle.table_metadata(tid);
+    if let Some(meta) = &meta {
         if let Some(cid) = meta.club_id {
             let profile = state
                 .handle
@@ -3988,6 +4214,35 @@ async fn seat_player_handler(
             }
         }
     };
+    let view = state
+        .handle
+        .project_table_view_async(tid, Some(UserId(claims.sub.0)))
+        .await?;
+    let floor_authorized = match &meta {
+        Some(m) => is_table_floor_authorized(&state, m, claims.sub).await,
+        None => false,
+    };
+    if view.config.require_buyin_approval && !floor_authorized {
+        let req = state
+            .handle
+            .submit_chip_request_async(
+                tid,
+                ChipRequestKind::BuyIn,
+                UserId(claims.sub.0),
+                resolved_name,
+                body.seat,
+                body.buyin,
+            )
+            .await?;
+        return Ok(Json(serde_json::json!({
+            "table_id": tid.0,
+            "seat": body.seat,
+            "buyin": body.buyin,
+            "pending_approval": true,
+            "request_id": req.request_id,
+        }))
+        .into_response());
+    }
     state
         .handle
         .apply_table_command_async(
@@ -4005,6 +4260,7 @@ async fn seat_player_handler(
         "table_id": tid.0,
         "seat": body.seat,
         "buyin": body.buyin,
+        "pending_approval": false,
     }))
     .into_response())
 }
@@ -4103,6 +4359,35 @@ async fn topup_player_handler(
         ));
     }
 
+    let meta = state.handle.table_metadata(tid);
+    let floor_authorized = match &meta {
+        Some(m) => is_table_floor_authorized(&state, m, claims.sub).await,
+        None => false,
+    };
+    if before_view.config.require_buyin_approval && !floor_authorized {
+        let req = state
+            .handle
+            .submit_chip_request_async(
+                tid,
+                ChipRequestKind::Reload,
+                player_id,
+                seat_before.display_name.clone(),
+                seat_before.seat,
+                body.amount,
+            )
+            .await?;
+        return Ok(Json(serde_json::json!({
+            "table_id": tid.0,
+            "amount": body.amount,
+            "pending": false,
+            "pending_approval": true,
+            "request_id": req.request_id,
+            "stack": seat_before.stack,
+            "pending_topup": seat_before.pending_topup,
+        }))
+        .into_response());
+    }
+
     static NEXT_GRANT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let t_ms = now_ms();
     let grant_id = GrantId(body.grant_id.unwrap_or_else(|| {
@@ -4141,8 +4426,96 @@ async fn topup_player_handler(
         "table_id": tid.0,
         "amount": body.amount,
         "pending": pending,
+        "pending_approval": false,
         "stack": new_stack,
         "pending_topup": new_pending,
+    }))
+    .into_response())
+}
+
+async fn list_buyin_requests_handler(
+    headers: HeaderMap,
+    Path(id_or_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if let Some(replay_resp) = maybe_fly_replay(&state, &headers, &id_or_code).await? {
+        return Ok(replay_resp);
+    }
+    let tid = state
+        .handle
+        .resolve_table_id(&id_or_code)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    let meta = state
+        .handle
+        .table_metadata(tid)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    if !is_table_floor_authorized(&state, &meta, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only table hosts, club owners, or managers can view buy-in requests",
+        ));
+    }
+    let requests = state.handle.list_chip_requests_async(tid).await?;
+    let rows: Vec<_> = requests
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "request_id": r.request_id,
+                "kind": r.kind.as_str(),
+                "user_id": r.user_id.0,
+                "display_name": r.display_name,
+                "seat": r.seat,
+                "amount": r.amount,
+                "created_at_ms": r.created_at_ms,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "requests": rows })).into_response())
+}
+
+#[derive(Deserialize)]
+struct DecideBuyinRequestPayload {
+    #[serde(alias = "approved")]
+    approve: bool,
+}
+
+async fn decide_buyin_request_handler(
+    headers: HeaderMap,
+    Path((id_or_code, request_id)): Path<(String, u64)>,
+    State(state): State<ApiState>,
+    Json(body): Json<DecideBuyinRequestPayload>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if let Some(replay_resp) = maybe_fly_replay(&state, &headers, &id_or_code).await? {
+        return Ok(replay_resp);
+    }
+    let tid = state
+        .handle
+        .resolve_table_id(&id_or_code)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    let meta = state
+        .handle
+        .table_metadata(tid)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    if !is_table_floor_authorized(&state, &meta, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only table hosts, club owners, or managers can decide buy-in requests",
+        ));
+    }
+    let decided = state
+        .handle
+        .decide_chip_request_async(tid, request_id, UserId(claims.sub.0), body.approve)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "request_id": decided.request_id,
+        "approved": decided.approved,
+        "kind": decided.kind.as_str(),
+        "user_id": decided.user_id.0,
+        "amount": decided.amount,
     }))
     .into_response())
 }
@@ -4279,7 +4652,11 @@ async fn get_table_view_handler(
         "owner_id": meta.as_ref().map_or(0, |m| m.owner_id.0),
         "room_code": meta.as_ref().and_then(|m| m.room_code.clone()),
         "table_name": meta.as_ref().map_or_else(|| format!("Table #{}", view.table_id.0), |m| m.table_name.clone()),
-        "variant": format!("{:?}", view.config.variant),
+        "variant": format_variant_wire(view.config.variant),
+        "is_roe": view.config.variant.is_roe(),
+        "require_buyin_approval": view.config.require_buyin_approval,
+        "timebank_initial_ms": view.config.timebank_initial_ms,
+        "timebank_max_chips": view.config.timebank_max_chips,
         "max_seats": view.config.max_seats,
         "small_blind": view.config.small_blind,
         "big_blind": view.config.big_blind,
@@ -4356,6 +4733,26 @@ async fn get_hand_replay_handler(
         .history_query
         .get_hand_replay(HandId(hand_id), UserId(claims.sub.0))
         .await?;
+    Ok(Json(build_hand_replay_json(&replay, services)))
+}
+
+async fn get_shared_hand_replay_handler(
+    Path(slug): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let services = state.handle.services();
+    services.history_query.flush_pending().await;
+    let replay = services
+        .history_query
+        .get_public_share_replay(&slug)
+        .await?;
+    Ok(Json(build_hand_replay_json(&replay, services)))
+}
+
+fn build_hand_replay_json(
+    replay: &RedactedHandReplay,
+    services: &crate::server::ServerServices,
+) -> serde_json::Value {
     let avatar_map = services
         .avatars
         .read()
@@ -4562,7 +4959,7 @@ async fn get_hand_replay_handler(
         let visible_hole: Vec<poker_eval::Card> =
             winner.hole_cards.iter().flatten().copied().collect();
         match replay.variant {
-            poker_core::Variant::Nlh if visible_hole.len() == 2 => {
+            poker_core::Variant::Nlh | poker_core::Variant::Roe if visible_hole.len() == 2 => {
                 poker_eval::eval_nlh_7([visible_hole[0], visible_hole[1]], board).ok()
             }
             poker_core::Variant::Plo4 if visible_hole.len() == 4 && board.len() == 5 => {
@@ -4621,8 +5018,8 @@ async fn get_hand_replay_handler(
             .unwrap_or_else(|| "Showdown".to_owned())
     });
 
-    Ok(Json(serde_json::json!({
-        "hand_id": hand_id,
+    serde_json::json!({
+        "hand_id": replay.hand_id.0,
         "table_id": replay.table_id.0,
         "variant": format!("{:?}", replay.variant),
         "small_blind": replay.small_blind,
@@ -4643,7 +5040,7 @@ async fn get_hand_replay_handler(
         "timeline": timeline_json,
         "anonymized": replay.anonymized,
         "text_summary": replay.text_summary,
-    })))
+    })
 }
 
 fn format_hand_category(cat: poker_core::HandCategory) -> &'static str {
