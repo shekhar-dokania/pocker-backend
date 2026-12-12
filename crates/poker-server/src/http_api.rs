@@ -436,6 +436,9 @@ pub fn build_router(
     };
 
     Router::new()
+        .route("/", get(public_home_page_handler))
+        .route("/privacy", get(public_privacy_policy_handler))
+        .route("/data-deletion", get(public_data_deletion_handler))
         .route("/healthz", get(healthz_handler))
         .route("/health", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
@@ -738,6 +741,102 @@ struct HealthResponse {
     active_tables: usize,
     tls_enabled: bool,
     tls_mode: &'static str,
+}
+
+async fn public_home_page_handler() -> Html<&'static str> {
+    Html(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Club Poker — Private Home-Game Poker</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }
+    main { max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }
+    h1 { color: #e2be76; margin-top: 0; }
+    a { color: #e2be76; }
+    nav { margin-top: 24px; display: flex; gap: 20px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Club Poker</h1>
+    <p>Club Poker is a private social home-game poker platform for friends and private clubs on Android and iOS.</p>
+    <p>Players can create private clubs, host No-Limit Hold'em and Pot-Limit Omaha tables with play-chip ledgers, and sign in securely with Google, Apple, or Facebook.</p>
+    <nav>
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/data-deletion">Data Deletion Instructions</a>
+    </nav>
+  </main>
+</body>
+</html>"#,
+    )
+}
+
+async fn public_privacy_policy_handler() -> Html<&'static str> {
+    Html(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Club Poker — Privacy Policy</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }
+    main { max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }
+    h1, h2 { color: #e2be76; }
+    a { color: #e2be76; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Club Poker Privacy Policy</h1>
+    <p><strong>Effective Date:</strong> December 2026</p>
+    <h2>1. Information We Collect</h2>
+    <p>When you sign in to Club Poker using Google, Apple, or Facebook, we receive your basic account identifier, display name, and email address (when granted) solely to create and link your Club Poker player account.</p>
+    <h2>2. How We Use Information</h2>
+    <p>We use this information strictly to authenticate your sessions, identify you at private club tables, maintain private club ledgers and hand histories, and support account recovery.</p>
+    <h2>3. Data Sharing</h2>
+    <p>We do not sell your personal information or share it with third-party advertisers. Your display name and selected preset avatar are visible only to members of private clubs or tables you join.</p>
+    <h2>4. Data Retention &amp; Deletion</h2>
+    <p>You may request deletion of your Club Poker account and associated personal data at any time by following the instructions on our <a href="/data-deletion">Data Deletion page</a> or emailing <a href="mailto:shekhar.pesit@gmail.com">shekhar.pesit@gmail.com</a>.</p>
+    <p><a href="/">Back to Club Poker</a></p>
+  </main>
+</body>
+</html>"#,
+    )
+}
+
+async fn public_data_deletion_handler() -> Html<&'static str> {
+    Html(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Club Poker — Data Deletion Instructions</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }
+    main { max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }
+    h1, h2 { color: #e2be76; }
+    a { color: #e2be76; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Club Poker User Data Deletion</h1>
+    <p>To request permanent deletion of your Club Poker account and all linked Google, Apple, or Facebook authentication bindings:</p>
+    <ol>
+      <li>Send an email to <a href="mailto:shekhar.pesit@gmail.com">shekhar.pesit@gmail.com</a> with the subject <strong>"Delete Club Poker Account"</strong> from the email address linked to your account.</li>
+      <li>Include your Club Poker display name and the sign-in provider(s) used (Google, Facebook, or Apple).</li>
+      <li>Your account, authentication tokens, and personal profile data will be deleted within 7 days, and you will receive email confirmation.</li>
+    </ol>
+    <p><a href="/privacy">Privacy Policy</a> &middot; <a href="/">Back to Club Poker</a></p>
+  </main>
+</body>
+</html>"#,
+    )
 }
 
 async fn healthz_handler(State(state): State<ApiState>) -> impl IntoResponse {
