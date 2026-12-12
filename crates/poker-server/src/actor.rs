@@ -160,6 +160,26 @@ pub type TableFinalizedHook = Arc<
 /// Shared live user avatar registry (`UserId -> preset avatar_id`).
 pub type AvatarRegistry = Arc<std::sync::RwLock<HashMap<UserId, String>>>;
 
+/// Asynchronous notification event emitted by a running [`TableActor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableNotificationEvent {
+    /// Target user IDs who should receive this notification.
+    pub recipient_user_ids: Vec<u64>,
+    /// Event kind (e.g. `TABLE_PLAYER_KICKED`, `LOW_HOSTING_CREDITS`).
+    pub kind: String,
+    /// Optional owning club ID.
+    pub club_id: Option<u64>,
+    /// Optional table ID.
+    pub table_id: Option<u64>,
+    /// Short notification title.
+    pub title: String,
+    /// Descriptive notification body.
+    pub body: String,
+}
+
+/// Optional callback invoked by [`TableActor`] to fan out out-of-band notifications.
+pub type TableNotificationHook = Arc<dyn Fn(TableNotificationEvent) + Send + Sync>;
+
 /// Port bundle injected into every [`TableActor`].
 #[derive(Clone)]
 pub struct ActorPorts {
@@ -177,6 +197,8 @@ pub struct ActorPorts {
     pub moderation: ModerationFilter,
     /// Optional hook to persist closed per-table player sessions.
     pub on_session_closed: Option<TableSessionClosedHook>,
+    /// Optional hook to emit out-of-band table/billing notifications.
+    pub on_notify: Option<TableNotificationHook>,
     /// Live user avatar lookup (`UserId -> avatar_id`).
     pub avatars: AvatarRegistry,
 }
@@ -286,6 +308,13 @@ pub enum ActorInput {
     },
     /// Broadcast fresh redacted snapshots to all connected clients (e.g. after avatar update).
     RefreshSnapshots,
+    /// Update a player's cached display name and broadcast fresh snapshots to connected clients.
+    UpdatePlayerDisplayName {
+        /// Player user ID.
+        user_id: UserId,
+        /// Updated display name.
+        display_name: String,
+    },
     /// Override per-step all-in runout pacing in milliseconds (`Some(0)` disables staging).
     SetAllInRunoutStepMs {
         /// Optional step delay in milliseconds (`None` restores adaptive defaults).
@@ -802,6 +831,78 @@ impl TableActor {
         self.consecutive_afk_hands = 0;
     }
 
+    fn eligible_non_leaving_count(&self) -> usize {
+        self.wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .filter(|s| s.stack > 0 && !s.sitting_out && !s.leaving_after_hand)
+            .count()
+    }
+
+    fn maybe_arm_auto_deal(&mut self, t_ms: u64) {
+        if self.pending_runout.is_none()
+            && self.auto_deal_deadline_ms.is_none()
+            && self.wal.state().hand_counter > 0
+            && self.wal.state().hand.is_none()
+            && !self.wal.state().paused
+            && !self.pending_terminate
+            && self.eligible_non_leaving_count() >= 2
+        {
+            self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+        }
+    }
+
+    fn send_moderation_notice_to_conn(
+        &self,
+        conn_id: ConnId,
+        message: impl Into<String>,
+        t_ms: u64,
+    ) {
+        if let Some(c) = self.clients.get(&conn_id) {
+            let notice = ServerEnvelope::new(
+                self.server_seq,
+                t_ms,
+                ServerPayload::Notice(SessionNotice {
+                    notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
+                        message: message.into(),
+                    })),
+                }),
+            );
+            c.outbound.push_envelope(&notice);
+        }
+    }
+
+    fn send_moderation_notice_to_user(
+        &self,
+        user_id: UserId,
+        message: impl Into<String>,
+        t_ms: u64,
+    ) {
+        if let Some(cid) = self.user_conns.get(&user_id) {
+            self.send_moderation_notice_to_conn(*cid, message, t_ms);
+        }
+    }
+
+    fn notify_timeout_sitout_if_applicable(&self, seat: u8, t_ms: u64) {
+        if let Some(s) = self
+            .wal
+            .state()
+            .seats
+            .get(seat as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            if s.sitting_out && !s.leaving_after_hand {
+                self.send_moderation_notice_to_user(
+                    s.player_id,
+                    "You timed out and are now sitting out. Tap I'm Back to play the next hand.",
+                    t_ms,
+                );
+            }
+        }
+    }
+
     fn build_ledger_snapshot(&self) -> TableLedgerSnapshot {
         let mut entries = self.closed_table_sessions.clone();
         for seat in self.wal.state().seats.iter().flatten() {
@@ -816,14 +917,18 @@ impl TableActor {
                 .get(&seat.player_id)
                 .copied()
                 .unwrap_or(0);
-            let display_name = if !seat.display_name.is_empty() {
-                seat.display_name.clone()
-            } else {
-                self.player_display_names
-                    .get(&seat.player_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Player #{}", seat.player_id.0))
-            };
+            let display_name = self
+                .player_display_names
+                .get(&seat.player_id)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if !seat.display_name.is_empty() {
+                        seat.display_name.clone()
+                    } else {
+                        format!("Player #{}", seat.player_id.0)
+                    }
+                });
             entries.push(TableLedgerSessionEntry {
                 user_id: seat.player_id,
                 display_name,
@@ -880,14 +985,18 @@ impl TableActor {
             let chips_in = self.session_chips_in.remove(&player_id).unwrap_or(stack);
             self.session_started_ms.remove(&player_id);
             let hands_played = self.session_hands_played.remove(&player_id).unwrap_or(0);
-            let display_name = if !seat_name.is_empty() {
-                seat_name
-            } else {
-                self.player_display_names
-                    .get(&player_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Player #{}", player_id.0))
-            };
+            let display_name = self
+                .player_display_names
+                .get(&player_id)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if !seat_name.is_empty() {
+                        seat_name
+                    } else {
+                        format!("Player #{}", player_id.0)
+                    }
+                });
             let entry = TableLedgerSessionEntry {
                 user_id: player_id,
                 display_name,
@@ -1005,6 +1114,13 @@ impl TableActor {
                 let _ = reply.send(self.build_ledger_snapshot());
             }
             ActorInput::RefreshSnapshots => {
+                self.broadcast_snapshots_to_all(now_ms());
+            }
+            ActorInput::UpdatePlayerDisplayName {
+                user_id,
+                display_name,
+            } => {
+                self.player_display_names.insert(user_id, display_name);
                 self.broadcast_snapshots_to_all(now_ms());
             }
             ActorInput::SetAllInRunoutStepMs { step_ms } => {
@@ -1360,6 +1476,7 @@ impl TableActor {
                             let faster = t_ms.saturating_add(AUTO_DEAL_AFTER_MUCK_MS);
                             if faster < dl {
                                 self.auto_deal_deadline_ms = Some(faster);
+                                self.broadcast_snapshots_to_all(t_ms);
                             }
                         }
                     }
@@ -1421,6 +1538,65 @@ impl TableActor {
             ClientPayload::Chat(chat) => {
                 self.handle_chat_command(conn_id, user_id, chat.content, chat.target_seat, t_ms);
             }
+            ClientPayload::ActivateTimebank(cmd) => {
+                let current_hand = self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0);
+                if current_hand == 0 || (cmd.hand_id != 0 && cmd.hand_id != current_hand) {
+                    self.send_action_ack(
+                        conn_id,
+                        client_msg_id,
+                        cmd.hand_id,
+                        cmd.turn_token,
+                        false,
+                        false,
+                        ActionRejectReason::StaleTurn,
+                        t_ms,
+                    );
+                    return;
+                }
+                match self
+                    .apply_and_broadcast(
+                        EngineCommand::ActivateTimebank {
+                            player_id: user_id,
+                            hand_id: cmd.hand_id,
+                            turn_token: cmd.turn_token,
+                            now_ms: t_ms,
+                        },
+                        t_ms,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        self.record_human_activity(t_ms);
+                        self.send_action_ack(
+                            conn_id,
+                            client_msg_id,
+                            cmd.hand_id,
+                            cmd.turn_token,
+                            true,
+                            false,
+                            ActionRejectReason::None,
+                            t_ms,
+                        );
+                    }
+                    Err(_) => {
+                        let reason = self.classify_timebank_reject_reason(
+                            user_id,
+                            cmd.hand_id,
+                            cmd.turn_token,
+                        );
+                        self.send_action_ack(
+                            conn_id,
+                            client_msg_id,
+                            cmd.hand_id,
+                            cmd.turn_token,
+                            false,
+                            false,
+                            reason,
+                            t_ms,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1473,6 +1649,39 @@ impl TableActor {
         } else {
             ActionRejectReason::InvalidAmount
         }
+    }
+
+    fn classify_timebank_reject_reason(
+        &self,
+        user_id: UserId,
+        hand_id: u64,
+        turn_token: u64,
+    ) -> ActionRejectReason {
+        let st = self.wal.state();
+        if st.paused {
+            return ActionRejectReason::TablePaused;
+        }
+        let Some(h) = &st.hand else {
+            return ActionRejectReason::StaleTurn;
+        };
+        if hand_id != 0 && h.hand_id.0 != hand_id {
+            return ActionRejectReason::StaleTurn;
+        }
+        let Some(acting_idx) = h.acting_seat else {
+            return ActionRejectReason::StaleTurn;
+        };
+        let is_actor = st
+            .seats
+            .get(acting_idx as usize)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|s| s.player_id == user_id);
+        if !is_actor {
+            return ActionRejectReason::NotYourTurn;
+        }
+        if h.turn_token != turn_token {
+            return ActionRejectReason::StaleTurn;
+        }
+        ActionRejectReason::IllegalAction
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1537,7 +1746,7 @@ impl TableActor {
         t_ms: u64,
     ) {
         let perm = match &kind {
-            FloorControlKind::Kick(k) if k.ban_from_club => FloorPermission::ManageMembers,
+            FloorControlKind::Kick(_) => FloorPermission::ManageTableFloor,
             _ => FloorPermission::ManageTableFloor,
         };
 
@@ -1668,15 +1877,101 @@ impl TableActor {
                     .await;
             }
             FloorControlKind::Kick(k) => {
-                let _ = self
+                if k.ban_from_club {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        "Table kick only removes a player from their seat and allows rejoin.",
+                        t_ms,
+                    );
+                    return;
+                }
+                let target_uid = UserId(k.user_id);
+                let Ok(expected_seat) = u8::try_from(k.seat) else {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        "Cannot kick player: invalid seat.",
+                        t_ms,
+                    );
+                    return;
+                };
+                let actual_seat = self
+                    .wal
+                    .state()
+                    .seats
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, slot)| {
+                        slot.as_ref()
+                            .filter(|s| s.player_id == target_uid)
+                            .map(|_| idx as u8)
+                    });
+                match actual_seat {
+                    None => {
+                        self.send_moderation_notice_to_conn(
+                            conn_id,
+                            "Cannot kick player: player is not seated at this table.",
+                            t_ms,
+                        );
+                        return;
+                    }
+                    Some(seat_idx) if seat_idx != expected_seat => {
+                        self.send_moderation_notice_to_conn(
+                            conn_id,
+                            "Cannot kick player: seat does not match seated player.",
+                            t_ms,
+                        );
+                        return;
+                    }
+                    Some(_) => {}
+                }
+                match self
                     .apply_and_broadcast(
-                        EngineCommand::StandUp {
-                            player_id: UserId(k.user_id),
+                        EngineCommand::ManagerKick {
+                            player_id: target_uid,
+                            expected_seat: Some(expected_seat),
                             now_ms: t_ms,
                         },
                         t_ms,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(_) => {
+                        let trimmed_reason = k.reason.trim();
+                        let reason_suffix = if trimmed_reason.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({trimmed_reason})")
+                        };
+                        self.send_moderation_notice_to_user(
+                            target_uid,
+                            format!(
+                                "You were removed from Seat {} by the table manager{reason_suffix}. You may rejoin an open seat.",
+                                u32::from(expected_seat) + 1
+                            ),
+                            t_ms,
+                        );
+                        if let Some(hook) = &self.ports.on_notify {
+                            hook(TableNotificationEvent {
+                                recipient_user_ids: vec![target_uid.0],
+                                kind: "TABLE_PLAYER_KICKED".to_owned(),
+                                club_id: self.metadata.club_id.map(|c| c.0),
+                                table_id: Some(self.metadata.table_id.0),
+                                title: format!("Removed from {}", self.metadata.table_name),
+                                body: format!(
+                                    "You were removed from Seat {}{reason_suffix}. You may rejoin an open seat.",
+                                    u32::from(expected_seat) + 1
+                                ),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.send_moderation_notice_to_conn(
+                            conn_id,
+                            format!("Cannot kick player: {err}"),
+                            t_ms,
+                        );
+                    }
+                }
             }
             FloorControlKind::ApproveBuyIn(ab) => {
                 if let Ok(req_id) = ab.request_id.parse::<u64>() {
@@ -1819,11 +2114,15 @@ impl TableActor {
             (ba_len, bb_len, street, straddle_seat, non_hand)
         };
 
+        let is_explicit_sit_out = matches!(cmd, EngineCommand::SetSitOut { .. });
         let events = self
             .wal
             .apply_command(cmd, timestamp_ms)
             .await
             .map_err(|e| format!("{e}"))?;
+        if is_explicit_sit_out {
+            self.record_human_activity(timestamp_ms);
+        }
 
         if let Some(runout) = self.try_build_pending_runout(
             &events,
@@ -1874,6 +2173,8 @@ impl TableActor {
                     if !*is_auto {
                         self.hand_had_human_action = true;
                         self.record_human_activity(timestamp_ms);
+                    } else {
+                        self.notify_timeout_sitout_if_applicable(*seat, timestamp_ms);
                     }
                     let delta = TableDelta {
                         hand_id: runout.hand_id,
@@ -1916,6 +2217,7 @@ impl TableActor {
                     | EngineEvent::DisconnectGraceStarted { .. }
                     | EngineEvent::DisconnectGraceCancelled { .. }
                     | EngineEvent::TimebankActivated { .. }
+                    | EngineEvent::StandUpDeferred { .. }
             )
         });
         if needs_snapshot {
@@ -1959,6 +2261,17 @@ impl TableActor {
         self.auto_deal_deadline_ms = None;
         if zero_balance {
             self.meter.paused_zero_balance = true;
+            if let Some(hook) = &self.ports.on_notify {
+                hook(TableNotificationEvent {
+                    recipient_user_ids: vec![self.metadata.owner_id.0],
+                    kind: "LOW_HOSTING_CREDITS".to_owned(),
+                    club_id: self.metadata.club_id.map(|c| c.0),
+                    table_id: Some(self.metadata.table_id.0),
+                    title: format!("Table paused: {}", self.metadata.table_name),
+                    body: "Hosting credits depleted. Top up your wallet to resume the table."
+                        .to_owned(),
+                });
+            }
         }
         self.meter.suppress_next_pause_notice = true;
         let _ = Box::pin(self.apply_and_broadcast(
@@ -2093,10 +2406,19 @@ impl TableActor {
                         .await;
                 }
                 self.record_human_activity(t_ms);
+                if self.wal.state().hand.is_none() && self.eligible_non_leaving_count() < 2 {
+                    self.auto_deal_deadline_ms = None;
+                }
                 self.broadcast_snapshots_to_all(t_ms);
             }
-            EngineEvent::SitOutChanged { .. } => {
-                self.record_human_activity(t_ms);
+            EngineEvent::SitOutChanged { sitting_out, .. } => {
+                if self.wal.state().hand.is_none() {
+                    if *sitting_out && self.eligible_non_leaving_count() < 2 {
+                        self.auto_deal_deadline_ms = None;
+                    } else if !*sitting_out {
+                        self.maybe_arm_auto_deal(t_ms);
+                    }
+                }
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::HandStarted {
@@ -2177,6 +2499,8 @@ impl TableActor {
                 if !*is_auto {
                     self.hand_had_human_action = true;
                     self.record_human_activity(t_ms);
+                } else {
+                    self.notify_timeout_sitout_if_applicable(*seat, t_ms);
                 }
                 let delta = TableDelta {
                     hand_id,
@@ -2358,11 +2682,27 @@ impl TableActor {
                         }
                     }
                 }
+                let next_afk_hands = if !self.hand_had_human_action {
+                    self.consecutive_afk_hands.saturating_add(1)
+                } else {
+                    0
+                };
+                let post_hand_timeout_ms = if !self.pending_terminate
+                    && !self.wal.state().paused
+                    && self.meter.pending_pause_after_hand.is_none()
+                    && next_afk_hands < MAX_CONSECUTIVE_AFK_HANDS
+                    && self.eligible_non_leaving_count() >= 2
+                {
+                    AUTO_DEAL_DELAY_MS as u32
+                } else {
+                    0
+                };
                 let delta = TableDelta {
                     hand_id,
                     kind: Some(TableDeltaKind::DoubleBoardAward(DoubleBoardAwardEvent {
                         awards: proto_awards,
                         revealed_hands,
+                        post_hand_timeout_ms,
                     })),
                 };
                 self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
@@ -2388,6 +2728,7 @@ impl TableActor {
                     })),
                 };
                 self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
+                self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::HandCompleted(record) => {
                 for p in &record.participants {
@@ -2410,14 +2751,7 @@ impl TableActor {
                     self.meter.pending_pause_after_hand =
                         Some((INACTIVITY_PAUSE_REASON.to_owned(), false));
                 } else {
-                    let eligible_players = self
-                        .wal
-                        .state()
-                        .seats
-                        .iter()
-                        .flatten()
-                        .filter(|s| s.stack > 0 && !s.sitting_out)
-                        .count();
+                    let eligible_players = self.eligible_non_leaving_count();
                     if !self.wal.state().paused && eligible_players >= 2 {
                         self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
                     }
@@ -2459,14 +2793,7 @@ impl TableActor {
                 self.meter.idle_elapsed_ms = 0;
                 self.record_human_activity(t_ms);
                 if !self.pending_terminate && self.wal.state().hand.is_none() {
-                    let eligible_players = self
-                        .wal
-                        .state()
-                        .seats
-                        .iter()
-                        .flatten()
-                        .filter(|s| s.stack > 0 && !s.sitting_out)
-                        .count();
+                    let eligible_players = self.eligible_non_leaving_count();
                     if eligible_players >= 2 {
                         self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
                     }
@@ -2563,19 +2890,34 @@ impl TableActor {
                 } else {
                     match &s.hole_cards {
                         ProjectedHoleCards::NotDealt => (Vec::new(), 0),
-                        ProjectedHoleCards::Cards(cards) => (
-                            cards.iter().flatten().map(|c| c.0).collect(),
-                            cards.len() as u32,
-                        ),
+                        ProjectedHoleCards::Cards(cards) => {
+                            let visible: Vec<u8> = cards.iter().flatten().map(|c| c.0).collect();
+                            let count = if s.folded && visible.is_empty() {
+                                0
+                            } else {
+                                cards.len() as u32
+                            };
+                            (visible, count)
+                        }
                     }
                 };
                 let status = if !s.connected {
                     SeatStatus::Disconnected
-                } else if !clear_finished_hand && s.folded {
+                } else if state.hand.is_none() {
+                    if s.sitting_out && !s.leaving_after_hand {
+                        SeatStatus::SittingOut
+                    } else if !clear_finished_hand && s.folded {
+                        SeatStatus::Folded
+                    } else if !clear_finished_hand && s.all_in {
+                        SeatStatus::AllIn
+                    } else {
+                        SeatStatus::Active
+                    }
+                } else if s.folded {
                     SeatStatus::Folded
-                } else if !clear_finished_hand && s.all_in {
+                } else if s.all_in {
                     SeatStatus::AllIn
-                } else if s.sitting_out {
+                } else if !s.in_hand && s.sitting_out && !s.leaving_after_hand {
                     SeatStatus::SittingOut
                 } else {
                     SeatStatus::Active
@@ -2594,10 +2936,17 @@ impl TableActor {
                     .and_then(|map| map.get(&s.player_id).cloned())
                     .unwrap_or_default();
 
+                let seat_display_name = self
+                    .player_display_names
+                    .get(&s.player_id)
+                    .filter(|name| !name.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| s.display_name.clone());
+
                 SeatView {
                     seat: u32::from(s.seat),
                     user_id: s.player_id.0,
-                    display_name: s.display_name.clone(),
+                    display_name: seat_display_name,
                     stack: s.stack,
                     street_bet: if clear_finished_hand { 0 } else { s.street_bet },
                     status,
@@ -2680,6 +3029,13 @@ impl TableActor {
             allow_mississippi_straddle: pv.config.allow_mississippi_straddle,
             viewer_straddle_opt_in,
             is_all_in_runout: false,
+            post_hand_remaining_ms: if clear_finished_hand || state.hand.is_some() {
+                0
+            } else {
+                self.auto_deal_deadline_ms
+                    .map_or(0, |dl| dl.saturating_sub(t_ms).min(u32::MAX as u64) as u32)
+            },
+            is_timebank_active: !clear_finished_hand && pv.is_timebank_active,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -2719,14 +3075,7 @@ impl TableActor {
             && !self.wal.state().paused
             && !self.pending_terminate
         {
-            let eligible_players = self
-                .wal
-                .state()
-                .seats
-                .iter()
-                .flatten()
-                .filter(|s| s.stack > 0 && !s.sitting_out)
-                .count();
+            let eligible_players = self.eligible_non_leaving_count();
             if eligible_players >= 2 {
                 self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
             }
@@ -2735,14 +3084,7 @@ impl TableActor {
             if let Some(deadline) = self.auto_deal_deadline_ms {
                 if cur_ms >= deadline {
                     self.auto_deal_deadline_ms = None;
-                    let eligible_players = self
-                        .wal
-                        .state()
-                        .seats
-                        .iter()
-                        .flatten()
-                        .filter(|s| s.stack > 0 && !s.sitting_out)
-                        .count();
+                    let eligible_players = self.eligible_non_leaving_count();
                     if !self.wal.state().paused
                         && self.wal.state().hand.is_none()
                         && eligible_players >= 2
@@ -2895,6 +3237,20 @@ impl TableActor {
                     for c in self.clients.values() {
                         c.outbound.push_envelope(&notice);
                     }
+                    if let Some(hook) = &self.ports.on_notify {
+                        let mins = runway.remaining_minutes.unwrap_or(0);
+                        hook(TableNotificationEvent {
+                            recipient_user_ids: vec![self.metadata.owner_id.0],
+                            kind: "LOW_HOSTING_CREDITS".to_owned(),
+                            club_id: self.metadata.club_id.map(|c| c.0),
+                            table_id: Some(self.metadata.table_id.0),
+                            title: format!("Low hosting credits: {}", self.metadata.table_name),
+                            body: format!(
+                                "About {mins} minute(s) of hosting credits remaining ({} centi-credits left).",
+                                remaining_balance
+                            ),
+                        });
+                    }
                 }
             }
             TickOutcome::BalanceExhausted { .. } => {
@@ -3033,7 +3389,7 @@ impl TableActor {
                 || self.user_conns.contains_key(&p.player_id),
                 |s| s.connected,
             );
-            let timebank_ms = live_seat.map_or(30_000, |s| s.timebank_ms);
+            let timebank_ms = live_seat.map_or(state.config.timebank_initial_ms, |s| s.timebank_ms);
             let status = if !connected {
                 SeatStatus::Disconnected
             } else if !is_contender {
@@ -3239,15 +3595,28 @@ impl TableActor {
                     .unwrap_or_default();
                 let equity_bps = runout.equities_bps.get(&s.seat).copied();
 
+                let hole_card_count = if !s.is_contender && hole_cards.is_empty() {
+                    0
+                } else {
+                    s.hole_card_count
+                };
+
+                let seat_display_name = self
+                    .player_display_names
+                    .get(&s.user_id)
+                    .filter(|name| !name.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| s.display_name.clone());
+
                 SeatView {
                     seat: u32::from(s.seat),
                     user_id: s.user_id.0,
-                    display_name: s.display_name.clone(),
+                    display_name: seat_display_name,
                     stack: s.pre_payout_stack,
                     street_bet: 0,
                     status,
                     hole_cards,
-                    hole_card_count: s.hole_card_count,
+                    hole_card_count,
                     signal,
                     timebank_remaining_ms: s.timebank_ms as u32,
                     is_straddling: s.is_straddling,
@@ -3292,6 +3661,8 @@ impl TableActor {
             allow_mississippi_straddle: state.config.allow_mississippi_straddle,
             viewer_straddle_opt_in,
             is_all_in_runout: true,
+            post_hand_remaining_ms: 0,
+            is_timebank_active: false,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))

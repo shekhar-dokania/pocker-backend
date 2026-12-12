@@ -40,7 +40,10 @@ use poker_infra::{
     WebhookVerifyError,
 };
 use poker_ledger::{LedgerActor, LedgerRole};
-use poker_pg::{PersistedTableRecord, PgAuthRepo, PgClubRepo, PgLedgerRepo, PgTableRepo};
+use poker_pg::{
+    NotificationPreferences, PersistedTableRecord, PgAuthRepo, PgClubRepo, PgLedgerRepo,
+    PgTableRepo,
+};
 use poker_proto::{ClientEnvelope, ClientPayload, ProtoMessage};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
@@ -53,6 +56,7 @@ use tower_http::trace::TraceLayer;
 use crate::actor::{ActorInput, TableActorHandle};
 use crate::config::ServerConfig;
 use crate::executor::{now_ms, now_secs, spawn_task};
+use crate::notifications::NotificationHub;
 use crate::server::{
     LaunchClubTableRequest, LaunchStandaloneTableRequest, ServerError, ServerHandle,
 };
@@ -83,6 +87,8 @@ pub struct ProductionExtras {
     pub receipt_verifier: Option<Arc<ProductionReceiptVerifier>>,
     /// Shared social auth (Google, Apple, Facebook JWKS/OAuth2/Graph) verifier.
     pub social_verifier: Option<Arc<dyn SocialAuthVerifierPort>>,
+    /// In-app notifications and push dispatch hub (defaults to in-memory no-op if `None`).
+    pub notification_hub: Option<Arc<NotificationHub>>,
 }
 
 #[derive(Clone)]
@@ -98,6 +104,7 @@ struct ApiState {
     redis_leases: Option<Arc<RedisLeaseCoordinator>>,
     receipt_verifier: Arc<ProductionReceiptVerifier>,
     social_verifier: Arc<dyn SocialAuthVerifierPort>,
+    notification_hub: Arc<NotificationHub>,
     rate_limiter: Arc<IpRateLimiter>,
     redeem_limiter: Arc<RedeemRateLimiter>,
 }
@@ -417,6 +424,9 @@ pub fn build_router(
     let social_verifier = extras
         .social_verifier
         .unwrap_or_else(|| Arc::new(JwksOidcVerifier::new(config.oidc_verifier_config())));
+    let notification_hub = extras
+        .notification_hub
+        .unwrap_or_else(|| Arc::new(NotificationHub::in_memory()));
     let cors = build_cors_layer(&config.cors_allowed_origins);
 
     let state = ApiState {
@@ -431,6 +441,7 @@ pub fn build_router(
         redis_leases: extras.redis_leases,
         receipt_verifier,
         social_verifier,
+        notification_hub,
         rate_limiter,
         redeem_limiter,
     };
@@ -489,6 +500,7 @@ pub fn build_router(
         .route("/v1/auth/age/confirm", post(confirm_age_handler))
         .route("/v1/users/me", get(get_my_profile_handler))
         .route("/v1/users/me/avatar", put(update_my_avatar_handler))
+        .route("/v1/users/me/profile", put(update_my_profile_handler))
         .route("/v1/compliance/grievances", post(submit_grievance_handler))
         .route(
             "/v1/clubs",
@@ -507,12 +519,29 @@ pub fn build_router(
             delete(remove_club_member_handler),
         )
         .route(
+            "/v1/clubs/{club_id}/managers/{user_id}",
+            put(appoint_club_manager_handler).delete(revoke_club_manager_handler),
+        )
+        .route(
             "/v1/clubs/{club_id}/requests/{user_id}/approve",
             post(approve_club_request_handler),
         )
         .route(
             "/v1/clubs/{club_id}/requests/{user_id}/reject",
             post(reject_club_request_handler),
+        )
+        .route("/v1/notifications", get(list_notifications_handler))
+        .route(
+            "/v1/notifications/read",
+            post(mark_notifications_read_handler),
+        )
+        .route(
+            "/v1/notifications/preferences",
+            get(get_notification_prefs_handler).put(update_notification_prefs_handler),
+        )
+        .route(
+            "/v1/devices/push-token",
+            post(register_push_token_handler).delete(unregister_push_token_handler),
         )
         .route("/v1/tables/active", get(list_active_tables_handler))
         .route("/v1/tables/terminated", get(list_terminated_tables_handler))
@@ -1363,6 +1392,41 @@ async fn close_club_ledger_cycle_handler(
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ledger_error", e))?;
 
+    if let Some(pg_club) = state.pg_club.clone() {
+        let hub = Arc::clone(&state.notification_hub);
+        let actor_id = claims.sub.0;
+        tokio::spawn(async move {
+            let club_name = pg_club
+                .get_club_name(AuthClubId(club_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("Club #{club_id}"));
+            let members = pg_club
+                .list_active_member_ids(AuthClubId(club_id))
+                .await
+                .unwrap_or_default();
+            let recipients: Vec<u64> = members
+                .into_iter()
+                .map(|u| u.0)
+                .filter(|&uid| uid != actor_id)
+                .collect();
+            hub.notify_users(
+                recipients,
+                "CLUB_LEDGER_CLOSED",
+                Some(club_id),
+                None,
+                format!("Settlement ready • {club_name}"),
+                format!("Ledger period #{archived_id} was closed. View your final settlement."),
+                serde_json::json!({
+                    "archived_period_id": archived_id,
+                    "new_period_id": new_id,
+                }),
+            )
+            .await;
+        });
+    }
+
     Ok(Json(serde_json::json!({
         "club_id": club_id,
         "archived_period_id": archived_id,
@@ -2168,6 +2232,16 @@ struct UpdateAvatarRequest {
     avatar_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct UpdateProfileRequest {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    avatar_id: Option<String>,
+    #[serde(default)]
+    update_avatar: Option<bool>,
+}
+
 async fn get_my_profile_handler(
     headers: HeaderMap,
     State(state): State<ApiState>,
@@ -2244,6 +2318,113 @@ async fn update_my_avatar_handler(
     Ok(Json(serde_json::json!({
         "user_id": claims.sub.0,
         "avatar_id": normalized,
+    })))
+}
+
+async fn update_my_profile_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<UpdateProfileRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+
+    let validated_name = match body.display_name.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 32
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_display_name",
+                    "Display name must be 1 to 32 characters.",
+                ));
+            }
+            if state.handle.services().moderation.contains_profanity(trimmed) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_display_name",
+                    "Display name contains disallowed words.",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+
+    let should_update_avatar = body.update_avatar.unwrap_or(body.avatar_id.is_some());
+    let normalized_avatar = body
+        .avatar_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if should_update_avatar {
+        if let Some(ref id) = normalized_avatar {
+            if !ALLOWED_AVATAR_IDS.contains(&id.as_str()) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_avatar_id",
+                    format!("Unsupported avatar_id '{id}'"),
+                ));
+            }
+        }
+    }
+
+    let (final_name, final_avatar) = if let Some(pg_auth) = state.pg_auth.as_ref() {
+        pg_auth
+            .update_user_profile(
+                claims.sub,
+                validated_name.as_deref(),
+                should_update_avatar,
+                normalized_avatar.as_deref(),
+            )
+            .await?
+    } else {
+        let fallback_name = validated_name
+            .clone()
+            .unwrap_or_else(|| format!("Player #{}", claims.sub.0));
+        let fallback_avatar = if should_update_avatar {
+            normalized_avatar.clone()
+        } else {
+            state
+                .handle
+                .services()
+                .avatars
+                .read()
+                .ok()
+                .and_then(|map| map.get(&UserId(claims.sub.0)).cloned())
+        };
+        (fallback_name, fallback_avatar)
+    };
+
+    if should_update_avatar {
+        if let Ok(mut map) = state.handle.services().avatars.write() {
+            match final_avatar {
+                Some(ref id) => {
+                    map.insert(UserId(claims.sub.0), id.clone());
+                }
+                None => {
+                    map.remove(&UserId(claims.sub.0));
+                }
+            }
+        }
+    }
+
+    if let Some(ref new_name) = validated_name {
+        state
+            .handle
+            .update_player_display_name(UserId(claims.sub.0), new_name.clone());
+    } else {
+        state.handle.refresh_all_table_snapshots();
+    }
+
+    Ok(Json(serde_json::json!({
+        "user_id": claims.sub.0,
+        "display_name": final_name,
+        "avatar_id": final_avatar,
     })))
 }
 
@@ -2448,6 +2629,34 @@ async fn join_club_handler(
             Timestamp::from_secs(now_secs()),
         )
         .await?;
+    if summary.status == "Pending" {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        let club_name = summary.name.clone();
+        let applicant_nick = summary.nickname.clone();
+        let applicant_id = claims.sub.0;
+        tokio::spawn(async move {
+            let admins = pg_club_bg
+                .list_club_admin_ids(AuthClubId(club_id))
+                .await
+                .unwrap_or_default();
+            let recipients: Vec<u64> = admins
+                .into_iter()
+                .map(|u| u.0)
+                .filter(|&uid| uid != applicant_id)
+                .collect();
+            hub.notify_users(
+                recipients,
+                "CLUB_JOIN_REQUEST",
+                Some(club_id),
+                None,
+                format!("Join request • {club_name}"),
+                format!("{applicant_nick} requested to join {club_name}."),
+                serde_json::json!({ "applicant_user_id": applicant_id }),
+            )
+            .await;
+        });
+    }
     let code = if summary.status == "Pending" {
         StatusCode::ACCEPTED
     } else {
@@ -2500,6 +2709,35 @@ async fn join_club_by_code_handler(
             Timestamp::from_secs(now_secs()),
         )
         .await?;
+    if summary.status == "Pending" {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        let joined_club_id = summary.club_id.0;
+        let club_name = summary.name.clone();
+        let applicant_nick = summary.nickname.clone();
+        let applicant_id = claims.sub.0;
+        tokio::spawn(async move {
+            let admins = pg_club_bg
+                .list_club_admin_ids(AuthClubId(joined_club_id))
+                .await
+                .unwrap_or_default();
+            let recipients: Vec<u64> = admins
+                .into_iter()
+                .map(|u| u.0)
+                .filter(|&uid| uid != applicant_id)
+                .collect();
+            hub.notify_users(
+                recipients,
+                "CLUB_JOIN_REQUEST",
+                Some(joined_club_id),
+                None,
+                format!("Join request • {club_name}"),
+                format!("{applicant_nick} requested to join {club_name}."),
+                serde_json::json!({ "applicant_user_id": applicant_id }),
+            )
+            .await;
+        });
+    }
     let status_code = if summary.status == "Pending" {
         StatusCode::ACCEPTED
     } else {
@@ -2697,6 +2935,28 @@ async fn approve_club_request_handler(
             true,
         )
         .await?;
+    {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        tokio::spawn(async move {
+            let club_name = pg_club_bg
+                .get_club_name(AuthClubId(club_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("Club #{club_id}"));
+            hub.notify_users(
+                vec![target_user_id],
+                "CLUB_JOIN_DECISION",
+                Some(club_id),
+                None,
+                format!("Welcome to {club_name}"),
+                format!("Your request to join {club_name} was approved."),
+                serde_json::json!({ "approved": true }),
+            )
+            .await;
+        });
+    }
     Ok(Json(serde_json::json!({
         "club_id": club_id,
         "user_id": target_user_id,
@@ -2725,6 +2985,28 @@ async fn reject_club_request_handler(
             false,
         )
         .await?;
+    {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        tokio::spawn(async move {
+            let club_name = pg_club_bg
+                .get_club_name(AuthClubId(club_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("Club #{club_id}"));
+            hub.notify_users(
+                vec![target_user_id],
+                "CLUB_JOIN_DECISION",
+                Some(club_id),
+                None,
+                format!("Request declined • {club_name}"),
+                format!("Your request to join {club_name} was declined."),
+                serde_json::json!({ "approved": false }),
+            )
+            .await;
+        });
+    }
     Ok(Json(serde_json::json!({
         "club_id": club_id,
         "user_id": target_user_id,
@@ -2752,10 +3034,122 @@ async fn remove_club_member_handler(
         .handle
         .kick_user_from_club_tables(ClubId(club_id), UserId(target_user_id))
         .await;
+    {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        tokio::spawn(async move {
+            let club_name = pg_club_bg
+                .get_club_name(AuthClubId(club_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("Club #{club_id}"));
+            hub.notify_users(
+                vec![target_user_id],
+                "CLUB_MEMBER_REMOVED",
+                Some(club_id),
+                None,
+                format!("Removed from {club_name}"),
+                format!("You were removed from {club_name} by a club administrator."),
+                serde_json::json!({}),
+            )
+            .await;
+        });
+    }
     Ok(Json(serde_json::json!({
         "club_id": club_id,
         "user_id": target_user_id,
         "removed": true,
+    })))
+}
+
+async fn appoint_club_manager_handler(
+    headers: HeaderMap,
+    Path((club_id, target_user_id)): Path<(u64, u64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let pg_club = state.pg_club.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL club repository not configured",
+        )
+    })?;
+    pg_club
+        .appoint_manager(AuthClubId(club_id), claims.sub, AuthUserId(target_user_id))
+        .await?;
+    {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        tokio::spawn(async move {
+            let club_name = pg_club_bg
+                .get_club_name(AuthClubId(club_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("Club #{club_id}"));
+            hub.notify_users(
+                vec![target_user_id],
+                "CLUB_ROLE_CHANGED",
+                Some(club_id),
+                None,
+                format!("Promoted to Manager • {club_name}"),
+                format!("You are now a Manager in {club_name}."),
+                serde_json::json!({ "role": "Manager" }),
+            )
+            .await;
+        });
+    }
+    Ok(Json(serde_json::json!({
+        "club_id": club_id,
+        "user_id": target_user_id,
+        "role": "Manager",
+    })))
+}
+
+async fn revoke_club_manager_handler(
+    headers: HeaderMap,
+    Path((club_id, target_user_id)): Path<(u64, u64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let pg_club = state.pg_club.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL club repository not configured",
+        )
+    })?;
+    pg_club
+        .revoke_manager(AuthClubId(club_id), claims.sub, AuthUserId(target_user_id))
+        .await?;
+    {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        tokio::spawn(async move {
+            let club_name = pg_club_bg
+                .get_club_name(AuthClubId(club_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("Club #{club_id}"));
+            hub.notify_users(
+                vec![target_user_id],
+                "CLUB_ROLE_CHANGED",
+                Some(club_id),
+                None,
+                format!("Role updated • {club_name}"),
+                format!("Your Manager role in {club_name} was changed to Member."),
+                serde_json::json!({ "role": "Member" }),
+            )
+            .await;
+        });
+    }
+    Ok(Json(serde_json::json!({
+        "club_id": club_id,
+        "user_id": target_user_id,
+        "role": "Member",
     })))
 }
 
@@ -2793,6 +3187,17 @@ struct LaunchTableConfigFields {
 }
 
 impl LaunchTableConfigFields {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.timebank_initial_ms > 120_000 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                "timebank_initial_ms must be between 0 and 120000 ms",
+            ));
+        }
+        Ok(())
+    }
+
     fn tier(&self) -> TableTier {
         let _ = self.pro_tier;
         TableTier::Standard
@@ -2867,8 +3272,16 @@ async fn launch_club_table_handler(
         .require_gameplay_eligible(claims.sub)
         .await?;
 
+    body.fields.validate()?;
     let tier = body.fields.tier();
     let (config, region) = body.fields.into_table_config();
+    let notify_table_name = body.table_name.clone();
+    let notify_variant = if matches!(config.variant, Variant::Plo4) {
+        "PLO4"
+    } else {
+        "NLH"
+    };
+    let (notify_sb, notify_bb) = (config.small_blind, config.big_blind);
     let req = LaunchClubTableRequest {
         club_id: ClubId(body.club_id),
         actor_id: UserId(claims.sub.0),
@@ -2879,6 +3292,46 @@ async fn launch_club_table_handler(
         region,
     };
     let tid = state.handle.launch_club_table_async(req).await?;
+    if let Some(pg_club_bg) = state.pg_club.clone() {
+        let hub = Arc::clone(&state.notification_hub);
+        let launched_club_id = body.club_id;
+        let launched_by = claims.sub.0;
+        let launched_tid = tid.0;
+        tokio::spawn(async move {
+            let club_name = pg_club_bg
+                .get_club_name(AuthClubId(launched_club_id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("Club #{launched_club_id}"));
+            let members = pg_club_bg
+                .list_active_member_ids(AuthClubId(launched_club_id))
+                .await
+                .unwrap_or_default();
+            let recipients: Vec<u64> = members
+                .into_iter()
+                .map(|u| u.0)
+                .filter(|&uid| uid != launched_by)
+                .collect();
+            hub.notify_users(
+                recipients,
+                "CLUB_TABLE_STARTED",
+                Some(launched_club_id),
+                Some(launched_tid),
+                format!("New game in {club_name}"),
+                format!(
+                    "{notify_table_name} ({notify_variant} {notify_sb}/{notify_bb}) is live!"
+                ),
+                serde_json::json!({
+                    "table_name": notify_table_name,
+                    "variant": notify_variant,
+                    "small_blind": notify_sb,
+                    "big_blind": notify_bb,
+                }),
+            )
+            .await;
+        });
+    }
     if let (Some(pg_tables), Some(meta)) = (&state.pg_tables, state.handle.table_metadata(tid)) {
         if let Ok(view) = state.handle.project_table_view_async(tid, None).await {
             let _ = pg_tables
@@ -2919,6 +3372,7 @@ async fn launch_standalone_table_handler(
         .require_gameplay_eligible(claims.sub)
         .await?;
 
+    body.fields.validate()?;
     let tier = body.fields.tier();
     let (config, region) = body.fields.into_table_config();
     let req = LaunchStandaloneTableRequest {
@@ -4937,6 +5391,159 @@ async fn google_webhook_handler(
         }))
         .into_response()),
     }
+}
+
+#[derive(Deserialize)]
+struct ListNotificationsQuery {
+    #[serde(default = "default_notif_limit")]
+    limit: i64,
+}
+
+const fn default_notif_limit() -> i64 {
+    40
+}
+
+async fn list_notifications_handler(
+    headers: HeaderMap,
+    Query(q): Query<ListNotificationsQuery>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let (notifications, unread_count) = state
+        .notification_hub
+        .store()
+        .list_notifications(claims.sub.0, q.limit)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+    Ok(Json(serde_json::json!({
+        "unread_count": unread_count,
+        "notifications": notifications,
+    })))
+}
+
+#[derive(Deserialize)]
+struct MarkNotificationsReadPayload {
+    #[serde(default)]
+    notification_ids: Vec<i64>,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn mark_notifications_read_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<MarkNotificationsReadPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let unread_count = state
+        .notification_hub
+        .store()
+        .mark_read(claims.sub.0, body.notification_ids, body.all)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+    Ok(Json(serde_json::json!({ "unread_count": unread_count })))
+}
+
+async fn get_notification_prefs_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let prefs = state
+        .notification_hub
+        .store()
+        .get_preferences(claims.sub.0)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+    Ok(Json(prefs))
+}
+
+async fn update_notification_prefs_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<NotificationPreferences>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let saved = state
+        .notification_hub
+        .store()
+        .save_preferences(claims.sub.0, body, now_secs() as i64)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct RegisterPushTokenPayload {
+    platform: String,
+    token: String,
+    #[serde(default)]
+    apns_environment: Option<String>,
+}
+
+async fn register_push_token_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<RegisterPushTokenPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let platform = body.platform.trim().to_ascii_lowercase();
+    if platform != "ios" && platform != "android" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_platform",
+            "platform must be 'ios' or 'android'",
+        ));
+    }
+    let token = body.token.trim().to_owned();
+    if token.is_empty() || token.len() > 512 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_token",
+            "push token must be 1..=512 characters",
+        ));
+    }
+    let apns_env = match body.apns_environment.as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("sandbox") => "sandbox".to_owned(),
+        _ => "production".to_owned(),
+    };
+    state
+        .notification_hub
+        .store()
+        .upsert_device_token(claims.sub.0, platform.clone(), token.clone(), apns_env.clone(), now_secs() as i64)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+    tracing::info!(
+        user_id = claims.sub.0,
+        platform = %platform,
+        apns_env = %apns_env,
+        token_len = token.len(),
+        "registered device push token"
+    );
+    Ok(Json(serde_json::json!({ "registered": true })))
+}
+
+#[derive(Deserialize)]
+struct UnregisterPushTokenPayload {
+    token: String,
+}
+
+async fn unregister_push_token_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<UnregisterPushTokenPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let token = body.token.trim().to_owned();
+    if !token.is_empty() {
+        state
+            .notification_hub
+            .store()
+            .delete_user_device_token(claims.sub.0, token)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+    }
+    Ok(Json(serde_json::json!({ "unregistered": true })))
 }
 
 #[allow(dead_code)]

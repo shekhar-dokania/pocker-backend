@@ -277,6 +277,11 @@ impl<S: WalStore> WalTableSession<S> {
         let mut candidate = self.state.clone();
         let events = apply(&mut candidate, cmd.clone())?;
 
+        if matches!(cmd, EngineCommand::Tick { .. }) && events.is_empty() && candidate == self.state
+        {
+            return Ok(events);
+        }
+
         let next_seq = self.wal_seq + 1;
         let entry = WalEntry {
             table_id: self.state.table_id,

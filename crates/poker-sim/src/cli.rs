@@ -470,6 +470,8 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         allow_mississippi_straddle: state.config.allow_mississippi_straddle,
         viewer_straddle_opt_in: false,
         is_all_in_runout: false,
+        post_hand_remaining_ms: 0,
+        is_timebank_active: view.is_timebank_active,
     }
 }
 

@@ -1822,3 +1822,765 @@ fn disconnect_while_table_paused_preserves_grace_timer_until_resume() {
     assert!(state.hand.is_some());
     assert!(!state.seats[acting_seat as usize].as_ref().unwrap().folded);
 }
+
+#[test]
+fn auto_sitout_on_turn_timeout_and_sit_back_in() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.action_clock_ms = Some(10_000);
+    cfg.timebank_initial_ms = 5_000;
+    let mut state = TableState::new(TableId(910), None, cfg).unwrap();
+    seat_players(&mut state, 3, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(910),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    let (acting_id, _tok, acting_seat) = acting_info(&state);
+
+    // Regular clock expires at 11_000 -> activates timebank WITHOUT sitting out yet.
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 11_000 }).unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::TimebankActivated { seat, .. } if *seat == acting_seat)));
+    assert!(!state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
+
+    // Timebank expires at 16_000 -> auto-folds AND immediately sets sitting_out = true!
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 16_000 }).unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat,
+            action: BetAction::Fold,
+            is_auto: true,
+            ..
+        } if *seat == acting_seat
+    )));
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::SitOutChanged {
+            seat,
+            sitting_out: true,
+            ..
+        } if *seat == acting_seat
+    )));
+    assert!(state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
+
+    // Finish hand 1 manually.
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 17_000,
+            },
+        )
+        .unwrap();
+    }
+
+    // Start hand 2 -> timed-out player must be skipped!
+    let evs = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(911),
+            force_bomb_pot: false,
+            now_ms: 20_000,
+        },
+    )
+    .unwrap();
+    let participants = evs
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::HandStarted { participants, .. } => Some(participants.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!participants.contains(&acting_seat));
+    assert!(!state.seats[acting_seat as usize].as_ref().unwrap().in_hand);
+
+    // Finish hand 2, sit back in, and verify hand 3 deals the player back in.
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 21_000,
+            },
+        )
+        .unwrap();
+    }
+    let evs = apply(
+        &mut state,
+        EngineCommand::SetSitOut {
+            player_id: acting_id,
+            sitting_out: false,
+            now_ms: 22_000,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::SitOutChanged {
+            seat,
+            sitting_out: false,
+            ..
+        } if *seat == acting_seat
+    )));
+
+    let evs = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(912),
+            force_bomb_pot: false,
+            now_ms: 23_000,
+        },
+    )
+    .unwrap();
+    let participants = evs
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::HandStarted { participants, .. } => Some(participants.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(participants.contains(&acting_seat));
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
+    let cfg = base_config(Variant::Nlh);
+    let mut state = TableState::new(TableId(911), None, cfg).unwrap();
+    seat_players(&mut state, 3, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(913),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Non-acting seat 1 disconnects -> immediately marked sitting_out = true.
+    let evs = apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::SitOutChanged {
+            player_id: UserId(2),
+            seat: 1,
+            sitting_out: true,
+        }
+    )));
+    assert!(!state.seats[1].as_ref().unwrap().connected);
+    assert!(state.seats[1].as_ref().unwrap().sitting_out);
+
+    // Reconnect -> connected = true, sitting_out STILL true!
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: true,
+            now_ms: 3_000,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[1].as_ref().unwrap().connected);
+    assert!(state.seats[1].as_ref().unwrap().sitting_out);
+
+    // Finish hand and start next hand -> seat 1 is still skipped until explicit SetSitOut(false).
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 4_000,
+            },
+        )
+        .unwrap();
+    }
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(914),
+            force_bomb_pot: false,
+            now_ms: 5_000,
+        },
+    )
+    .unwrap();
+    assert!(!state.seats[1].as_ref().unwrap().in_hand);
+}
+
+#[test]
+fn manager_kick_between_hands_mid_hand_and_rejoin() {
+    let cfg = base_config(Variant::Nlh);
+    let mut state = TableState::new(TableId(912), None, cfg).unwrap();
+    seat_players(&mut state, 3, 1_000);
+
+    // 1. Mismatched expected_seat is rejected cleanly.
+    assert!(apply(
+        &mut state,
+        EngineCommand::ManagerKick {
+            player_id: UserId(2),
+            expected_seat: Some(0),
+            now_ms: 1_100,
+        }
+    )
+    .is_err());
+
+    // 2. Kick between hands immediately vacates seat and allows immediate rejoin.
+    let evs = apply(
+        &mut state,
+        EngineCommand::ManagerKick {
+            player_id: UserId(2),
+            expected_seat: Some(1),
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::PlayerStoodUp {
+            player_id: UserId(2),
+            seat: 1,
+            cashout: 1_000,
+        }
+    )));
+    assert!(state.seats[1].is_none());
+    assert!(state.is_chip_conserved());
+
+    // Immediate rejoin succeeds with no ban.
+    apply(
+        &mut state,
+        EngineCommand::SeatPlayer {
+            player_id: UserId(2),
+            display_name: "P2".into(),
+            seat: 1,
+            buyin: 1_000,
+            now_ms: 1_300,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[1].is_some());
+
+    // 3. Kick mid-hand on non-acting seat (seat 2) -> defers standup, auto-folds when turn arrives without stalling!
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(915),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    // Dealer=0 acts first preflop; SB=1, BB=2. Kick seat 2 (BB) while seat 0 is acting.
+    let evs = apply(
+        &mut state,
+        EngineCommand::ManagerKick {
+            player_id: UserId(3),
+            expected_seat: Some(2),
+            now_ms: 2_100,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::StandUpDeferred {
+            player_id: UserId(3),
+            seat: 2,
+        }
+    )));
+    assert!(state.seats[2].as_ref().unwrap().leaving_after_hand);
+    assert!(state.seats[2].as_ref().unwrap().sitting_out);
+
+    // Seat 0 calls, Seat 1 calls -> action reaches Seat 2, which auto-folds immediately to Flop!
+    let (p0, t0, s0) = acting_info(&state);
+    assert_eq!(s0, 0);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::Call,
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    let (p1, t1, s1) = acting_info(&state);
+    assert_eq!(s1, 1);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Call,
+            now_ms: 2_300,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 2,
+            action: BetAction::Fold,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+
+    // 4. Kick acting seat (seat 1) mid-hand -> immediately auto-folds and finishes hand + vacates both kicked seats!
+    let (_, _, acting_s) = acting_info(&state);
+    assert_eq!(acting_s, 1);
+    let evs = apply(
+        &mut state,
+        EngineCommand::ManagerKick {
+            player_id: UserId(2),
+            expected_seat: Some(1),
+            now_ms: 2_400,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 1,
+            action: BetAction::Fold,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert!(state.seats[1].is_none());
+    assert!(state.seats[2].is_none());
+    assert!(state.is_chip_conserved());
+
+    // Both kicked players can immediately rejoin.
+    apply(
+        &mut state,
+        EngineCommand::SeatPlayer {
+            player_id: UserId(2),
+            display_name: "P2".into(),
+            seat: 1,
+            buyin: 1_000,
+            now_ms: 2_500,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        EngineCommand::SeatPlayer {
+            player_id: UserId(3),
+            display_name: "P3".into(),
+            seat: 2,
+            buyin: 1_000,
+            now_ms: 2_500,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn fold_allowed_when_check_is_available() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.max_seats = 2;
+    let mut state = TableState::new(TableId(913), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    // Preflop BB option (to_call == 0): Fold must succeed.
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(916),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    let (p0, t0, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::Call,
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    let (p1, t1, s1) = acting_info(&state);
+    assert_eq!(s1, 1);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Fold,
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 1,
+            action: BetAction::Fold,
+            is_auto: false,
+            ..
+        }
+    )));
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert!(state.is_chip_conserved());
+
+    // Postflop unbet (current_bet == 0, to_call == 0): Fold must succeed.
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(917),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    for act in [BetAction::Call, BetAction::Check] {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: act,
+                now_ms: 2_100,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+    assert_eq!(state.hand.as_ref().unwrap().current_bet, 0);
+    let (pf, tf, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pf,
+            turn_token: tf,
+            action: BetAction::Fold,
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn manual_timebank_activation_and_clock_preservation() {
+    // Validation bounds check.
+    let mut bad_cfg = base_config(Variant::Nlh);
+    bad_cfg.timebank_initial_ms = 120_001;
+    assert!(matches!(
+        TableState::new(TableId(914), None, bad_cfg),
+        Err(EngineError::InvalidConfig(_))
+    ));
+
+    // timebank_initial_ms == 0 disables timebank.
+    let mut zero_tb_cfg = base_config(Variant::Nlh);
+    zero_tb_cfg.action_clock_ms = Some(10_000);
+    zero_tb_cfg.timebank_initial_ms = 0;
+    let mut zero_state = TableState::new(TableId(915), None, zero_tb_cfg).unwrap();
+    seat_players(&mut zero_state, 2, 1_000);
+    apply(
+        &mut zero_state,
+        EngineCommand::StartHand {
+            rng_seed: seed(918),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    let (zid, ztok, zseat) = acting_info(&zero_state);
+    assert_eq!(zero_state.seats[zseat as usize].as_ref().unwrap().timebank_ms, 0);
+    assert!(apply(
+        &mut zero_state,
+        EngineCommand::ActivateTimebank {
+            player_id: zid,
+            hand_id: 1,
+            turn_token: ztok,
+            now_ms: 2_000,
+        }
+    )
+    .is_err());
+
+    // Normal timebank: preserves remaining regular clock across manual activation, pause/resume, disconnect/reconnect.
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.action_clock_ms = Some(15_000);
+    cfg.timebank_initial_ms = 30_000;
+    cfg.disconnect_grace_ms = 25_000;
+    let mut state = TableState::new(TableId(916), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(919),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    let (pid, tok, seat) = acting_info(&state);
+    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(16_000));
+
+    // Wrong player / stale token rejected.
+    let other_id = if pid == UserId(1) { UserId(2) } else { UserId(1) };
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::ActivateTimebank {
+                player_id: other_id,
+                hand_id: 1,
+                turn_token: tok,
+                now_ms: 2_000,
+            }
+        ),
+        Err(EngineError::StaleTurn)
+    ));
+
+    // Manual activation at t=4_000 (12s regular left): extends deadline to 46_000 without forfeiting regular clock.
+    let evs = apply(
+        &mut state,
+        EngineCommand::ActivateTimebank {
+            player_id: pid,
+            hand_id: 1,
+            turn_token: tok,
+            now_ms: 4_000,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::TimebankActivated {
+            deadline_ms: 46_000,
+            ..
+        }
+    )));
+    let pv = project_view(&state, Some(pid));
+    assert!(pv.is_timebank_active);
+    assert!(pv.using_timebank);
+
+    // Pause at t=6_000 (still 10s regular left): deducts 0 from timebank_ms and saves 10_000 regular ms.
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Check clock".into(),
+            now_ms: 6_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 30_000);
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.saved_regular_before_timebank_ms,
+        Some(10_000)
+    );
+
+    // Resume at t=100_000 -> action_deadline_ms = 140_000, timebank_started_at_ms = 110_000.
+    apply(&mut state, EngineCommand::ResumeTable { now_ms: 100_000 }).unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(140_000));
+    assert_eq!(state.hand.as_ref().unwrap().timers.timebank_started_at_ms, Some(110_000));
+
+    // Disconnect at t=114_000 (4s into timebank) -> deducts 4_000 ms (leaving 26_000).
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: pid,
+            connected: false,
+            now_ms: 114_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 26_000);
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.saved_regular_before_timebank_ms,
+        None
+    );
+
+    // Reconnect at t=120_000 -> action_deadline_ms = 146_000, timebank_started_at_ms = 120_000.
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: pid,
+            connected: true,
+            now_ms: 120_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(146_000));
+    assert_eq!(state.hand.as_ref().unwrap().timers.timebank_started_at_ms, Some(120_000));
+
+    // Act at t=125_000 (5s more into timebank) -> deducts 5_000 ms (21_000 remaining), resets is_timebank_active.
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::Call,
+            now_ms: 125_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 21_000);
+    assert!(!project_view(&state, Some(pid)).is_timebank_active);
+}
+
+#[test]
+fn kicked_player_cannot_bypass_mid_hand_autofold_via_set_sit_out_false() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.allow_run_it_twice = true;
+    let mut state = TableState::new(TableId(917), None, cfg).unwrap();
+    seat_players(&mut state, 3, 1_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(920),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Kick seat 2 (non-acting BB) mid-hand while seat 0 is acting.
+    apply(
+        &mut state,
+        EngineCommand::ManagerKick {
+            player_id: UserId(3),
+            expected_seat: Some(2),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[2].as_ref().unwrap().leaving_after_hand);
+    assert!(state.seats[2].as_ref().unwrap().sitting_out);
+
+    // Kicked player attempting SetSitOut { sitting_out: false } must be rejected cleanly.
+    let res = apply(
+        &mut state,
+        EngineCommand::SetSitOut {
+            player_id: UserId(3),
+            sitting_out: false,
+            now_ms: 1_200,
+        },
+    );
+    assert!(matches!(res, Err(EngineError::InvalidAction(_))));
+    assert!(state.seats[2].as_ref().unwrap().sitting_out);
+    assert!(state.seats[2].as_ref().unwrap().leaving_after_hand);
+
+    // Seat 0 calls, Seat 1 calls -> Seat 2 MUST still auto-fold immediately without receiving a turn clock!
+    let (p0, t0, s0) = acting_info(&state);
+    assert_eq!(s0, 0);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::Call,
+            now_ms: 1_300,
+        },
+    )
+    .unwrap();
+    let (p1, t1, s1) = acting_info(&state);
+    assert_eq!(s1, 1);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Call,
+            now_ms: 1_400,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 2,
+            action: BetAction::Fold,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+
+    // Finish hand via all-in on Flop while paused -> kick during paused RIT -> ResumeTable resolves RIT without stalling.
+    let (pf1, tf1, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pf1,
+            turn_token: tf1,
+            action: BetAction::Bet(980),
+            now_ms: 1_500,
+        },
+    )
+    .unwrap();
+    let (pf2, tf2, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pf2,
+            turn_token: tf2,
+            action: BetAction::Call,
+            now_ms: 1_600,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::AwaitingRitConsent);
+
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Check paused RIT kick".into(),
+            now_ms: 1_700,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        EngineCommand::ManagerKick {
+            player_id: UserId(2),
+            expected_seat: Some(1),
+            now_ms: 1_800,
+        },
+    )
+    .unwrap();
+    let evs = apply(&mut state, EngineCommand::ResumeTable { now_ms: 1_900 }).unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::RitResolved { accepted: false })));
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert!(state.seats[1].is_none());
+    assert!(state.seats[2].is_none());
+    assert!(state.is_chip_conserved());
+}

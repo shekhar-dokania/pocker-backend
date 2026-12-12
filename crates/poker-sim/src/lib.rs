@@ -368,6 +368,7 @@ mod tests {
                         seat: 1,
                         cards: vec![10, 11, 23, 24],
                     }],
+                    post_hand_timeout_ms: 5_000,
                 })),
             }),
         ));

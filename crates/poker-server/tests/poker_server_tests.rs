@@ -18,14 +18,15 @@ use poker_core::{
 use poker_history::{HistoryQueryPort, InMemoryHistoryStore, ShareOptions};
 use poker_ledger::{InMemoryClubLedger, LedgerRole};
 use poker_proto::{
-    ActionAck, ActionKind, ActionRejectReason, ChatCommand, ChatContent, ClientEnvelope,
-    ClientPayload, FloorCommand, FloorControlKind, JoinOrResume, PauseTable, Ping, PlayerAction,
-    ProtoMessage, ServerEnvelope, ServerPayload, SessionNoticeKind, SignalQuality, TableDeltaKind,
+    ActionAck, ActionKind, ActionRejectReason, ActivateTimebankCmd, ChatCommand, ChatContent,
+    ClientEnvelope, ClientPayload, FloorCommand, FloorControlKind, JoinOrResume, KickPlayer,
+    PauseTable, Ping, PlayerAction, ProtoMessage, RabbitHuntCmd, SeatStatus, ServerEnvelope,
+    ServerPayload, SessionNoticeKind, ShowCardsCmd, ShowMask, SignalQuality, TableDeltaKind,
 };
 use poker_server::{
     base64_encode, block_on, compute_ws_accept_key, read_ws_message, BoundedWsOutbound,
-    LaunchClubTableRequest, LaunchStandaloneTableRequest, PokerServer, ServerServices, WsOpcode,
-    REGION_HYDERABAD, REGION_MUMBAI,
+    LaunchClubTableRequest, LaunchStandaloneTableRequest, PokerServer, ProductionExtras,
+    ServerConfig, ServerServices, WsOpcode, REGION_HYDERABAD, REGION_MUMBAI,
 };
 use poker_wal::FaultInjectingWalStore;
 
@@ -182,6 +183,36 @@ fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, Vec<u8>) {
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
     let body = raw[split + 4..].to_vec();
     (head, body)
+}
+
+fn http_post_json(
+    addr: std::net::SocketAddr,
+    path: &str,
+    bearer: &str,
+    json_body: &str,
+) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+        json_body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("invalid HTTP response");
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = raw[split + 4..].to_vec();
+    (status, body)
 }
 
 fn create_verified_user(
@@ -1092,6 +1123,11 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
     let mut cfg = default_cfg(Variant::Nlh);
     cfg.action_clock_ms = Some(5_000);
     cfg.disconnect_grace_ms = 5_000;
+    cfg.allow_run_it_twice = false;
+    cfg.bomb_pot_rule = Some(BombPotRule::Manual {
+        ante: 100,
+        double_board: false,
+    });
     let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
     let (table_id, _room_code) = handle
         .launch_standalone_table(LaunchStandaloneTableRequest {
@@ -1110,7 +1146,7 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
                 player_id: UserId(u1.0),
                 display_name: "Host".into(),
                 seat: 0,
-                buyin: 1_000,
+                buyin: 100,
                 now_ms: 1_000,
             },
         )
@@ -1122,7 +1158,7 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
                 player_id: UserId(u2.0),
                 display_name: "Guest".into(),
                 seat: 1,
-                buyin: 1_000,
+                buyin: 200,
                 now_ms: 1_000,
             },
         )
@@ -1148,27 +1184,30 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
     }));
     let _ = c2.recv_envelope();
 
-    // Hand 1: deal and let the acting player time out with zero human actions -> still unpaused (1/2 AFK hands).
+    // Hand 1: all-in bomb pot completes with zero human actions while keeping >=2 funded active players -> 1/2 AFK hands.
     handle
         .apply_table_command(
             table_id,
             EngineCommand::StartHand {
-                rng_seed: [7u8; 32],
-                force_bomb_pot: false,
+                rng_seed: [1u8; 32],
+                force_bomb_pot: true,
                 now_ms: 2_000,
             },
         )
         .unwrap();
-    handle
-        .apply_table_command(
-            table_id,
-            EngineCommand::Tick {
-                now_ms: 100_000,
-            },
-        )
-        .unwrap();
+    let view_after_h1 = handle.project_table_view(table_id, None).unwrap();
+    let active_after_h1 = view_after_h1
+        .seats
+        .iter()
+        .flatten()
+        .filter(|s| s.stack > 0 && !s.sitting_out)
+        .count();
+    assert_eq!(
+        active_after_h1, 2,
+        "seed [1;32] expected u1 to win or chop so 2 players remain active for Hand 2"
+    );
     assert!(
-        !handle.project_table_view(table_id, None).unwrap().paused,
+        !view_after_h1.paused,
         "table should not pause after only 1 AFK hand"
     );
 
@@ -1690,6 +1729,967 @@ fn mid_hand_balance_exhausted_across_timer_ticks_emits_single_pause_after_hand()
             .count(),
         1
     );
+
+    handle.shutdown();
+}
+
+#[test]
+fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+15550009101");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+15550009102");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 500);
+
+    let mut cfg = default_cfg(Variant::Nlh);
+    cfg.action_clock_ms = Some(5_000);
+    cfg.timebank_initial_ms = 0;
+    cfg.disconnect_grace_ms = 5_000;
+    let mut srv_cfg = ServerConfig::local_dev("127.0.0.1:0");
+    srv_cfg.rate_limit_rpm = 500;
+    let handle = PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
+    let (table_id, _) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "AutoSitout Test".into(),
+            tier: TableTier::Standard,
+            config: cfg,
+            region: None,
+        })
+        .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "P1".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "P2".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    // Start hand 1 -> seat 0 acts first, time out via Tick -> timeout ModerationNotice + SittingOut snapshot + hole_card_count == 0 for folded seat!
+    let t0 = poker_server::now_ms();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x21; 32],
+                force_bomb_pot: false,
+                now_ms: t0,
+            },
+        )
+        .unwrap();
+    c1.pending.clear();
+    c2.pending.clear();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::Tick {
+                now_ms: t0 + 10_000,
+            },
+        )
+        .unwrap();
+
+    let notice = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(n.notice, Some(SessionNoticeKind::Moderation(ref m)) if m.message.contains("timed out"))
+        )
+    });
+    assert!(matches!(notice.payload, Some(ServerPayload::Notice(_))));
+
+    let snap_c1 = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.seats.iter().any(|st| st.user_id == u1.0 && st.status == SeatStatus::SittingOut)
+        )
+    });
+    let ServerPayload::Snapshot(s1) = snap_c1.payload.unwrap() else {
+        unreachable!();
+    };
+    assert_eq!(s1.seats[0].status, SeatStatus::SittingOut);
+
+    // c2's snapshot must show u1's unrevealed folded seat with hole_card_count == 0!
+    let snap_c2 = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.seats.iter().any(|st| st.user_id == u1.0 && st.status == SeatStatus::SittingOut)
+        )
+    });
+    let ServerPayload::Snapshot(s2) = snap_c2.payload.unwrap() else {
+        unreachable!();
+    };
+    assert_eq!(s2.seats[0].hole_card_count, 0);
+
+    // Sit u1 back in via HTTP POST /sit-out { sitting_out: false }.
+    let (status, _) = http_post_json(
+        handle.local_addr(),
+        &format!("/v1/tables/{}/sit-out", table_id.0),
+        &jwt1,
+        r#"{"sitting_out":false}"#,
+    );
+    assert_eq!(status, 200);
+    let snap_back = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.seats.iter().any(|st| st.user_id == u1.0 && st.status == SeatStatus::Active)
+        )
+    });
+    assert!(matches!(snap_back.payload, Some(ServerPayload::Snapshot(_))));
+
+    // Disconnect c2 -> u2 becomes Disconnected + sitting_out; reconnecting preserves SeatStatus::SittingOut!
+    drop(c2);
+    let _ = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.seats.iter().any(|st| st.user_id == u2.0 && st.status == SeatStatus::Disconnected)
+        )
+    });
+
+    let mut c2_re = TestWsClient::connect(handle.local_addr());
+    c2_re.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let re_snap = c2_re.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    let ServerPayload::Snapshot(rs) = re_snap.payload.unwrap() else {
+        unreachable!();
+    };
+    let u2_seat = rs.seats.iter().find(|s| s.user_id == u2.0).unwrap();
+    assert_eq!(u2_seat.status, SeatStatus::SittingOut);
+
+    handle.shutdown();
+}
+
+#[test]
+fn ws_manager_kick_validates_rejects_ban_and_allows_rejoin() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+15550009201");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+15550009202");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 500);
+
+    let mut srv_cfg = ServerConfig::local_dev("127.0.0.1:0");
+    srv_cfg.rate_limit_rpm = 500;
+    let handle = PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
+    let (table_id, _) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "Manager Kick Table".into(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "Mgr".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "Target".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    // 1. ban_from_club == true must be rejected with ModerationNotice to manager.
+    c1.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Kick(KickPlayer {
+            user_id: u2.0,
+            seat: 1,
+            ban_from_club: true,
+            reason: "nope".into(),
+        })),
+    }));
+    let err_notice = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(n.notice, Some(SessionNoticeKind::Moderation(ref m)) if m.message.contains("allows rejoin"))
+        )
+    });
+    assert!(matches!(err_notice.payload, Some(ServerPayload::Notice(_))));
+
+    // 2. Seat mismatch must be rejected with ModerationNotice to manager.
+    c1.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Kick(KickPlayer {
+            user_id: u2.0,
+            seat: 0,
+            ban_from_club: false,
+            reason: String::new(),
+        })),
+    }));
+    let mismatch_notice = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(n.notice, Some(SessionNoticeKind::Moderation(ref m)) if m.message.contains("seat does not match"))
+        )
+    });
+    assert!(matches!(mismatch_notice.payload, Some(ServerPayload::Notice(_))));
+
+    // 3. Start hand, u1 calls so u2 is acting, then manager kicks u2 mid-hand -> auto-folds, ends hand, vacates seat, notifies u2!
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x33; 32],
+                force_bomb_pot: false,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+    let v = handle.project_table_view(table_id, None).unwrap();
+    c1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id: v.current_hand_id.unwrap().0,
+        turn_token: v.turn_token.unwrap(),
+        action_kind: ActionKind::Call,
+        amount: 0,
+    }));
+    let _ = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+
+    c1.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Kick(KickPlayer {
+            user_id: u2.0,
+            seat: 1,
+            ban_from_club: false,
+            reason: "Slow play".into(),
+        })),
+    }));
+
+    let kicked_notice = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(ref n))
+                if matches!(n.notice, Some(SessionNoticeKind::Moderation(ref m)) if m.message.contains("removed from Seat 2") && m.message.contains("Slow play"))
+        )
+    });
+    assert!(matches!(kicked_notice.payload, Some(ServerPayload::Notice(_))));
+
+    let vacated_snap = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if !s.seats.iter().any(|st| st.user_id == u2.0)
+        )
+    });
+    assert!(matches!(vacated_snap.payload, Some(ServerPayload::Snapshot(_))));
+
+    // 4. Kicked player can immediately rejoin via HTTP POST /v1/tables/{id}/seat!
+    let (status, _) = http_post_json(
+        handle.local_addr(),
+        &format!("/v1/tables/{}/seat", table_id.0),
+        &jwt2,
+        r#"{"seat":1,"buyin":1000}"#,
+    );
+    assert_eq!(status, 200);
+
+    handle.shutdown();
+}
+
+#[test]
+fn ws_fold_when_check_available_and_post_hand_timers_and_muck_sync() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+15550009301");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+15550009302");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 500);
+
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+    let (table_id, _) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "FoldCheck & PostHand".into(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "P1".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "P2".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x44; 32],
+                force_bomb_pot: false,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    // Seat 0 calls, Seat 1 (BB, to_call == 0) sends ActionKind::Fold!
+    let v = handle.project_table_view(table_id, None).unwrap();
+    c1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id: v.current_hand_id.unwrap().0,
+        turn_token: v.turn_token.unwrap(),
+        action_kind: ActionKind::Call,
+        amount: 0,
+    }));
+    let _ = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+
+    let v2 = handle.project_table_view(table_id, None).unwrap();
+    assert_eq!(v2.acting_seat, Some(1));
+    let hid = v2.current_hand_id.unwrap().0;
+    c2.pending.clear();
+    c1.pending.clear();
+    c2.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id: hid,
+        turn_token: v2.turn_token.unwrap(),
+        action_kind: ActionKind::Fold,
+        amount: 0,
+    }));
+
+    let ack = c2.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+    assert!(matches!(
+        ack.payload,
+        Some(ServerPayload::ActionAck(ActionAck { accepted: true, .. }))
+    ));
+
+    // DoubleBoardAwardEvent must carry post_hand_timeout_ms == 5000.
+    let award_env = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Delta(ref d))
+                if matches!(d.kind, Some(TableDeltaKind::DoubleBoardAward(_)))
+        )
+    });
+    if let Some(ServerPayload::Delta(d)) = award_env.payload {
+        if let Some(TableDeltaKind::DoubleBoardAward(ev)) = d.kind {
+            assert_eq!(ev.post_hand_timeout_ms, 5_000);
+        }
+    }
+
+    // Snapshot after hand end must have post_hand_remaining_ms > 0 and hole_card_count == 0 for folded seat 1!
+    let post_snap = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s)) if s.post_hand_remaining_ms > 0
+        )
+    });
+    let ServerPayload::Snapshot(ps) = post_snap.payload.unwrap() else {
+        unreachable!();
+    };
+    assert!(ps.post_hand_remaining_ms > 1_500);
+    assert_eq!(ps.seats[1].hole_card_count, 0);
+
+    // Winner (c1) sends ShowCardsCmd::Muck -> both clients receive updated snapshot with shortened post_hand_remaining_ms <= 1500!
+    c1.pending.clear();
+    c1.send_envelope(ClientPayload::ShowCards(ShowCardsCmd {
+        hand_id: hid,
+        mask: ShowMask::Muck,
+        custom_mask: 0,
+    }));
+    let muck_snap = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.post_hand_remaining_ms > 0 && s.post_hand_remaining_ms <= 1_500
+        )
+    });
+    assert!(matches!(muck_snap.payload, Some(ServerPayload::Snapshot(_))));
+
+    // Winner (c1) sends RabbitHuntCmd -> snapshot broadcast with extended post_hand_remaining_ms > 1_500!
+    c1.pending.clear();
+    c1.send_envelope(ClientPayload::RabbitHunt(RabbitHuntCmd { hand_id: hid }));
+    let rh_snap = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s)) if s.post_hand_remaining_ms > 1_500
+        )
+    });
+    assert!(matches!(rh_snap.payload, Some(ServerPayload::Snapshot(_))));
+
+    handle.shutdown();
+}
+
+#[test]
+fn ws_manual_timebank_and_http_validation() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+15550009401");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+15550009402");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 1_000);
+
+    let mut srv_cfg = ServerConfig::local_dev("127.0.0.1:0");
+    srv_cfg.rate_limit_rpm = 500;
+    let handle = PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
+
+    // HTTP validation: timebank_initial_ms > 120_000 rejected with 400!
+    let (bad_status, _) = http_post_json(
+        handle.local_addr(),
+        "/v1/tables/standalone",
+        &jwt1,
+        r#"{"table_name":"TooBigTB","max_seats":6,"small_blind":10,"big_blind":20,"min_buyin":200,"max_buyin":2000,"action_clock_ms":15000,"timebank_initial_ms":150000}"#,
+    );
+    assert_eq!(bad_status, 400);
+
+    // HTTP validation: timebank_initial_ms == 0 accepted (disables timebank).
+    let (zero_status, zero_body) = http_post_json(
+        handle.local_addr(),
+        "/v1/tables/standalone",
+        &jwt1,
+        r#"{"table_name":"NoTB","max_seats":6,"small_blind":10,"big_blind":20,"min_buyin":200,"max_buyin":2000,"action_clock_ms":15000,"timebank_initial_ms":0}"#,
+    );
+    assert_eq!(zero_status, 201);
+    let zero_tid: u64 = serde_json::from_slice::<serde_json::Value>(&zero_body).unwrap()["table_id"]
+        .as_u64()
+        .unwrap();
+    let zero_view = handle
+        .project_table_view(poker_core::TableId(zero_tid), None)
+        .unwrap();
+    assert_eq!(zero_view.config.timebank_initial_ms, 0);
+
+    // HTTP default timebank_initial_ms == 30_000.
+    let (ok_status, ok_body) = http_post_json(
+        handle.local_addr(),
+        "/v1/tables/standalone",
+        &jwt1,
+        r#"{"table_name":"DefaultTB","max_seats":6,"small_blind":10,"big_blind":20,"min_buyin":200,"max_buyin":2000,"action_clock_ms":15000}"#,
+    );
+    assert_eq!(ok_status, 201);
+    let tid_num: u64 = serde_json::from_slice::<serde_json::Value>(&ok_body).unwrap()["table_id"]
+        .as_u64()
+        .unwrap();
+    let table_id = poker_core::TableId(tid_num);
+    assert_eq!(
+        handle
+            .project_table_view(table_id, None)
+            .unwrap()
+            .config
+            .timebank_initial_ms,
+        30_000
+    );
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "P1".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "P2".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x55; 32],
+                force_bomb_pot: false,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    let v = handle.project_table_view(table_id, None).unwrap();
+    let hid = v.current_hand_id.unwrap().0;
+    let tok = v.turn_token.unwrap();
+    assert_eq!(v.acting_seat, Some(0));
+
+    // Non-acting player c2 rejected with NotYourTurn.
+    c2.pending.clear();
+    c2.send_envelope(ClientPayload::ActivateTimebank(ActivateTimebankCmd {
+        hand_id: hid,
+        turn_token: tok,
+    }));
+    let ack_c2 = c2.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+    assert!(matches!(
+        ack_c2.payload,
+        Some(ServerPayload::ActionAck(ActionAck {
+            accepted: false,
+            reason: ActionRejectReason::NotYourTurn,
+            ..
+        }))
+    ));
+
+    // Acting player c1 activates timebank -> accepted + snapshot shows is_timebank_active == true & extended turn_remaining_ms!
+    c1.pending.clear();
+    c1.send_envelope(ClientPayload::ActivateTimebank(ActivateTimebankCmd {
+        hand_id: hid,
+        turn_token: tok,
+    }));
+    let ack_c1 = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+    assert!(matches!(
+        ack_c1.payload,
+        Some(ServerPayload::ActionAck(ActionAck {
+            accepted: true,
+            reason: ActionRejectReason::None,
+            ..
+        }))
+    ));
+    let tb_snap = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s)) if s.is_timebank_active
+        )
+    });
+    let ServerPayload::Snapshot(ts) = tb_snap.payload.unwrap() else {
+        unreachable!();
+    };
+    assert!(ts.is_timebank_active);
+    assert!(ts.turn_remaining_ms > 15_000);
+
+    // Duplicate ActivateTimebank while already active -> rejected with IllegalAction.
+    c1.send_envelope(ClientPayload::ActivateTimebank(ActivateTimebankCmd {
+        hand_id: hid,
+        turn_token: tok,
+    }));
+    let ack_dup = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+    assert!(matches!(
+        ack_dup.payload,
+        Some(ServerPayload::ActionAck(ActionAck {
+            accepted: false,
+            reason: ActionRejectReason::IllegalAction,
+            ..
+        }))
+    ));
+
+    handle.shutdown();
+}
+
+#[test]
+fn ws_kicked_player_cannot_clear_sitout_and_midhand_reconnect_stays_active() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+15550009501");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+15550009502");
+    let (u3, jwt3) = create_verified_user(&auth, &sms, "+15550009503");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 1_000);
+
+    let mut srv_cfg = ServerConfig::local_dev("127.0.0.1:0");
+    srv_cfg.rate_limit_rpm = 500;
+    let handle = PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
+    let (table_id, _) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "Gate2 Repro Table".into(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap();
+
+    for (idx, (uid, name)) in [(u1, "Mgr"), (u2, "Reconn"), (u3, "Kicked")].into_iter().enumerate() {
+        handle
+            .apply_table_command(
+                table_id,
+                EngineCommand::SeatPlayer {
+                    player_id: UserId(uid.0),
+                    display_name: name.into(),
+                    seat: idx as u8,
+                    buyin: 1_000,
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap();
+    }
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    let mut c3 = TestWsClient::connect(handle.local_addr());
+    c3.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt3.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c3.recv_envelope();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x66; 32],
+                force_bomb_pot: false,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    // Seat 0 (u1) acts first preflop. Manager kicks non-acting seat 2 (u3) mid-hand.
+    c3.pending.clear();
+    c1.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Kick(KickPlayer {
+            user_id: u3.0,
+            seat: 2,
+            ban_from_club: false,
+            reason: "Leaving mid-hand".into(),
+        })),
+    }));
+    let kick_snap_u3 = c3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    let ServerPayload::Snapshot(ks) = kick_snap_u3.payload.unwrap() else {
+        unreachable!();
+    };
+    let u3_seat = ks.seats.iter().find(|s| s.user_id == u3.0).unwrap();
+    assert_ne!(
+        u3_seat.status,
+        SeatStatus::SittingOut,
+        "kicked player mid-hand must not project SittingOut / I'm Back"
+    );
+
+    // Bug 1 repro: kicked player tries POST /sit-out {"sitting_out": false} -> MUST fail with 400!
+    let (sit_back_status, _) = http_post_json(
+        handle.local_addr(),
+        &format!("/v1/tables/{}/sit-out", table_id.0),
+        &jwt3,
+        r#"{"sitting_out":false}"#,
+    );
+    assert_eq!(sit_back_status, 400);
+
+    // Bug 2 repro: u2 (seat 1) disconnects mid-hand and reconnects while hand is STILL active!
+    c1.pending.clear();
+    drop(c2);
+    let _ = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.seats.iter().any(|st| st.user_id == u2.0 && st.status == SeatStatus::Disconnected)
+        )
+    });
+
+    let mut c2_re = TestWsClient::connect(handle.local_addr());
+    c2_re.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let re_snap = c2_re.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    let ServerPayload::Snapshot(rs) = re_snap.payload.unwrap() else {
+        unreachable!();
+    };
+    let u2_midhand_seat = rs.seats.iter().find(|s| s.user_id == u2.0).unwrap();
+    assert_eq!(
+        u2_midhand_seat.status,
+        SeatStatus::Active,
+        "reconnected player active in current hand must get SeatStatus::Active, not SittingOut"
+    );
+
+    // Seat 0 (u1) calls -> Seat 1 (u2) folds -> action reaches kicked Seat 2 (u3), who auto-folds immediately!
+    let v1 = handle.project_table_view(table_id, None).unwrap();
+    c1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id: v1.current_hand_id.unwrap().0,
+        turn_token: v1.turn_token.unwrap(),
+        action_kind: ActionKind::Call,
+        amount: 0,
+    }));
+    let _ = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+
+    let v2 = handle.project_table_view(table_id, None).unwrap();
+    assert_eq!(v2.acting_seat, Some(1));
+    c2_re.pending.clear();
+    c2_re.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id: v2.current_hand_id.unwrap().0,
+        turn_token: v2.turn_token.unwrap(),
+        action_kind: ActionKind::Fold,
+        amount: 0,
+    }));
+    let ack2 = c2_re.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+    assert!(matches!(
+        ack2.payload,
+        Some(ServerPayload::ActionAck(ActionAck { accepted: true, .. }))
+    ));
+
+    // Hand completes immediately (u3 auto-folded and was vacated), and u2 now projects SeatStatus::SittingOut post-hand!
+    let post_snap = c2_re.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if !s.seats.iter().any(|st| st.user_id == u3.0)
+                    && s.seats.iter().any(|st| st.user_id == u2.0 && st.status == SeatStatus::SittingOut)
+        )
+    });
+    assert!(matches!(post_snap.payload, Some(ServerPayload::Snapshot(_))));
 
     handle.shutdown();
 }

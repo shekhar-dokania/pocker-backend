@@ -652,6 +652,14 @@ pub fn run_local_chaos_suite(config: ChaosRunConfig) -> Result<ChaosRunReport, S
                             },
                             now_ms,
                         ));
+                        let _ = block_on(session.apply_command(
+                            EngineCommand::SetSitOut {
+                                player_id: UserId(bot_id),
+                                sitting_out: false,
+                                now_ms,
+                            },
+                            now_ms,
+                        ));
                         disconnect_grace_cycles += 1;
                     }
 

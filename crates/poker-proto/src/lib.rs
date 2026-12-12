@@ -10,14 +10,15 @@ pub mod schema;
 pub mod wire;
 
 pub use schema::{
-    ActionApplied, ActionAck, ActionKind, ActionRejectReason, AckSeq, AdjustStackCmd, ApproveBuyIn,
-    BoardPotAward, ChatCommand, ChatContent, ChatEvent, ClientEnvelope, ClientPayload, DealEvent,
-    DoubleBoardAwardEvent, FloorCommand, FloorControlKind, ForceSitOut, GameVariant, JoinOrResume,
-    KickPlayer, LowCreditsWarning, ModerationNotice, NeedsSnapshotResync, PauseTable, Ping,
-    PlayerAction, Pong, PotView, QueueBombPot, RabbitHuntCmd, RabbitHuntEvent, RevealedHand,
-    RitOfferEvent, RitResponse, SeatSignal, SeatStatus, SeatView, ServerEnvelope, ServerPayload,
-    SessionNotice, SessionNoticeKind, ShowCardsCmd, ShowMask, SignalMapUpdate, SignalQuality,
-    Street, TableDelta, TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
+    ActionApplied, ActionAck, ActionKind, ActionRejectReason, AckSeq, ActivateTimebankCmd,
+    AdjustStackCmd, ApproveBuyIn, BoardPotAward, ChatCommand, ChatContent, ChatEvent,
+    ClientEnvelope, ClientPayload, DealEvent, DoubleBoardAwardEvent, FloorCommand,
+    FloorControlKind, ForceSitOut, GameVariant, JoinOrResume, KickPlayer, LowCreditsWarning,
+    ModerationNotice, NeedsSnapshotResync, PauseTable, Ping, PlayerAction, Pong, PotView,
+    QueueBombPot, RabbitHuntCmd, RabbitHuntEvent, RevealedHand, RitOfferEvent, RitResponse,
+    SeatSignal, SeatStatus, SeatView, ServerEnvelope, ServerPayload, SessionNotice,
+    SessionNoticeKind, ShowCardsCmd, ShowMask, SignalMapUpdate, SignalQuality, Street, TableDelta,
+    TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
     DELTA_RING_BUFFER_CAPACITY, MAX_COMPACT_ACTION_FRAME_BYTES, OUTBOUND_SOCKET_QUEUE_BOUND,
     PING_INTERVAL_DEFAULT_MS, PING_INTERVAL_MAX_MS, PING_INTERVAL_MIN_MS,
 };
@@ -246,6 +247,13 @@ mod tests {
                     target_seat: None,
                 }),
             ),
+            ClientEnvelope::new(
+                16,
+                ClientPayload::ActivateTimebank(ActivateTimebankCmd {
+                    hand_id: 9_876,
+                    turn_token: 441_221,
+                }),
+            ),
         ];
 
         for env in &cases {
@@ -326,6 +334,8 @@ mod tests {
             allow_mississippi_straddle: true,
             viewer_straddle_opt_in: true,
             is_all_in_runout: true,
+            post_hand_remaining_ms: 4_250,
+            is_timebank_active: true,
         };
 
         let cases = vec![
@@ -410,6 +420,7 @@ mod tests {
                             seat: 0,
                             cards: vec![1, 14, 28, 51],
                         }],
+                        post_hand_timeout_ms: 5_000,
                     })),
                 }),
             ),

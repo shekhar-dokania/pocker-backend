@@ -31,7 +31,8 @@ use poker_wal::{InMemoryWalStore, WalStore};
 use crate::actor::{
     spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, AvatarRegistry,
     SharedWalStore, TableActorHandle, TableFinalizedHook, TableLedgerSessionEntry,
-    TableLedgerSnapshot, TableMetadata, TableSessionClosedHook, TerminateTableOutcome,
+    TableLedgerSnapshot, TableMetadata, TableNotificationHook, TableSessionClosedHook,
+    TerminateTableOutcome,
 };
 use crate::executor::{block_on, now_ms, now_secs, spawn_task};
 use crate::routing::{RegionDirectory, REGION_HYDERABAD, REGION_MUMBAI};
@@ -99,6 +100,8 @@ pub struct ServerServices {
     pub directory: Arc<RegionDirectory>,
     /// Live user avatar registry (`UserId -> preset avatar_id`).
     pub avatars: AvatarRegistry,
+    /// Optional out-of-band notification callback for table events (kicks, low credits).
+    pub on_notify: Option<TableNotificationHook>,
 }
 
 /// Concrete in-memory [`InMemoryClubService`] alias used by [`ServerServices::in_memory`].
@@ -173,6 +176,7 @@ impl ServerServices {
             primary_node_id: primary_node_id.into(),
             directory,
             avatars: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            on_notify: None,
         }
     }
 
@@ -204,6 +208,7 @@ impl ServerServices {
             primary_node_id: "mumbai-node-1".to_owned(),
             directory,
             avatars: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            on_notify: None,
         }
     }
 }
@@ -261,6 +266,38 @@ struct ServerRegistry {
     room_codes: HashMap<String, TableId>,
     table_meta: HashMap<TableId, TableMetadata>,
     terminated_tables: HashMap<TableId, TerminatedTableRecord>,
+}
+
+/// Deferred HTTP/WSS production listener returned by [`PokerServer::prepare_production`].
+pub struct ProductionServerRunner {
+    config: crate::config::ServerConfig,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    handle: ServerHandle,
+    extras: crate::http_api::ProductionExtras,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl ProductionServerRunner {
+    /// Bind the TCP listener and spawn the production Axum gateway task.
+    pub fn spawn(mut self) -> Result<ServerHandle, ServerError> {
+        let listener = block_on(TcpListener::bind(&self.config.bind_addr))
+            .map_err(|e| ServerError::Io(format!("bind {}: {e}", self.config.bind_addr)))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| ServerError::Io(format!("local_addr: {e}")))?;
+        self.handle.addr = local_addr;
+
+        let h = self.handle.clone();
+        let tls = self.tls;
+        let config = self.config;
+        let extras = self.extras;
+        let shutdown_rx = self.shutdown_rx;
+        spawn_task(async move {
+            crate::http_api::serve_production(listener, tls, h, config, extras, shutdown_rx).await;
+        });
+
+        Ok(self.handle)
+    }
 }
 
 /// Running poker server handle supporting HTTP/WebSocket connections and programmatic control.
@@ -342,13 +379,14 @@ impl PokerServer {
         Ok(handle)
     }
 
-    /// Start the production Axum HTTPS/WSS + REST gateway with native `rustls` TLS,
-    /// Prometheus metrics, CORS, and sliding-window per-IP rate limiting.
-    pub fn start_production(
+    /// Prepare the production [`ServerHandle`] and deferred [`ProductionServerRunner`] without
+    /// binding/accepting HTTP or `/ws` traffic yet (allowing callers to restore persisted tables
+    /// before opening the listening socket).
+    pub fn prepare_production(
         config: crate::config::ServerConfig,
         services: ServerServices,
         extras: crate::http_api::ProductionExtras,
-    ) -> Result<ServerHandle, ServerError> {
+    ) -> Result<(ServerHandle, ProductionServerRunner), ServerError> {
         config
             .validate()
             .map_err(|e| ServerError::Io(format!("invalid config: {e}")))?;
@@ -365,11 +403,10 @@ impl PokerServer {
             None
         };
 
-        let listener = block_on(TcpListener::bind(&config.bind_addr))
-            .map_err(|e| ServerError::Io(format!("bind {}: {e}", config.bind_addr)))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|e| ServerError::Io(format!("local_addr: {e}")))?;
+        let configured_addr: SocketAddr = config
+            .bind_addr
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
 
         let registry = Arc::new(RwLock::new(ServerRegistry::default()));
         let running = Arc::new(AtomicBool::new(true));
@@ -379,7 +416,7 @@ impl PokerServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let handle = ServerHandle {
-            addr: local_addr,
+            addr: configured_addr,
             tls_enabled: tls.is_some(),
             services,
             redis_leases: extras.redis_leases.clone(),
@@ -391,12 +428,25 @@ impl PokerServer {
             shutdown_tx,
         };
 
-        let h = handle.clone();
-        spawn_task(async move {
-            crate::http_api::serve_production(listener, tls, h, config, extras, shutdown_rx).await;
-        });
+        let runner = ProductionServerRunner {
+            config,
+            tls,
+            handle: handle.clone(),
+            extras,
+            shutdown_rx,
+        };
+        Ok((handle, runner))
+    }
 
-        Ok(handle)
+    /// Start the production Axum HTTPS/WSS + REST gateway with native `rustls` TLS,
+    /// Prometheus metrics, CORS, and sliding-window per-IP rate limiting.
+    pub fn start_production(
+        config: crate::config::ServerConfig,
+        services: ServerServices,
+        extras: crate::http_api::ProductionExtras,
+    ) -> Result<ServerHandle, ServerError> {
+        let (_handle, runner) = Self::prepare_production(config, services, extras)?;
+        runner.spawn()
     }
 }
 
@@ -505,6 +555,18 @@ impl ServerHandle {
         if let Ok(guard) = self.registry.read() {
             for handle in guard.tables.values() {
                 let _ = handle.tx.send(ActorInput::RefreshSnapshots);
+            }
+        }
+    }
+
+    /// Update a player's display name across all active tables and push fresh snapshots.
+    pub fn update_player_display_name(&self, user_id: UserId, display_name: String) {
+        if let Ok(guard) = self.registry.read() {
+            for handle in guard.tables.values() {
+                let _ = handle.tx.send(ActorInput::UpdatePlayerDisplayName {
+                    user_id,
+                    display_name: display_name.clone(),
+                });
             }
         }
     }
@@ -1242,6 +1304,7 @@ impl ServerHandle {
             directory: Arc::clone(&self.services.directory),
             moderation: self.services.moderation.clone(),
             on_session_closed,
+            on_notify: self.services.on_notify.clone(),
             avatars: Arc::clone(&self.services.avatars),
         }
     }

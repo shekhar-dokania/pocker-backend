@@ -15,6 +15,7 @@ pub mod club_repo;
 pub mod codec;
 pub mod history_repo;
 pub mod ledger_repo;
+pub mod notification_repo;
 pub mod pool;
 pub mod table_repo;
 pub mod wal_repo;
@@ -26,6 +27,10 @@ pub use club_repo::{
 };
 pub use history_repo::PgHistoryRepo;
 pub use ledger_repo::{ClubCycleTableEntry, ClubLedgerCycleSummary, PgLedgerRepo};
+pub use notification_repo::{
+    DeviceTokenRecord, NewNotification, NotificationPreferences, NotificationRecord,
+    PgNotificationRepo,
+};
 pub use pool::{connect_and_migrate, run_migrations, PgPoolConfig};
 pub use table_repo::{PersistedTableRecord, PgTableRepo, TableLedgerSessionRecord};
 pub use wal_repo::PgWalStore;

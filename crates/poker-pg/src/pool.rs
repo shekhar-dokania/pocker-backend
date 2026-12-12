@@ -131,6 +131,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "auth_email_account_linking",
                     include_str!("../../../migrations/0014_auth_email_account_linking.sql"),
                 ),
+                (
+                    15,
+                    "notifications",
+                    include_str!("../../../migrations/0015_notifications.sql"),
+                ),
             ];
             Ok(files
                 .iter()

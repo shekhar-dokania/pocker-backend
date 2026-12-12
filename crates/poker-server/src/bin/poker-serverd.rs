@@ -10,17 +10,18 @@ use poker_auth::SocialAuthVerifierPort;
 use poker_billing::InMemoryBillingService;
 use poker_history::{InMemoryHistoryStore, RetentionPolicy};
 use poker_infra::{
-    EnvMasterKeyProvider, JwksOidcVerifier, NatsClusterBus, NatsWalConfig, NatsWalStore,
-    ProductionReceiptVerifier, RedisLeaseCoordinator,
+    ApnsFcmPushDispatcher, EnvMasterKeyProvider, JwksOidcVerifier, NatsClusterBus, NatsWalConfig,
+    NatsWalStore, ProductionReceiptVerifier, PushConfig, RedisLeaseCoordinator,
 };
 use poker_ledger::InMemoryClubLedger;
 use poker_pg::{
     connect_and_migrate, PgAuthRepo, PgBillingRepo, PgClubRepo, PgHistoryRepo, PgLedgerRepo,
-    PgPoolConfig, PgTableRepo, PgWalStore,
+    PgNotificationRepo, PgPoolConfig, PgTableRepo, PgWalStore,
 };
 use poker_server::{
-    init_prometheus, init_tracing, now_ms, PokerServer, ProductionExtras, ReadinessProbe,
-    RegionDirectory, ServerConfig, ServerServices,
+    init_prometheus, init_tracing, now_ms, InMemoryNotificationStore, NotificationHub,
+    NotificationStore, PgNotificationStore, PokerServer, ProductionExtras, ReadinessProbe,
+    RegionDirectory, ServerConfig, ServerServices, TableNotificationEvent, TableNotificationHook,
 };
 use poker_wal::{InMemoryWalStore, KeyId, WalStore};
 
@@ -57,10 +58,10 @@ async fn main() {
 
     let pg_tables_for_restore = extras.pg_tables.clone();
     let grace_secs = config.shutdown_grace_secs;
-    let handle = match PokerServer::start_production(config, services, extras) {
-        Ok(h) => h,
+    let (handle, runner) = match PokerServer::prepare_production(config, services, extras) {
+        Ok(pair) => pair,
         Err(e) => {
-            tracing::error!(error = %e, "failed to start PokerServer");
+            tracing::error!(error = %e, "failed to prepare PokerServer");
             std::process::exit(1);
         }
     };
@@ -81,6 +82,14 @@ async fn main() {
             Err(e) => tracing::warn!(error = %e, "failed to load persisted active tables"),
         }
     }
+
+    let handle = match runner.spawn() {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to bind PokerServer listener");
+            std::process::exit(1);
+        }
+    };
 
     tracing::info!(http = %handle.http_url(), ws = %handle.ws_url(), "poker-serverd listening");
 
@@ -153,8 +162,30 @@ async fn build_production_services(
         let pg_ledger = Arc::new(PgLedgerRepo::new(pool.clone()));
         let pg_billing = Arc::new(PgBillingRepo::new(pool.clone(), Arc::clone(&verifier) as _));
         let pg_history = Arc::new(PgHistoryRepo::new(pool.clone(), RetentionPolicy::default()));
+        let pg_notifications = Arc::new(PgNotificationRepo::new(pool.clone()));
+        let push_dispatcher = Arc::new(ApnsFcmPushDispatcher::new(PushConfig::from_env()));
+        let notification_hub = Arc::new(NotificationHub::new(
+            Arc::new(PgNotificationStore::new(pg_notifications)) as Arc<dyn NotificationStore>,
+            push_dispatcher,
+        ));
+        let notify_hub_for_actor = Arc::clone(&notification_hub);
+        let notify_hook: TableNotificationHook = Arc::new(move |ev: TableNotificationEvent| {
+            let hub = Arc::clone(&notify_hub_for_actor);
+            tokio::spawn(async move {
+                hub.notify_users(
+                    ev.recipient_user_ids,
+                    &ev.kind,
+                    ev.club_id,
+                    ev.table_id,
+                    ev.title,
+                    ev.body,
+                    serde_json::json!({}),
+                )
+                .await;
+            });
+        });
 
-        let services = ServerServices::from_ports(
+        let mut services = ServerServices::from_ports(
             pg_auth.clone(),
             pg_club.clone(),
             pg_ledger.clone(),
@@ -167,6 +198,7 @@ async fn build_production_services(
             config.region.clone(),
             config.node_id.clone(),
         );
+        services.on_notify = Some(notify_hook);
 
         if let Ok(saved_avatars) = pg_auth.list_user_avatars().await {
             if let Ok(mut map) = services.avatars.write() {
@@ -191,11 +223,32 @@ async fn build_production_services(
             redis_leases,
             receipt_verifier: Some(verifier),
             social_verifier: Some(social_verifier),
+            notification_hub: Some(notification_hub),
         };
         Ok((services, extras))
     } else {
         let wal: Arc<dyn WalStore> = nats_wal_opt.unwrap_or_else(|| Arc::new(InMemoryWalStore::new()));
         let (mut services, _, _, _, _, _, _) = ServerServices::in_memory();
+        let notification_hub = Arc::new(NotificationHub::new(
+            Arc::new(InMemoryNotificationStore::default()),
+            Arc::new(ApnsFcmPushDispatcher::new(PushConfig::from_env())),
+        ));
+        let notify_hub_for_actor = Arc::clone(&notification_hub);
+        services.on_notify = Some(Arc::new(move |ev: TableNotificationEvent| {
+            let hub = Arc::clone(&notify_hub_for_actor);
+            tokio::spawn(async move {
+                hub.notify_users(
+                    ev.recipient_user_ids,
+                    &ev.kind,
+                    ev.club_id,
+                    ev.table_id,
+                    ev.title,
+                    ev.body,
+                    serde_json::json!({}),
+                )
+                .await;
+            });
+        }));
         services.wal = poker_server::SharedWalStore(wal);
         services.billing = Arc::new(InMemoryBillingService::with_verifier(
             Arc::clone(&verifier) as _,
@@ -215,6 +268,7 @@ async fn build_production_services(
             redis_leases,
             receipt_verifier: Some(verifier),
             social_verifier: Some(social_verifier),
+            notification_hub: Some(notification_hub),
             ..ProductionExtras::default()
         };
         Ok((services, extras))

@@ -94,7 +94,14 @@ message ClientEnvelope {
     Ping ping = 8;
     FloorCommand floor_cmd = 9; // Host/Manager actions (ApproveBuyIn, Pause, BombPot, Kick)
     ChatCommand chat = 10;      // Text chat or quick preset reaction ID
+    ActivateTimebankCmd activate_timebank = 11; // Manually activate personal timebank
   }
+}
+
+// Manually activate personal timebank during the acting player's turn.
+message ActivateTimebankCmd {
+  uint64 hand_id = 1;
+  uint64 turn_token = 2;
 }
 
 // Initial join or seamless reconnect delta-replay request.
@@ -236,6 +243,8 @@ message TableSnapshot {
   bool allow_mississippi_straddle = 28;
   bool viewer_straddle_opt_in = 29;
   bool is_all_in_runout = 30;
+  uint32 post_hand_remaining_ms = 31;
+  bool is_timebank_active = 32;
 }
 
 // Pot and eligible seat list.
@@ -313,6 +322,7 @@ message RitOfferEvent {
 message DoubleBoardAwardEvent {
   repeated BoardPotAward awards = 1;
   repeated RevealedHand revealed_hands = 2;
+  uint32 post_hand_timeout_ms = 3;
 }
 
 // Single board/pot award record.

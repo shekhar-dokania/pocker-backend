@@ -422,6 +422,53 @@ impl PgAuthRepo {
         Ok(())
     }
 
+    /// Update a user's `display_name` and/or preset `avatar_id`, returning the resulting `(display_name, avatar_id)`.
+    pub async fn update_user_profile(
+        &self,
+        user_id: UserId,
+        display_name: Option<&str>,
+        update_avatar: bool,
+        avatar_id: Option<&str>,
+    ) -> Result<(String, Option<String>), AuthError> {
+        let (prev_name, _, prev_avatar) = self.get_user_profile_with_avatar(user_id).await?;
+        let next_name = display_name.unwrap_or(prev_name.as_str()).to_owned();
+        let next_avatar = if update_avatar {
+            avatar_id.map(str::to_owned)
+        } else {
+            prev_avatar
+        };
+
+        let res = sqlx::query(
+            "UPDATE users SET display_name = $2, avatar_id = $3 WHERE user_id = $1",
+        )
+        .bind(user_id.0 as i64)
+        .bind(&next_name)
+        .bind(next_avatar.as_deref())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg update profile: {e}")))?;
+        if res.rows_affected() == 0 {
+            return Err(AuthError::UserNotFound(user_id));
+        }
+
+        if display_name.is_some() && next_name != prev_name {
+            let _ = sqlx::query(
+                "UPDATE club_memberships
+                 SET club_nickname = $2
+                 WHERE user_id = $1
+                   AND nickname_locked = FALSE
+                   AND (club_nickname = $3 OR club_nickname = '')",
+            )
+            .bind(user_id.0 as i64)
+            .bind(&next_name)
+            .bind(&prev_name)
+            .execute(&self.pool)
+            .await;
+        }
+
+        Ok((next_name, next_avatar))
+    }
+
     /// Load all non-empty `(user_id, avatar_id)` mappings for startup cache hydration.
     pub async fn list_user_avatars(&self) -> Result<HashMap<UserId, String>, AuthError> {
         let rows = sqlx::query(

@@ -943,6 +943,28 @@ fn write_engine_command(buf: &mut Vec<u8>, cmd: &EngineCommand) {
             write_u8(buf, 19);
             write_u64(buf, *now_ms);
         }
+        EngineCommand::ManagerKick {
+            player_id,
+            expected_seat,
+            now_ms,
+        } => {
+            write_u8(buf, 20);
+            write_u64(buf, player_id.0);
+            write_opt(buf, expected_seat.as_ref(), |b, v| write_u8(b, *v));
+            write_u64(buf, *now_ms);
+        }
+        EngineCommand::ActivateTimebank {
+            player_id,
+            hand_id,
+            turn_token,
+            now_ms,
+        } => {
+            write_u8(buf, 21);
+            write_u64(buf, player_id.0);
+            write_u64(buf, *hand_id);
+            write_u64(buf, *turn_token);
+            write_u64(buf, *now_ms);
+        }
     }
 }
 
@@ -1044,6 +1066,17 @@ fn read_engine_command(cur: &mut Cursor<'_>) -> Result<EngineCommand, WalError> 
             now_ms: cur.read_u64()?,
         }),
         19 => Ok(EngineCommand::Tick {
+            now_ms: cur.read_u64()?,
+        }),
+        20 => Ok(EngineCommand::ManagerKick {
+            player_id: UserId(cur.read_u64()?),
+            expected_seat: read_opt(cur, Cursor::read_u8)?,
+            now_ms: cur.read_u64()?,
+        }),
+        21 => Ok(EngineCommand::ActivateTimebank {
+            player_id: UserId(cur.read_u64()?),
+            hand_id: cur.read_u64()?,
+            turn_token: cur.read_u64()?,
             now_ms: cur.read_u64()?,
         }),
         other => Err(WalError::CorruptedPayload(format!(

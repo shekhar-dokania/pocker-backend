@@ -515,6 +515,8 @@ pub enum ClientPayload {
     FloorCmd(FloorCommand),
     /// Table text chat or quick preset reaction (field 10).
     Chat(ChatCommand),
+    /// Manually activate personal timebank during the acting player's turn (field 11).
+    ActivateTimebank(ActivateTimebankCmd),
 }
 
 impl ProtoMessage for ClientEnvelope {
@@ -530,6 +532,7 @@ impl ProtoMessage for ClientEnvelope {
             Some(ClientPayload::Ping(m)) => encode_message_field(buf, 8, m),
             Some(ClientPayload::FloorCmd(m)) => encode_message_field(buf, 9, m),
             Some(ClientPayload::Chat(m)) => encode_message_field(buf, 10, m),
+            Some(ClientPayload::ActivateTimebank(m)) => encode_message_field(buf, 11, m),
             None => {}
         }
     }
@@ -626,6 +629,19 @@ impl ProtoMessage for ClientEnvelope {
                     ClientPayload::Chat(m) => Some(m),
                     _ => None,
                 })?;
+                Ok(true)
+            }
+            11 => {
+                merge_oneof_msg(
+                    &mut self.payload,
+                    r,
+                    wt,
+                    ClientPayload::ActivateTimebank,
+                    |p| match p {
+                        ClientPayload::ActivateTimebank(m) => Some(m),
+                        _ => None,
+                    },
+                )?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1275,6 +1291,38 @@ impl ProtoMessage for ChatCommand {
     }
 }
 
+/// Manually activate personal timebank during the acting player's turn.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ActivateTimebankCmd {
+    /// Active hand identifier.
+    pub hand_id: u64,
+    /// Current turn token for idempotent turn correlation.
+    pub turn_token: u64,
+}
+
+impl ProtoMessage for ActivateTimebankCmd {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        encode_u64_field(buf, 1, self.hand_id);
+        encode_u64_field(buf, 2, self.turn_token);
+    }
+
+    fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
+        decode_fields(reader, |field, wt, r| match field {
+            1 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.hand_id = r.read_varint()?;
+                Ok(true)
+            }
+            2 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.turn_token = r.read_varint()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+}
+
 // ============================================================================
 // Server Payloads
 // ============================================================================
@@ -1342,6 +1390,10 @@ pub struct TableSnapshot {
     pub viewer_straddle_opt_in: bool,
     /// `true` while an all-in runout is being staged street by street.
     pub is_all_in_runout: bool,
+    /// Remaining post-hand auto-deal window in milliseconds (`0` if inactive).
+    pub post_hand_remaining_ms: u32,
+    /// `true` when the active turn timer is currently using the acting player's timebank.
+    pub is_timebank_active: bool,
 }
 
 impl ProtoMessage for TableSnapshot {
@@ -1380,6 +1432,8 @@ impl ProtoMessage for TableSnapshot {
         encode_bool_field(buf, 28, self.allow_mississippi_straddle);
         encode_bool_field(buf, 29, self.viewer_straddle_opt_in);
         encode_bool_field(buf, 30, self.is_all_in_runout);
+        encode_u32_field(buf, 31, self.post_hand_remaining_ms);
+        encode_bool_field(buf, 32, self.is_timebank_active);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1531,6 +1585,16 @@ impl ProtoMessage for TableSnapshot {
             30 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.is_all_in_runout = r.read_bool()?;
+                Ok(true)
+            }
+            31 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.post_hand_remaining_ms = r.read_u32()?;
+                Ok(true)
+            }
+            32 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.is_timebank_active = r.read_bool()?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -2035,6 +2099,8 @@ pub struct DoubleBoardAwardEvent {
     pub awards: Vec<BoardPotAward>,
     /// Hole cards revealed at showdown or via `ShowCardsCmd`.
     pub revealed_hands: Vec<RevealedHand>,
+    /// Post-hand Show/Muck & Rabbit Hunt countdown timeout in milliseconds (`0` if auto-deal inactive).
+    pub post_hand_timeout_ms: u32,
 }
 
 impl ProtoMessage for DoubleBoardAwardEvent {
@@ -2045,6 +2111,7 @@ impl ProtoMessage for DoubleBoardAwardEvent {
         for hand in &self.revealed_hands {
             encode_message_field(buf, 2, hand);
         }
+        encode_u32_field(buf, 3, self.post_hand_timeout_ms);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -2059,6 +2126,11 @@ impl ProtoMessage for DoubleBoardAwardEvent {
                 let mut hand = RevealedHand::default();
                 r.merge_submessage(wt, &mut hand)?;
                 self.revealed_hands.push(hand);
+                Ok(true)
+            }
+            3 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.post_hand_timeout_ms = r.read_u32()?;
                 Ok(true)
             }
             _ => Ok(false),

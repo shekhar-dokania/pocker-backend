@@ -94,6 +94,8 @@ pub struct TurnTimerState {
     pub using_timebank: bool,
     /// Timestamp when the current timebank window started (used to deduct elapsed ms on action).
     pub timebank_started_at_ms: Option<u64>,
+    /// Remaining regular action clock ms before timebank begins (preserved across pause/disconnect after early manual activation).
+    pub saved_regular_before_timebank_ms: Option<u64>,
     /// Active deadline for `DisconnectGraceTimer` (if acting player is disconnected).
     pub grace_deadline_ms: Option<u64>,
     /// Remaining grace ms saved while table is paused.
@@ -467,6 +469,7 @@ pub fn project_view(state: &TableState, viewer: Option<UserId>) -> PlayerView {
         dead_pot,
         action_deadline_ms,
         using_timebank,
+        is_timebank_active: using_timebank,
         grace_deadline_ms,
         rit_deadline_ms,
         rit_responses,

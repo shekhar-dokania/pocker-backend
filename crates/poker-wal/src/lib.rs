@@ -762,4 +762,53 @@ mod tests {
         .unwrap();
         assert_recovered_conservation(recovered_session.state()).unwrap();
     }
+
+    #[test]
+    fn noop_tick_does_not_append_or_advance_wal_seq() {
+        let store = FaultInjectingWalStore::new();
+        let policy = SnapshotPolicy {
+            every_n_hands: 0,
+            interval_ms: 0,
+        };
+        let mut session = setup_two_player_session(store.clone(), false, policy);
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0x33; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+            2_000,
+        ))
+        .unwrap();
+
+        let seq_before = session.wal_seq();
+        let count_before = store.inner().all_entries(TableId(42)).unwrap().len();
+        assert_eq!(seq_before, count_before as u64);
+
+        // Repeated no-op ticks before action deadline must not touch the WAL.
+        for ts in [2_050, 2_100, 2_150] {
+            let evs = block_on(session.apply_command(EngineCommand::Tick { now_ms: ts }, ts)).unwrap();
+            assert!(evs.is_empty());
+            assert_eq!(session.wal_seq(), seq_before);
+            assert_eq!(
+                store.inner().all_entries(TableId(42)).unwrap().len(),
+                count_before
+            );
+        }
+
+        // Advancing past the action deadline mutates state/emits events and appends normally.
+        let evs = block_on(session.apply_command(EngineCommand::Tick { now_ms: 200_000 }, 200_000))
+            .unwrap();
+        assert!(!evs.is_empty());
+        assert_eq!(session.wal_seq(), seq_before + 1);
+        assert_eq!(
+            store.inner().all_entries(TableId(42)).unwrap().len(),
+            count_before + 1
+        );
+
+        let (recovered, _) =
+            block_on(WalTableSession::recover(store, TableId(42), 200_500, policy, None)).unwrap();
+        assert_eq!(recovered.wal_seq(), seq_before + 1);
+        assert_recovered_conservation(recovered.state()).unwrap();
+    }
 }

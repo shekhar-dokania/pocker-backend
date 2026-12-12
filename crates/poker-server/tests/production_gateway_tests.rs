@@ -214,6 +214,7 @@ fn production_http_gateway_health_metrics_age_gate_and_rate_limit() {
         redis_leases: None,
         receipt_verifier: None,
         social_verifier: None,
+        notification_hub: None,
     };
 
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");

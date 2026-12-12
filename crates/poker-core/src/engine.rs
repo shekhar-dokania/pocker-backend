@@ -39,6 +39,11 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             let seat_idx = find_player_seat(state, player_id)
                 .ok_or(EngineError::PlayerNotSeated(player_id))?;
             if let Some(s) = state.seats[seat_idx as usize].as_mut() {
+                if !sitting_out && s.leaving_after_hand {
+                    return Err(EngineError::InvalidAction(
+                        "cannot sit back in while leaving after hand",
+                    ));
+                }
                 s.sitting_out = sitting_out;
                 events.push(EngineEvent::SitOutChanged {
                     player_id,
@@ -288,6 +293,21 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
         EngineCommand::Tick { now_ms } => {
             tick(state, now_ms, &mut events)?;
         }
+        EngineCommand::ManagerKick {
+            player_id,
+            expected_seat,
+            now_ms,
+        } => {
+            manager_kick(state, player_id, expected_seat, now_ms, &mut events)?;
+        }
+        EngineCommand::ActivateTimebank {
+            player_id,
+            hand_id,
+            turn_token,
+            now_ms,
+        } => {
+            activate_timebank(state, player_id, hand_id, turn_token, now_ms, &mut events)?;
+        }
     }
     Ok(events)
 }
@@ -454,6 +474,154 @@ fn stand_up(
         });
         offer_waitlist_seats(state, now_ms, events);
     }
+    Ok(())
+}
+
+fn manager_kick(
+    state: &mut TableState,
+    player_id: UserId,
+    expected_seat: Option<u8>,
+    now_ms: u64,
+    events: &mut Vec<EngineEvent>,
+) -> Result<(), EngineError> {
+    let seat_idx =
+        find_player_seat(state, player_id).ok_or(EngineError::PlayerNotSeated(player_id))?;
+    if let Some(exp) = expected_seat {
+        if exp != seat_idx {
+            return Err(EngineError::InvalidAction("kick seat mismatch"));
+        }
+    }
+
+    let in_active_hand = state.hand.is_some()
+        && state.seats[seat_idx as usize]
+            .as_ref()
+            .is_some_and(|s| s.in_hand);
+
+    if !in_active_hand {
+        return stand_up(state, player_id, now_ms, events);
+    }
+
+    let (is_acting, turn_token, needs_fold) = {
+        let s = state.seats[seat_idx as usize]
+            .as_mut()
+            .ok_or(EngineError::SeatEmpty(seat_idx))?;
+        if !s.sitting_out {
+            s.sitting_out = true;
+            events.push(EngineEvent::SitOutChanged {
+                player_id,
+                seat: seat_idx,
+                sitting_out: true,
+            });
+        }
+        if !s.leaving_after_hand {
+            s.leaving_after_hand = true;
+            events.push(EngineEvent::StandUpDeferred {
+                player_id,
+                seat: seat_idx,
+            });
+        }
+        s.pre_action = None;
+
+        let acting_tok = state
+            .hand
+            .as_ref()
+            .filter(|h| h.acting_seat == Some(seat_idx))
+            .map(|h| h.turn_token);
+        (
+            acting_tok.is_some(),
+            acting_tok.unwrap_or(0),
+            !s.folded && !s.all_in,
+        )
+    };
+
+    if state.phase == TablePhase::AwaitingRitConsent {
+        let is_pending_rit = state
+            .hand
+            .as_ref()
+            .and_then(|h| h.rit_offer.as_ref())
+            .is_some_and(|r| {
+                r.responses
+                    .iter()
+                    .any(|(s, resp)| *s == seat_idx && resp.is_none())
+            });
+        if is_pending_rit && !state.paused {
+            respond_rit(state, player_id, false, now_ms, events)?;
+        }
+    } else if state.phase == TablePhase::Betting && is_acting && needs_fold && !state.paused {
+        player_action(
+            state,
+            player_id,
+            turn_token,
+            BetAction::Fold,
+            now_ms,
+            true,
+            events,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn activate_timebank(
+    state: &mut TableState,
+    player_id: UserId,
+    hand_id: u64,
+    turn_token: u64,
+    now_ms: u64,
+    events: &mut Vec<EngineEvent>,
+) -> Result<(), EngineError> {
+    if state.paused {
+        return Err(EngineError::TablePaused);
+    }
+    if state.phase != TablePhase::Betting {
+        return Err(EngineError::StaleTurn);
+    }
+    if state.config.action_clock_ms.is_none() {
+        return Err(EngineError::InvalidAction("action clock disabled"));
+    }
+
+    let hand = state.hand.as_mut().ok_or(EngineError::NoActiveHand)?;
+    if hand_id != 0 && hand.hand_id.0 != hand_id {
+        return Err(EngineError::StaleTurn);
+    }
+    let seat_idx = hand.acting_seat.ok_or(EngineError::StaleTurn)?;
+    if hand.turn_token != turn_token {
+        return Err(EngineError::StaleTurn);
+    }
+    let seat = state.seats[seat_idx as usize]
+        .as_ref()
+        .ok_or(EngineError::SeatEmpty(seat_idx))?;
+    if seat.player_id != player_id {
+        return Err(EngineError::StaleTurn);
+    }
+    if hand.timers.grace_deadline_ms.is_some() {
+        return Err(EngineError::InvalidAction("disconnect grace active"));
+    }
+    if hand.timers.using_timebank {
+        return Err(EngineError::InvalidAction("timebank already active"));
+    }
+    if seat.timebank_ms == 0 {
+        return Err(EngineError::InvalidAction("no timebank remaining"));
+    }
+    let old_adl = hand
+        .timers
+        .action_deadline_ms
+        .ok_or(EngineError::InvalidAction("action clock disabled"))?;
+    let new_dl = old_adl.saturating_add(seat.timebank_ms);
+    if now_ms >= new_dl {
+        return Err(EngineError::StaleTurn);
+    }
+
+    hand.timers.using_timebank = true;
+    hand.timers.timebank_started_at_ms = Some(old_adl);
+    hand.timers.saved_regular_before_timebank_ms = None;
+    hand.timers.action_deadline_ms = Some(new_dl);
+
+    events.push(EngineEvent::TimebankActivated {
+        seat: seat_idx,
+        player_id,
+        deadline_ms: new_dl,
+    });
     Ok(())
 }
 
@@ -1182,7 +1350,15 @@ fn start_turn_for_seat(
         let turn_token = state.next_turn_token;
         state.next_turn_token += 1;
 
-        let (player_id, connected, pre_action, street_bet, current_bet) = {
+        let (
+            player_id,
+            connected,
+            pre_action,
+            street_bet,
+            current_bet,
+            leaving_after_hand,
+            sitting_out,
+        ) = {
             let hand = match state.hand.as_mut() {
                 Some(h) => h,
                 None => return,
@@ -1199,8 +1375,27 @@ fn start_turn_for_seat(
                 s.pre_action,
                 s.street_bet,
                 hand.current_bet,
+                s.leaving_after_hand,
+                s.sitting_out,
             )
         };
+
+        // Kicked / sitting-out-and-leaving players auto-fold immediately without stalling.
+        if leaving_after_hand && sitting_out {
+            if let Some(s) = state.seats[seat_idx as usize].as_mut() {
+                s.pre_action = None;
+            }
+            let _ = player_action(
+                state,
+                player_id,
+                turn_token,
+                BetAction::Fold,
+                now_ms,
+                true,
+                events,
+            );
+            return;
+        }
 
         // Check if player has an actionable pre-action queued.
         if let Some(pa) = pre_action {
@@ -2148,16 +2343,29 @@ fn set_connection_state(
 ) -> Result<(), EngineError> {
     let seat_idx =
         find_player_seat(state, player_id).ok_or(EngineError::PlayerNotSeated(player_id))?;
-    let seat = state.seats[seat_idx as usize]
-        .as_mut()
-        .ok_or(EngineError::SeatEmpty(seat_idx))?;
+    {
+        let seat = state.seats[seat_idx as usize]
+            .as_mut()
+            .ok_or(EngineError::SeatEmpty(seat_idx))?;
 
-    if seat.connected == connected {
-        return Ok(());
+        if seat.connected == connected {
+            return Ok(());
+        }
+        seat.connected = connected;
+        if !connected && !seat.sitting_out {
+            seat.sitting_out = true;
+            events.push(EngineEvent::SitOutChanged {
+                player_id,
+                seat: seat_idx,
+                sitting_out: true,
+            });
+        }
     }
-    seat.connected = connected;
 
     if state.phase == TablePhase::Betting {
+        let seat = state.seats[seat_idx as usize]
+            .as_mut()
+            .ok_or(EngineError::SeatEmpty(seat_idx))?;
         if let Some(hand) = state.hand.as_mut() {
             if hand.acting_seat == Some(seat_idx) {
                 if !connected {
@@ -2166,9 +2374,15 @@ fn set_connection_state(
                         hand.timers.saved_action_remaining_ms = Some(dl.saturating_sub(now_ms));
                         if hand.timers.using_timebank {
                             if let Some(started) = hand.timers.timebank_started_at_ms.take() {
-                                let used = now_ms.saturating_sub(started);
-                                seat.timebank_ms = seat.timebank_ms.saturating_sub(used);
-                                hand.timers.saved_action_remaining_ms = Some(seat.timebank_ms);
+                                if now_ms >= started {
+                                    let used = now_ms - started;
+                                    seat.timebank_ms = seat.timebank_ms.saturating_sub(used);
+                                    hand.timers.saved_regular_before_timebank_ms = None;
+                                    hand.timers.saved_action_remaining_ms = Some(seat.timebank_ms);
+                                } else {
+                                    hand.timers.saved_regular_before_timebank_ms =
+                                        Some(started - now_ms);
+                                }
                             }
                         }
                     }
@@ -2185,7 +2399,7 @@ fn set_connection_state(
                         });
                     }
                 } else {
-                    // Cancel grace timer and resume action clock / timebank.
+                    // Cancel grace timer and resume action clock / timebank (preserving sitting_out).
                     if hand.timers.grace_deadline_ms.take().is_some()
                         || hand.timers.saved_grace_remaining_ms.take().is_some()
                     {
@@ -2198,7 +2412,13 @@ fn set_connection_state(
                         if !state.paused {
                             hand.timers.action_deadline_ms = Some(now_ms.saturating_add(rem));
                             if hand.timers.using_timebank {
-                                hand.timers.timebank_started_at_ms = Some(now_ms);
+                                let reg_rem = hand
+                                    .timers
+                                    .saved_regular_before_timebank_ms
+                                    .take()
+                                    .unwrap_or(0);
+                                hand.timers.timebank_started_at_ms =
+                                    Some(now_ms.saturating_add(reg_rem));
                             }
                         } else {
                             hand.timers.saved_action_remaining_ms = Some(rem);
@@ -2227,6 +2447,21 @@ fn pause_table(
     if let Some(hand) = state.hand.as_mut() {
         if let Some(dl) = hand.timers.action_deadline_ms.take() {
             hand.timers.saved_action_remaining_ms = Some(dl.saturating_sub(now_ms));
+            if hand.timers.using_timebank {
+                if let Some(started) = hand.timers.timebank_started_at_ms.take() {
+                    if now_ms >= started {
+                        let used = now_ms - started;
+                        if let Some(seat_idx) = hand.acting_seat {
+                            if let Some(seat) = state.seats[seat_idx as usize].as_mut() {
+                                seat.timebank_ms = seat.timebank_ms.saturating_sub(used);
+                            }
+                        }
+                        hand.timers.saved_regular_before_timebank_ms = None;
+                    } else {
+                        hand.timers.saved_regular_before_timebank_ms = Some(started - now_ms);
+                    }
+                }
+            }
         }
         if let Some(dl) = hand.timers.grace_deadline_ms.take() {
             hand.timers.saved_grace_remaining_ms = Some(dl.saturating_sub(now_ms));
@@ -2258,7 +2493,12 @@ fn resume_table(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEven
             if let Some(rem) = hand.timers.saved_action_remaining_ms.take() {
                 hand.timers.action_deadline_ms = Some(now_ms.saturating_add(rem));
                 if hand.timers.using_timebank {
-                    hand.timers.timebank_started_at_ms = Some(now_ms);
+                    let reg_rem = hand
+                        .timers
+                        .saved_regular_before_timebank_ms
+                        .take()
+                        .unwrap_or(0);
+                    hand.timers.timebank_started_at_ms = Some(now_ms.saturating_add(reg_rem));
                 }
             }
         }
@@ -2270,6 +2510,45 @@ fn resume_table(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEven
     }
 
     events.push(EngineEvent::TableResumed);
+
+    if state.phase == TablePhase::Betting {
+        let kicked_actor = state.hand.as_ref().and_then(|h| {
+            let seat_idx = h.acting_seat?;
+            let s = state.seats[seat_idx as usize].as_ref()?;
+            if s.leaving_after_hand && s.sitting_out && !s.folded && !s.all_in {
+                Some((s.player_id, h.turn_token))
+            } else {
+                None
+            }
+        });
+        if let Some((pid, tok)) = kicked_actor {
+            let _ = player_action(state, pid, tok, BetAction::Fold, now_ms, true, events);
+        }
+    } else if state.phase == TablePhase::AwaitingRitConsent {
+        let kicked_rit: Vec<UserId> = state
+            .hand
+            .as_ref()
+            .and_then(|h| h.rit_offer.as_ref())
+            .map(|r| {
+                r.responses
+                    .iter()
+                    .filter(|(_, resp)| resp.is_none())
+                    .filter_map(|(seat_idx, _)| {
+                        state.seats[*seat_idx as usize]
+                            .as_ref()
+                            .filter(|s| s.leaving_after_hand && s.sitting_out)
+                            .map(|s| s.player_id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for pid in kicked_rit {
+            if state.phase != TablePhase::AwaitingRitConsent {
+                break;
+            }
+            let _ = respond_rit(state, pid, false, now_ms, events);
+        }
+    }
 }
 
 fn update_rules(
@@ -2424,5 +2703,16 @@ fn execute_auto_check_or_fold(
     } else {
         BetAction::Fold
     };
-    player_action(state, player_id, turn_token, act, now_ms, true, events)
+    player_action(state, player_id, turn_token, act, now_ms, true, events)?;
+    if let Some(s) = state.seats[seat_idx as usize].as_mut() {
+        if !s.sitting_out {
+            s.sitting_out = true;
+            events.push(EngineEvent::SitOutChanged {
+                player_id: s.player_id,
+                seat: seat_idx,
+                sitting_out: true,
+            });
+        }
+    }
+    Ok(())
 }

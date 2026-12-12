@@ -9,6 +9,7 @@ pub mod actor;
 pub mod config;
 pub mod executor;
 pub mod http_api;
+pub mod notifications;
 pub mod routing;
 pub mod server;
 pub mod telemetry;
@@ -17,19 +18,23 @@ pub mod ws;
 
 pub use actor::{
     spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, AvatarRegistry,
-    SharedWalStore, TableActorHandle, TableMetadata,
+    SharedWalStore, TableActorHandle, TableMetadata, TableNotificationEvent, TableNotificationHook,
 };
 pub use config::{ConfigError, ServerConfig, TlsMode};
 pub use executor::{block_on, now_ms, now_secs, runtime_handle, spawn_task};
 pub use http_api::{build_router, ProductionExtras, ReadinessProbe};
+pub use notifications::{
+    channel_id_for_kind, should_deliver_notification, InMemoryNotificationStore, NotificationHub,
+    NotificationStore, PgNotificationStore,
+};
 pub use routing::{
     EngineNodeInfo, RegionDirectory, RoutingError, TableLease, DEFAULT_LEASE_HEARTBEAT_MS,
     DEFAULT_LEASE_TTL_MS, REGION_FRANKFURT, REGION_HYDERABAD, REGION_MUMBAI, REGION_SINGAPORE,
     REGION_US_EAST,
 };
 pub use server::{
-    LaunchClubTableRequest, LaunchStandaloneTableRequest, PokerServer, ServerError, ServerHandle,
-    ServerServices,
+    LaunchClubTableRequest, LaunchStandaloneTableRequest, PokerServer, ProductionServerRunner,
+    ServerError, ServerHandle, ServerServices,
 };
 pub use telemetry::{init_prometheus, init_tracing, render_metrics};
 pub use tls::{load_tls_acceptor, load_tls_acceptor_from_pem_bytes, TlsError};

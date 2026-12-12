@@ -159,6 +159,11 @@ impl TableConfig {
                 "min_buyin must be > 0 and <= max_buyin",
             ));
         }
+        if self.timebank_initial_ms > 120_000 {
+            return Err(EngineError::InvalidConfig(
+                "timebank_initial_ms must be <= 120_000",
+            ));
+        }
         if let Some(BombPotRule::EveryNHands { n: 0, .. }) = self.bomb_pot_rule {
             return Err(EngineError::InvalidConfig(
                 "bomb pot EveryNHands interval must be >= 1",
@@ -455,6 +460,26 @@ pub enum EngineCommand {
     /// Advance time to fire expired action clocks, timebanks, grace timers, RIT offers, or waitlist offers.
     Tick {
         /// Current deterministic timestamp in milliseconds.
+        now_ms: u64,
+    },
+    /// Manager kick: remove a player from their seat without banning, auto-folding mid-hand if needed.
+    ManagerKick {
+        /// Target player identifier.
+        player_id: UserId,
+        /// Optional expected seat index guard.
+        expected_seat: Option<u8>,
+        /// Command timestamp in milliseconds.
+        now_ms: u64,
+    },
+    /// Manually activate the acting player's personal timebank for the current turn.
+    ActivateTimebank {
+        /// Acting player requesting timebank activation.
+        player_id: UserId,
+        /// Expected hand ID (`0` skips hand ID check).
+        hand_id: u64,
+        /// Expected turn token for idempotent turn correlation.
+        turn_token: u64,
+        /// Command timestamp in milliseconds.
         now_ms: u64,
     },
 }
@@ -1109,6 +1134,8 @@ pub struct PlayerView {
     pub action_deadline_ms: Option<u64>,
     /// Whether the acting player is currently using their timebank.
     pub using_timebank: bool,
+    /// Alias matching `TableSnapshot.is_timebank_active` (`true` while timebank is active).
+    pub is_timebank_active: bool,
     /// Active disconnect grace deadline in milliseconds (if running).
     pub grace_deadline_ms: Option<u64>,
     /// Active RIT consent deadline in milliseconds (if in `AwaitingRitConsent`).

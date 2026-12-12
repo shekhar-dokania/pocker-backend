@@ -743,6 +743,135 @@ impl PgClubRepo {
         Ok(())
     }
 
+    /// Appoint an `Active` Club member as a `Manager` (Owner only) with full Manager permissions.
+    pub async fn appoint_manager(
+        &self,
+        club_id: ClubId,
+        actor_id: UserId,
+        target_user_id: UserId,
+    ) -> Result<(), ClubError> {
+        if actor_id == target_user_id {
+            return Err(ClubError::InvalidOperation(
+                "owner already holds full permissions".to_owned(),
+            ));
+        }
+        let (actor_m, actor_perms) = self.fetch_membership(club_id, actor_id).await?;
+        check_floor_permission(
+            &actor_m,
+            actor_perms.as_ref(),
+            FloorPermission::AppointOrRevokeManagers,
+        )?;
+
+        let (target_m, _) = self.fetch_membership(club_id, target_user_id).await?;
+        if target_m.role == ClubRole::Owner {
+            return Err(ClubError::InvalidOperation(
+                "cannot change the role of the club owner".to_owned(),
+            ));
+        }
+        if target_m.status != MembershipStatus::Active {
+            return Err(ClubError::InvalidOperation(
+                "only active club members can be appointed manager".to_owned(),
+            ));
+        }
+
+        let perms = ManagerPermissions {
+            can_manage_members: true,
+            can_view_full_ledger: true,
+            daily_credit_spend_cap: None,
+            per_table_credit_cap: None,
+        };
+        let perms_json = serde_json::to_value(ManagerPermissionsDto::from(&perms))
+            .map_err(|e| ClubError::InvalidOperation(format!("serialize manager perms: {e}")))?;
+
+        sqlx::query(
+            "UPDATE club_memberships
+             SET role = 'Manager', manager_perms_json = $1
+             WHERE club_id = $2 AND user_id = $3 AND status = 'Active' AND role != 'Owner'",
+        )
+        .bind(perms_json)
+        .bind(club_id.0 as i64)
+        .bind(target_user_id.0 as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg appoint manager: {e}")))?;
+        Ok(())
+    }
+
+    /// Demote a Club `Manager` back to regular `Member` (Owner only, keeps club membership).
+    pub async fn revoke_manager(
+        &self,
+        club_id: ClubId,
+        actor_id: UserId,
+        target_user_id: UserId,
+    ) -> Result<(), ClubError> {
+        let (actor_m, actor_perms) = self.fetch_membership(club_id, actor_id).await?;
+        check_floor_permission(
+            &actor_m,
+            actor_perms.as_ref(),
+            FloorPermission::AppointOrRevokeManagers,
+        )?;
+
+        let (target_m, _) = self.fetch_membership(club_id, target_user_id).await?;
+        if target_m.role == ClubRole::Owner {
+            return Err(ClubError::InvalidOperation(
+                "cannot revoke role from the club owner".to_owned(),
+            ));
+        }
+        if target_m.role != ClubRole::Manager {
+            return Err(ClubError::InvalidOperation(
+                "member is not a manager".to_owned(),
+            ));
+        }
+
+        sqlx::query(
+            "UPDATE club_memberships
+             SET role = 'Member', manager_perms_json = NULL
+             WHERE club_id = $1 AND user_id = $2 AND role = 'Manager'",
+        )
+        .bind(club_id.0 as i64)
+        .bind(target_user_id.0 as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg revoke manager: {e}")))?;
+        Ok(())
+    }
+
+    /// Fetch the display name for `club_id`, if present.
+    pub async fn get_club_name(&self, club_id: ClubId) -> Result<Option<String>, ClubError> {
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM clubs WHERE club_id = $1")
+                .bind(club_id.0 as i64)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| ClubError::InvalidOperation(format!("pg get club name: {e}")))?;
+        Ok(name)
+    }
+
+    /// List user IDs of all `Active` members of `club_id`.
+    pub async fn list_active_member_ids(&self, club_id: ClubId) -> Result<Vec<UserId>, ClubError> {
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM club_memberships WHERE club_id = $1 AND status = 'Active'",
+        )
+        .bind(club_id.0 as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg list active member ids: {e}")))?;
+        Ok(rows.into_iter().map(|id| UserId(id as u64)).collect())
+    }
+
+    /// List user IDs of the `Owner` and active `Manager`s of `club_id`.
+    pub async fn list_club_admin_ids(&self, club_id: ClubId) -> Result<Vec<UserId>, ClubError> {
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM club_memberships
+             WHERE club_id = $1 AND status = 'Active' AND role IN ('Owner', 'Manager')",
+        )
+        .bind(club_id.0 as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg list club admin ids: {e}")))?;
+        Ok(rows.into_iter().map(|id| UserId(id as u64)).collect())
+    }
+
     async fn fetch_membership(
         &self,
         club_id: ClubId,
