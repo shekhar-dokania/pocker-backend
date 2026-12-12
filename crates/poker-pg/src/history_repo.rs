@@ -258,7 +258,8 @@ impl HistoryQueryPort for PgHistoryRepo {
                 .map_err(|_| HistoryError::NotFound)?;
             let dto: CompletedHandDto =
                 serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
-            let record = dto.into_record();
+            let mut record = dto.into_record();
+            record.hand_id = hand_id;
             Ok(project_hand(&record, Some(viewer)))
         })
     }
@@ -282,7 +283,8 @@ impl HistoryQueryPort for PgHistoryRepo {
                 .map_err(|_| HistoryError::NotFound)?;
             let dto: CompletedHandDto =
                 serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
-            let record = dto.into_record();
+            let mut record = dto.into_record();
+            record.hand_id = hand_id;
 
             if !record.participants.iter().any(|p| p.player_id == sharer) {
                 return Err(HistoryError::NotParticipant);
