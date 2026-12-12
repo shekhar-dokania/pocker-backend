@@ -433,6 +433,25 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         })
         .collect();
 
+    let (viewer_pre_action, viewer_pre_action_amount) = view
+        .seats
+        .iter()
+        .flatten()
+        .find(|s| s.player_id == viewer)
+        .and_then(|s| s.pre_action)
+        .map_or((poker_proto::PreActionKind::PreActionNone, 0), |pa| match pa {
+            poker_core::PreAction::None => (poker_proto::PreActionKind::PreActionNone, 0),
+            poker_core::PreAction::CheckOrFold => {
+                (poker_proto::PreActionKind::PreActionCheckOrFold, 0)
+            }
+            poker_core::PreAction::Check => (poker_proto::PreActionKind::PreActionCheck, 0),
+            poker_core::PreAction::Call { expected_bet } => {
+                (poker_proto::PreActionKind::PreActionCall, expected_bet)
+            }
+            poker_core::PreAction::CallAny => (poker_proto::PreActionKind::PreActionCallAny, 0),
+            poker_core::PreAction::Fold => (poker_proto::PreActionKind::PreActionFold, 0),
+        });
+
     let rit_offered = view.rit_deadline_ms.is_some();
     TableSnapshot {
         table_id: format!("tbl-{}", state.table_id.0),
@@ -477,6 +496,8 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         require_buyin_approval: state.config.require_buyin_approval,
         pending_buyin_request_count: 0,
         timebank_chip_ms: state.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
+        viewer_pre_action,
+        viewer_pre_action_amount,
     }
 }
 

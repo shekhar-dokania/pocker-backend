@@ -332,6 +332,43 @@ impl TryFrom<i32> for ActionRejectReason {
     }
 }
 
+/// Client-configured automatic pre-action for the upcoming turn.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(i32)]
+pub enum PreActionKind {
+    /// No pre-action queued.
+    #[default]
+    PreActionNone = 0,
+    /// Check if facing no bet, otherwise fold.
+    PreActionCheckOrFold = 1,
+    /// Check only (automatically cleared if facing a bet).
+    PreActionCheck = 2,
+    /// Call up to `viewer_pre_action_amount` / `expected_bet` (cleared on escalation).
+    PreActionCall = 3,
+    /// Check if facing no bet or call any wager amount.
+    PreActionCallAny = 4,
+    /// Fold immediately when turn arrives.
+    PreActionFold = 5,
+}
+
+impl TryFrom<i32> for PreActionKind {
+    type Error = ProtoError;
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::PreActionNone),
+            1 => Ok(Self::PreActionCheckOrFold),
+            2 => Ok(Self::PreActionCheck),
+            3 => Ok(Self::PreActionCall),
+            4 => Ok(Self::PreActionCallAny),
+            5 => Ok(Self::PreActionFold),
+            _ => Err(ProtoError::InvalidEnumValue {
+                enum_name: "PreActionKind",
+                value,
+            }),
+        }
+    }
+}
+
 // ============================================================================
 // Envelopes
 // ============================================================================
@@ -517,6 +554,8 @@ pub enum ClientPayload {
     Chat(ChatCommand),
     /// Manually activate personal timebank during the acting player's turn (field 11).
     ActivateTimebank(ActivateTimebankCmd),
+    /// Configure or clear a queued pre-action before the player's turn arrives (field 12).
+    SetPreAction(SetPreActionCmd),
 }
 
 impl ProtoMessage for ClientEnvelope {
@@ -533,6 +572,7 @@ impl ProtoMessage for ClientEnvelope {
             Some(ClientPayload::FloorCmd(m)) => encode_message_field(buf, 9, m),
             Some(ClientPayload::Chat(m)) => encode_message_field(buf, 10, m),
             Some(ClientPayload::ActivateTimebank(m)) => encode_message_field(buf, 11, m),
+            Some(ClientPayload::SetPreAction(m)) => encode_message_field(buf, 12, m),
             None => {}
         }
     }
@@ -639,6 +679,19 @@ impl ProtoMessage for ClientEnvelope {
                     ClientPayload::ActivateTimebank,
                     |p| match p {
                         ClientPayload::ActivateTimebank(m) => Some(m),
+                        _ => None,
+                    },
+                )?;
+                Ok(true)
+            }
+            12 => {
+                merge_oneof_msg(
+                    &mut self.payload,
+                    r,
+                    wt,
+                    ClientPayload::SetPreAction,
+                    |p| match p {
+                        ClientPayload::SetPreAction(m) => Some(m),
                         _ => None,
                     },
                 )?;
@@ -1323,6 +1376,45 @@ impl ProtoMessage for ActivateTimebankCmd {
     }
 }
 
+/// Configure or clear a queued pre-action before the player's turn arrives.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct SetPreActionCmd {
+    /// Active hand identifier.
+    pub hand_id: u64,
+    /// Selected pre-action kind (`PreActionNone` clears).
+    pub kind: PreActionKind,
+    /// Table `current_bet` when `kind == PreActionCall`, otherwise `0`.
+    pub expected_bet: u64,
+}
+
+impl ProtoMessage for SetPreActionCmd {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        encode_u64_field(buf, 1, self.hand_id);
+        encode_enum_field(buf, 2, self.kind as i32);
+        encode_u64_field(buf, 3, self.expected_bet);
+    }
+
+    fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
+        decode_fields(reader, |field, wt, r| match field {
+            1 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.hand_id = r.read_varint()?;
+                Ok(true)
+            }
+            2 => {
+                self.kind = read_enum(r, wt)?;
+                Ok(true)
+            }
+            3 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.expected_bet = r.read_varint()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+}
+
 // ============================================================================
 // Server Payloads
 // ============================================================================
@@ -1402,6 +1494,10 @@ pub struct TableSnapshot {
     pub pending_buyin_request_count: u32,
     /// Duration of a single discrete timebank chip in milliseconds (`0` if disabled).
     pub timebank_chip_ms: u32,
+    /// Viewing player's own queued pre-action (owner-only redacted; `PreActionNone` otherwise).
+    pub viewer_pre_action: PreActionKind,
+    /// Expected street bet associated with `viewer_pre_action` when `PreActionCall`, else `0`.
+    pub viewer_pre_action_amount: u64,
 }
 
 impl ProtoMessage for TableSnapshot {
@@ -1446,6 +1542,8 @@ impl ProtoMessage for TableSnapshot {
         encode_bool_field(buf, 34, self.require_buyin_approval);
         encode_u32_field(buf, 35, self.pending_buyin_request_count);
         encode_u32_field(buf, 36, self.timebank_chip_ms);
+        encode_enum_field(buf, 37, self.viewer_pre_action as i32);
+        encode_u64_field(buf, 38, self.viewer_pre_action_amount);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1627,6 +1725,15 @@ impl ProtoMessage for TableSnapshot {
             36 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.timebank_chip_ms = r.read_u32()?;
+                Ok(true)
+            }
+            37 => {
+                self.viewer_pre_action = read_enum(r, wt)?;
+                Ok(true)
+            }
+            38 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.viewer_pre_action_amount = r.read_varint()?;
                 Ok(true)
             }
             _ => Ok(false),

@@ -150,7 +150,34 @@ fn table_ledger_and_graceful_end_of_hand_termination() {
     );
     assert_eq!(st_l1, 200);
     assert_eq!(ledger_live["status"], "Running");
+    assert_eq!(ledger_live["table_name"], "Ledger Test Table");
+    assert!(
+        ledger_live.as_object().unwrap().contains_key("club_name"),
+        "expected club_name field in table ledger response: {ledger_live}"
+    );
     assert_eq!(ledger_live["total_buy_in"], 2000);
+
+    let (st_act, active_resp) = http_json(addr, "GET", "/v1/tables/active", Some(&jwt1), None);
+    assert_eq!(st_act, 200);
+    let active_row = active_resp["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["table_id"] == tid)
+        .unwrap();
+    assert!(
+        active_row.as_object().unwrap().contains_key("club_name"),
+        "expected club_name field in active tables response: {active_row}"
+    );
+
+    let (st_bill, bill_resp) = http_json(addr, "GET", "/v1/billing/history", Some(&jwt1), None);
+    assert_eq!(st_bill, 200);
+    for entry in bill_resp["entries"].as_array().unwrap() {
+        assert!(
+            entry.as_object().unwrap().contains_key("table_name"),
+            "expected table_name field in billing history entry: {entry}"
+        );
+    }
     assert_eq!(ledger_live["total_chips_out"], 2000);
     assert_eq!(ledger_live["net_check"], 0);
     assert_eq!(ledger_live["rows"].as_array().unwrap().len(), 2);

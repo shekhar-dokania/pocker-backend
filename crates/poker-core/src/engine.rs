@@ -242,12 +242,50 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
         } => {
             let seat_idx = find_player_seat(state, player_id)
                 .ok_or(EngineError::PlayerNotSeated(player_id))?;
-            let seat = state.seats[seat_idx as usize]
-                .as_mut()
-                .ok_or(EngineError::SeatEmpty(seat_idx))?;
             if pre_action == PreAction::None {
+                let seat = state.seats[seat_idx as usize]
+                    .as_mut()
+                    .ok_or(EngineError::SeatEmpty(seat_idx))?;
                 seat.pre_action = None;
             } else {
+                {
+                    let seat = state.seats[seat_idx as usize]
+                        .as_ref()
+                        .ok_or(EngineError::SeatEmpty(seat_idx))?;
+                    let hand = state.hand.as_ref().ok_or(EngineError::NoActiveHand)?;
+                    if state.phase != TablePhase::Betting {
+                        return Err(EngineError::InvalidAction(
+                            "pre-action only allowed during betting",
+                        ));
+                    }
+                    if hand.acting_seat == Some(seat_idx) {
+                        return Err(EngineError::InvalidAction(
+                            "cannot set pre-action on your own turn",
+                        ));
+                    }
+                    if !seat.in_hand || seat.folded || seat.all_in {
+                        return Err(EngineError::InvalidAction("player is not active in hand"));
+                    }
+                    match pre_action {
+                        PreAction::Check if seat.street_bet < hand.current_bet => {
+                            return Err(EngineError::InvalidAction(
+                                "cannot pre-check when facing a bet",
+                            ));
+                        }
+                        PreAction::Call { expected_bet }
+                            if hand.current_bet <= seat.street_bet
+                                || expected_bet < hand.current_bet =>
+                        {
+                            return Err(EngineError::InvalidAction(
+                                "pre-call expected_bet mismatch",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let seat = state.seats[seat_idx as usize]
+                    .as_mut()
+                    .ok_or(EngineError::SeatEmpty(seat_idx))?;
                 seat.pre_action = Some(pre_action);
             }
         }
@@ -1539,6 +1577,11 @@ fn resolve_pre_action(pa: PreAction, street_bet: u64, current_bet: u64) -> Optio
                 None
             }
         }
+        PreAction::CallAny => Some(if to_call == 0 {
+            BetAction::Check
+        } else {
+            BetAction::Call
+        }),
         PreAction::Fold => Some(BetAction::Fold),
     }
 }

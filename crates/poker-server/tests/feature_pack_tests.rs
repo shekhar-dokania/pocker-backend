@@ -18,8 +18,9 @@ use poker_ledger::InMemoryClubLedger;
 use poker_pg::NotificationPreferences;
 use poker_proto::{
     ActionKind, ClientEnvelope, ClientPayload, FloorCommand, FloorControlKind, GameVariant,
-    JoinOrResume, PauseTable, PlayerAction, ProtoMessage, ServerEnvelope, ServerPayload,
-    SessionNotice, SessionNoticeKind,
+    JoinOrResume, PauseTable, PlayerAction, PreActionKind, ProtoMessage, SeatStatus,
+    ServerEnvelope, ServerPayload, SessionNotice, SessionNoticeKind, SetPreActionCmd, Street,
+    TableDeltaKind,
 };
 use poker_server::{
     block_on, channel_id_for_kind, compute_ws_accept_key, now_ms, read_ws_message,
@@ -91,7 +92,12 @@ fn create_verified_user(
     phone: &str,
     name: &str,
 ) -> (poker_auth::UserId, String) {
-    block_on(auth.request_phone_otp(phone, "127.0.0.1")).unwrap();
+    let ip = format!(
+        "10.0.{}.{}",
+        phone.bytes().rev().nth(1).unwrap_or(1),
+        phone.bytes().last().unwrap_or(1)
+    );
+    block_on(auth.request_phone_otp(phone, &ip)).unwrap();
     let code = sms.last_otp_for(phone).unwrap();
     let res = auth.verify_phone_otp(phone, &code, Some(name)).unwrap();
     let uid = res.account.user_id;
@@ -192,6 +198,45 @@ impl WsClient {
             }
         }
         panic!("did not receive matching ServerEnvelope");
+    }
+
+    fn drain_frames(&mut self, wait: Duration) -> Vec<ServerEnvelope> {
+        let mut out = Vec::new();
+        self.stream.set_read_timeout(Some(wait)).unwrap();
+        loop {
+            match read_ws_message(&mut self.stream) {
+                Ok(Some(msg)) => match msg.opcode {
+                    WsOpcode::Ping => {
+                        self.send_masked_frame(WsOpcode::Pong, &msg.payload);
+                    }
+                    WsOpcode::Binary => {
+                        out.push(ServerEnvelope::decode(&msg.payload).unwrap());
+                    }
+                    _ => {}
+                },
+                Ok(None) => break,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(e) => panic!("unexpected ws read error: {e}"),
+            }
+        }
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        out
+    }
+
+    fn expect_no_frame(&mut self, wait: Duration) {
+        let frames = self.drain_frames(wait);
+        assert!(
+            frames.is_empty(),
+            "expected zero frames, got {} frames: {frames:?}",
+            frames.len()
+        );
     }
 }
 
@@ -867,6 +912,722 @@ fn shared_hand_html_landing_and_public_replay_endpoint() {
     assert_eq!(pub_replay["winning_hand"], auth_replay["winning_hand"]);
     assert_eq!(pub_replay["timeline"], auth_replay["timeline"]);
     assert_eq!(pub_replay["text_summary"], auth_replay["text_summary"]);
+
+    handle.shutdown();
+}
+
+#[test]
+fn pre_actions_owner_redaction_zero_leak_auto_clear_and_call_any_over_ws() {
+    let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+    let (p1_uid, jwt1) = create_verified_user(&auth, &sms, "+15550008401", "P1");
+    let (p2_uid, jwt2) = create_verified_user(&auth, &sms, "+15550008402", "P2");
+    let (p3_uid, jwt3) = create_verified_user(&auth, &sms, "+15550008403", "P3");
+    let (_spec_uid, jwt_spec) = create_verified_user(&auth, &sms, "+15550008404", "Spec");
+    billing.seed_balance(poker_billing::UserId::from(p1_uid.0.to_string()), 5_000);
+
+    let (st, created) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&jwt1),
+        Some(
+            r#"{
+                "table_name": "PreAction WS Test",
+                "variant": "NLH",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 100,
+                "max_buyin": 5000
+            }"#,
+        ),
+    );
+    assert_eq!(st, 201);
+    let tid = TableId(created["table_id"].as_u64().unwrap());
+
+    for (jwt, seat) in [(&jwt1, 0), (&jwt2, 1), (&jwt3, 2)] {
+        let (seat_st, _) = send_http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{}/seat", tid.0),
+            Some(jwt),
+            Some(&format!(r#"{{"seat": {seat}, "buyin": 1000}}"#)),
+        );
+        assert_eq!(seat_st, 200);
+    }
+
+    let mut ws1 = WsClient::connect(addr);
+    let mut ws2 = WsClient::connect(addr);
+    let mut ws3 = WsClient::connect(addr);
+    let mut ws_spec = WsClient::connect(addr);
+    for (ws, jwt) in [
+        (&mut ws1, &jwt1),
+        (&mut ws2, &jwt2),
+        (&mut ws3, &jwt3),
+        (&mut ws_spec, &jwt_spec),
+    ] {
+        ws.send_envelope(ClientPayload::Join(JoinOrResume {
+            table_id: tid.0.to_string(),
+            auth_jwt: jwt.clone(),
+            last_seen_server_seq: 0,
+            take_over: false,
+            client_protocol_version: 1,
+        }));
+        let _ = ws.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    }
+
+    handle
+        .apply_table_command(
+            tid,
+            EngineCommand::StartHand {
+                rng_seed: [0x42; 32],
+                force_bomb_pot: false,
+                now_ms: now_ms(),
+            },
+        )
+        .unwrap();
+
+    // Receive initial dealt snapshots on all 4 clients.
+    let snap1 = match ws1
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id > 0))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    let hand_id = snap1.hand_id;
+    let tok1 = snap1.turn_token;
+    assert_eq!(snap1.acting_seat, Some(0));
+    let _ = ws2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    let _ = ws_spec.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    for ws in [&mut ws1, &mut ws2, &mut ws3, &mut ws_spec] {
+        let _ = ws.drain_frames(Duration::from_millis(40));
+    }
+
+    // 1. P3 (BB, seat 2) sets PreActionCheck -> ONLY P3 gets Snapshot; P1, P2, Spec get ZERO messages!
+    ws3.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionCheck,
+        expected_bet: 0,
+    }));
+    let p3_snap = match ws3
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p3_snap.viewer_pre_action, PreActionKind::PreActionCheck);
+    assert_eq!(p3_snap.viewer_pre_action_amount, 0);
+    ws1.expect_no_frame(Duration::from_millis(120));
+    ws2.expect_no_frame(Duration::from_millis(120));
+    ws_spec.expect_no_frame(Duration::from_millis(120));
+
+    // 2. P1 (BTN, seat 0) raises to 60 -> P3's Check auto-clears and P3 immediately gets Snapshot with PreActionNone!
+    ws1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token: tok1,
+        action_kind: ActionKind::RaiseTo,
+        amount: 60,
+    }));
+    let p3_cleared_snap = match ws3
+        .recv_until(|e| {
+            matches!(
+                e.payload,
+                Some(ServerPayload::Snapshot(ref s))
+                    if s.current_bet == 60 && s.viewer_pre_action == PreActionKind::PreActionNone
+            )
+        })
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p3_cleared_snap.viewer_pre_action, PreActionKind::PreActionNone);
+    assert_eq!(p3_cleared_snap.viewer_pre_action_amount, 0);
+    assert_eq!(p3_cleared_snap.acting_seat, Some(1));
+    let p2_after_raise = match ws2
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p2_after_raise.viewer_pre_action, PreActionKind::PreActionNone);
+    let _ = ws1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60));
+    let spec_after_raise = match ws_spec
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(spec_after_raise.viewer_pre_action, PreActionKind::PreActionNone);
+    for ws in [&mut ws1, &mut ws2, &mut ws3, &mut ws_spec] {
+        let _ = ws.drain_frames(Duration::from_millis(40));
+    }
+
+    // 3. Stale/invalid SetPreAction attempts snap requester back to PreActionNone with zero opponent frames.
+    // 3a. P3 tries PreActionCheck while facing bet 60 -> rejected.
+    ws3.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionCheck,
+        expected_bet: 0,
+    }));
+    let p3_rej1 = match ws3
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p3_rej1.viewer_pre_action, PreActionKind::PreActionNone);
+    ws1.expect_no_frame(Duration::from_millis(100));
+    ws2.expect_no_frame(Duration::from_millis(100));
+    ws_spec.expect_no_frame(Duration::from_millis(100));
+
+    // 3b. P3 tries PreActionCall with stale expected_bet=20 (< current_bet 60) -> rejected.
+    ws3.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionCall,
+        expected_bet: 20,
+    }));
+    let p3_rej2 = match ws3
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p3_rej2.viewer_pre_action, PreActionKind::PreActionNone);
+
+    // 3c. P2 tries SetPreAction on own turn (acting_seat == 1) -> rejected.
+    ws2.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionFold,
+        expected_bet: 0,
+    }));
+    let p2_rej = match ws2
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p2_rej.viewer_pre_action, PreActionKind::PreActionNone);
+    ws1.expect_no_frame(Duration::from_millis(100));
+    ws3.expect_no_frame(Duration::from_millis(100));
+
+    // 4. P3 sets PreActionCall with valid expected_bet=60 -> owner sees it, opponents see zero messages.
+    ws3.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionCall,
+        expected_bet: 60,
+    }));
+    let p3_call_snap = match ws3
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p3_call_snap.viewer_pre_action, PreActionKind::PreActionCall);
+    assert_eq!(p3_call_snap.viewer_pre_action_amount, 60);
+
+    // Then P3 switches to PreActionCallAny; P2 raises to 120 -> CallAny executes Call automatically!
+    ws3.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionCallAny,
+        expected_bet: 0,
+    }));
+    let p3_call_any_snap = match ws3
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        p3_call_any_snap.viewer_pre_action,
+        PreActionKind::PreActionCallAny
+    );
+    ws1.expect_no_frame(Duration::from_millis(100));
+    ws2.expect_no_frame(Duration::from_millis(100));
+    ws_spec.expect_no_frame(Duration::from_millis(100));
+
+    ws2.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token: p2_after_raise.turn_token,
+        action_kind: ActionKind::RaiseTo,
+        amount: 120,
+    }));
+    // Wait for P3's auto-Call delta + snapshot where acting_seat returns to P1 (seat 0).
+    let p3_auto_call_delta = ws3.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Delta(ref d))
+                if matches!(
+                    d.kind,
+                    Some(TableDeltaKind::ActionApplied(ref a))
+                        if a.seat == 2 && a.action_kind == ActionKind::Call && a.is_auto_action
+                )
+        )
+    });
+    assert!(matches!(p3_auto_call_delta.payload, Some(ServerPayload::Delta(_))));
+    let p3_post_auto = match ws3
+        .recv_until(|e| {
+            matches!(
+                e.payload,
+                Some(ServerPayload::Snapshot(ref s)) if s.acting_seat == Some(0) && s.current_bet == 120
+            )
+        })
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p3_post_auto.viewer_pre_action, PreActionKind::PreActionNone);
+    assert_eq!(p3_post_auto.seats[2].street_bet, 120);
+    assert_eq!(p3_post_auto.seats[2].status, SeatStatus::Active);
+
+    // P3 must NOT have received any timeout sit-out notice.
+    let p3_extra = ws3.drain_frames(Duration::from_millis(120));
+    assert!(
+        !p3_extra.iter().any(|e| matches!(
+            e.payload,
+            Some(ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::Moderation(ref m))
+            })) if m.message.contains("timed out")
+        )),
+        "unexpected timeout notice after CallAny execution: {p3_extra:?}"
+    );
+    // Also P1 and Spec snapshots never expose P3's pre-action.
+    let p1_check = match ws1
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.acting_seat == Some(0) && s.current_bet == 120))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p1_check.viewer_pre_action, PreActionKind::PreActionNone);
+    assert_eq!(p1_check.viewer_pre_action_amount, 0);
+
+    // P1 calls 120 -> Flop dealt, P2 acts first (`street == Flop`).
+    ws1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token: p1_check.turn_token,
+        action_kind: ActionKind::Call,
+        amount: 60,
+    }));
+    let p3_flop = match ws3
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.street == Street::Flop))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p3_flop.acting_seat, Some(1));
+    let p2_flop = match ws2
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.street == Street::Flop))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    let _ = ws1.drain_frames(Duration::from_millis(40));
+    let _ = ws3.drain_frames(Duration::from_millis(40));
+
+    // On Flop (to_call == 0), P3 sets CallAny -> P2 checks -> P3 auto-checks!
+    ws3.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionCallAny,
+        expected_bet: 0,
+    }));
+    let _ = ws3.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s)) if s.viewer_pre_action == PreActionKind::PreActionCallAny
+        )
+    });
+    ws2.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token: p2_flop.turn_token,
+        action_kind: ActionKind::Check,
+        amount: 0,
+    }));
+    let _ = ws3.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Delta(ref d))
+                if matches!(
+                    d.kind,
+                    Some(TableDeltaKind::ActionApplied(ref a))
+                        if a.seat == 2 && a.action_kind == ActionKind::Check && a.is_auto_action
+                )
+        )
+    });
+    assert_eq!(p2_uid.0 != p3_uid.0, true);
+
+    handle.shutdown();
+}
+
+#[test]
+fn executed_pre_action_never_triggers_timeout_sitout_notice_even_with_sitout_next_hand() {
+    let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+    let (p1_uid, jwt1) = create_verified_user(&auth, &sms, "+15550008501", "P1");
+    let (_p2_uid, jwt2) = create_verified_user(&auth, &sms, "+15550008502", "P2");
+    let (p3_uid, jwt3) = create_verified_user(&auth, &sms, "+15550008503", "P3");
+    billing.seed_balance(poker_billing::UserId::from(p1_uid.0.to_string()), 5_000);
+
+    let (st, created) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&jwt1),
+        Some(
+            r#"{
+                "table_name": "SitOut PreAction Test",
+                "variant": "NLH",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 100,
+                "max_buyin": 5000
+            }"#,
+        ),
+    );
+    assert_eq!(st, 201);
+    let tid = TableId(created["table_id"].as_u64().unwrap());
+
+    for (jwt, seat) in [(&jwt1, 0), (&jwt2, 1), (&jwt3, 2)] {
+        send_http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{}/seat", tid.0),
+            Some(jwt),
+            Some(&format!(r#"{{"seat": {seat}, "buyin": 1000}}"#)),
+        );
+    }
+
+    let mut ws1 = WsClient::connect(addr);
+    let mut ws2 = WsClient::connect(addr);
+    let mut ws3 = WsClient::connect(addr);
+    for (ws, jwt) in [(&mut ws1, &jwt1), (&mut ws2, &jwt2), (&mut ws3, &jwt3)] {
+        ws.send_envelope(ClientPayload::Join(JoinOrResume {
+            table_id: tid.0.to_string(),
+            auth_jwt: jwt.clone(),
+            last_seen_server_seq: 0,
+            take_over: false,
+            client_protocol_version: 1,
+        }));
+        let _ = ws.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    }
+
+    handle
+        .apply_table_command(
+            tid,
+            EngineCommand::StartHand {
+                rng_seed: [0x55; 32],
+                force_bomb_pot: false,
+                now_ms: now_ms(),
+            },
+        )
+        .unwrap();
+
+    let snap1 = match ws1
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id > 0))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    let hand_id = snap1.hand_id;
+    let _ = ws2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    let _ = ws3.drain_frames(Duration::from_millis(40));
+
+    // P3 queues PreActionFold AND then opts into Sit Out Next Hand mid-hand!
+    ws3.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionFold,
+        expected_bet: 0,
+    }));
+    let snap3 = match ws3
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(snap3.viewer_pre_action, PreActionKind::PreActionFold);
+
+    handle
+        .apply_table_command(
+            tid,
+            EngineCommand::SetSitOut {
+                player_id: UserId(p3_uid.0),
+                sitting_out: true,
+                now_ms: now_ms(),
+            },
+        )
+        .unwrap();
+
+    // P1 calls 20, P2 calls 20 -> P3's turn arrives and PreActionFold executes auto-fold!
+    ws1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token: snap1.turn_token,
+        action_kind: ActionKind::Call,
+        amount: 20,
+    }));
+    let snap2 = match ws2
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.acting_seat == Some(1)))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    ws2.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token: snap2.turn_token,
+        action_kind: ActionKind::Call,
+        amount: 20,
+    }));
+
+    // Wait for P3's auto-fold delta and inspect every frame received by P3.
+    let mut saw_p3_auto_fold = false;
+    let mut saw_timeout_notice = false;
+    for _ in 0..30 {
+        let frames = ws3.drain_frames(Duration::from_millis(80));
+        for env in frames {
+            match env.payload {
+                Some(ServerPayload::Delta(ref d)) => {
+                    if matches!(
+                        d.kind,
+                        Some(TableDeltaKind::ActionApplied(ref a))
+                            if a.seat == 2 && a.action_kind == ActionKind::Fold && a.is_auto_action
+                    ) {
+                        saw_p3_auto_fold = true;
+                    }
+                }
+                Some(ServerPayload::Notice(SessionNotice {
+                    notice: Some(SessionNoticeKind::Moderation(ref m)),
+                })) if m.message.contains("timed out") => {
+                    saw_timeout_notice = true;
+                }
+                _ => {}
+            }
+        }
+        if saw_p3_auto_fold {
+            break;
+        }
+    }
+    assert!(saw_p3_auto_fold, "expected P3 pre-action fold to execute");
+    // Drain briefly more to ensure no delayed timeout notice arrives.
+    let trailing = ws3.drain_frames(Duration::from_millis(120));
+    for env in trailing {
+        if let Some(ServerPayload::Notice(SessionNotice {
+            notice: Some(SessionNoticeKind::Moderation(ref m)),
+        })) = env.payload
+        {
+            if m.message.contains("timed out") {
+                saw_timeout_notice = true;
+            }
+        }
+    }
+    assert!(
+        !saw_timeout_notice,
+        "executed pre-action must NEVER emit a false timeout sit-out notice"
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn pre_action_short_stack_all_in_and_showdown_rejection_over_ws() {
+    let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+    let (p1_uid, jwt1) = create_verified_user(&auth, &sms, "+15550008601", "P1");
+    let (_p2_uid, jwt2) = create_verified_user(&auth, &sms, "+15550008602", "P2");
+    let (_p3_uid, jwt3) = create_verified_user(&auth, &sms, "+15550008603", "P3");
+    billing.seed_balance(poker_billing::UserId::from(p1_uid.0.to_string()), 5_000);
+
+    let (st, created) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&jwt1),
+        Some(
+            r#"{
+                "table_name": "ShortStack PreAction WS",
+                "variant": "NLH",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 50,
+                "max_buyin": 5000
+            }"#,
+        ),
+    );
+    assert_eq!(st, 201);
+    let tid = TableId(created["table_id"].as_u64().unwrap());
+
+    for (jwt, seat, buyin) in [(&jwt1, 0, 1000), (&jwt2, 1, 1000), (&jwt3, 2, 50)] {
+        let (seat_st, _) = send_http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{}/seat", tid.0),
+            Some(jwt),
+            Some(&format!(r#"{{"seat": {seat}, "buyin": {buyin}}}"#)),
+        );
+        assert_eq!(seat_st, 200);
+    }
+
+    let mut ws1 = WsClient::connect(addr);
+    let mut ws2 = WsClient::connect(addr);
+    let mut ws3 = WsClient::connect(addr);
+    for (ws, jwt) in [(&mut ws1, &jwt1), (&mut ws2, &jwt2), (&mut ws3, &jwt3)] {
+        ws.send_envelope(ClientPayload::Join(JoinOrResume {
+            table_id: tid.0.to_string(),
+            auth_jwt: jwt.clone(),
+            last_seen_server_seq: 0,
+            take_over: false,
+            client_protocol_version: 1,
+        }));
+        let _ = ws.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    }
+
+    handle
+        .apply_table_command(
+            tid,
+            EngineCommand::StartHand {
+                rng_seed: [0x66; 32],
+                force_bomb_pot: false,
+                now_ms: now_ms(),
+            },
+        )
+        .unwrap();
+
+    let snap1 = match ws1
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id > 0))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    let hand_id = snap1.hand_id;
+    let _ = ws2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+
+    // P1 raises to 80. P3 (BB) has street_bet=20, stack=30 (to_call=60 > 30).
+    ws1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token: snap1.turn_token,
+        action_kind: ActionKind::RaiseTo,
+        amount: 80,
+    }));
+    let snap2 = match ws2
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.acting_seat == Some(1) && s.current_bet == 80))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 80));
+    let _ = ws1.drain_frames(Duration::from_millis(40));
+    let _ = ws2.drain_frames(Duration::from_millis(40));
+    let _ = ws3.drain_frames(Duration::from_millis(40));
+
+    // P3 queues PreActionCall with expected_bet = current_bet (80) despite stack (30) < to_call (60).
+    ws3.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id,
+        kind: PreActionKind::PreActionCall,
+        expected_bet: 80,
+    }));
+    let p3_snap = match ws3
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p3_snap.viewer_pre_action, PreActionKind::PreActionCall);
+    assert_eq!(p3_snap.viewer_pre_action_amount, 80);
+    ws1.expect_no_frame(Duration::from_millis(80));
+    ws2.expect_no_frame(Duration::from_millis(80));
+
+    // P2 folds -> P3 auto-calls all-in for 30!
+    ws2.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id,
+        turn_token: snap2.turn_token,
+        action_kind: ActionKind::Fold,
+        amount: 0,
+    }));
+    let p3_allin_delta = ws3.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Delta(ref d))
+                if matches!(
+                    d.kind,
+                    Some(TableDeltaKind::ActionApplied(ref a))
+                        if a.seat == 2 && a.action_kind == ActionKind::AllIn && a.amount == 30 && a.new_stack == 0 && a.is_auto_action
+                )
+        )
+    });
+    assert!(matches!(p3_allin_delta.payload, Some(ServerPayload::Delta(_))));
+
+    // Hand reaches Showdown/BetweenHands (all-in runout). Wait for Showdown snapshot.
+    let p1_showdown = match ws1
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.street == Street::Showdown))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    let _ = ws2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.street == Street::Showdown));
+    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.street == Street::Showdown));
+    let _ = ws1.drain_frames(Duration::from_millis(40));
+    let _ = ws2.drain_frames(Duration::from_millis(40));
+
+    // Sending non-None SetPreAction during Showdown must be rejected -> owner-only PreActionNone snapshot, zero opponent frames.
+    ws1.send_envelope(ClientPayload::SetPreAction(SetPreActionCmd {
+        hand_id: p1_showdown.hand_id,
+        kind: PreActionKind::PreActionCallAny,
+        expected_bet: 0,
+    }));
+    let p1_rej = match ws1
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))))
+        .payload
+        .unwrap()
+    {
+        ServerPayload::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    assert_eq!(p1_rej.viewer_pre_action, PreActionKind::PreActionNone);
+    ws2.expect_no_frame(Duration::from_millis(80));
 
     handle.shutdown();
 }

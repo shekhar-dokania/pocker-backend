@@ -995,4 +995,125 @@ mod tests {
             5
         );
     }
+
+    #[test]
+    fn pre_action_all_variants_wal_command_and_snapshot_roundtrip() {
+        use poker_core::PreAction;
+
+        let store = InMemoryWalStore::new();
+        let mut session = block_on(WalTableSession::create(
+            store.clone(),
+            TableId(99),
+            None,
+            test_config(false),
+            1_000,
+            SnapshotPolicy {
+                every_n_hands: 1,
+                interval_ms: 0,
+            },
+        ))
+        .unwrap();
+
+        for (seat, uid, name) in [(0u8, 1u64, "A"), (1, 2, "B"), (2, 3, "C")] {
+            block_on(session.apply_command(
+                EngineCommand::SeatPlayer {
+                    player_id: UserId(uid),
+                    display_name: name.into(),
+                    seat,
+                    buyin: 5_000,
+                    now_ms: 1_100,
+                },
+                1_100,
+            ))
+            .unwrap();
+        }
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0x11; 32],
+                force_bomb_pot: false,
+                now_ms: 1_200,
+            },
+            1_200,
+        ))
+        .unwrap();
+
+        // Acting seat is 0 (BTN); seat 1 (SB) and seat 2 (BB) are waiting to act.
+        // Round-trip every PreAction variant via WAL commands & recovery (including snapshot).
+        let bb_uid = UserId(3);
+        let sb_uid = UserId(2);
+        let variants = [
+            (bb_uid, PreAction::Check),
+            (bb_uid, PreAction::CheckOrFold),
+            (bb_uid, PreAction::Fold),
+            (bb_uid, PreAction::CallAny),
+            (bb_uid, PreAction::None),
+            (sb_uid, PreAction::Call { expected_bet: 100 }),
+            (bb_uid, PreAction::CallAny),
+        ];
+        for (i, (uid, pa)) in variants.iter().enumerate() {
+            block_on(session.apply_command(
+                EngineCommand::SetPreAction {
+                    player_id: *uid,
+                    pre_action: *pa,
+                    now_ms: 1_300 + i as u64,
+                },
+                1_300 + i as u64,
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            session.state().seats[1].as_ref().unwrap().pre_action,
+            Some(PreAction::Call { expected_bet: 100 })
+        );
+        assert_eq!(
+            session.state().seats[2].as_ref().unwrap().pre_action,
+            Some(PreAction::CallAny)
+        );
+
+        let last_ts = 1_300 + (variants.len() as u64 - 1);
+        let expected = session.state().clone();
+        let (recovered, _) = block_on(WalTableSession::recover(
+            store,
+            TableId(99),
+            last_ts,
+            SnapshotPolicy::default(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(recovered.state(), &expected);
+        assert_eq!(
+            recovered.state().seats[1].as_ref().unwrap().pre_action,
+            Some(PreAction::Call { expected_bet: 100 })
+        );
+        assert_eq!(
+            recovered.state().seats[2].as_ref().unwrap().pre_action,
+            Some(PreAction::CallAny)
+        );
+
+        // Verify direct codec round-trip for every PreAction variant including None inside WalPayload::CommandWithSeed.
+        for pa in [
+            PreAction::None,
+            PreAction::CheckOrFold,
+            PreAction::Check,
+            PreAction::Call { expected_bet: 250 },
+            PreAction::Fold,
+            PreAction::CallAny,
+        ] {
+            let cmd = EngineCommand::SetPreAction {
+                player_id: UserId(42),
+                pre_action: pa,
+                now_ms: 9_999,
+            };
+            let entry = WalEntry {
+                table_id: TableId(99),
+                wal_seq: 1,
+                timestamp_ms: 9_999,
+                payload: WalPayload::CommandWithSeed(cmd),
+            };
+            let frame = codec::encode_wal_frame(&entry);
+            let decoded = codec::decode_wal_frames(&frame, true).unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0], entry);
+        }
+    }
 }

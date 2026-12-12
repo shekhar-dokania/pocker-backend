@@ -15,10 +15,10 @@ pub use schema::{
     ClientEnvelope, ClientPayload, DealEvent, DoubleBoardAwardEvent, FloorCommand,
     FloorControlKind, ForceSitOut, GameVariant, JoinOrResume, KickPlayer, LowCreditsWarning,
     ModerationNotice, NeedsSnapshotResync, PauseTable, Ping, PlayerAction, Pong, PotView,
-    QueueBombPot, RabbitHuntCmd, RabbitHuntEvent, RevealedHand, RitOfferEvent, RitResponse,
-    SeatSignal, SeatStatus, SeatView, ServerEnvelope, ServerPayload, SessionNotice,
-    SessionNoticeKind, ShowCardsCmd, ShowMask, SignalMapUpdate, SignalQuality, Street, TableDelta,
-    TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
+    PreActionKind, QueueBombPot, RabbitHuntCmd, RabbitHuntEvent, RevealedHand, RitOfferEvent,
+    RitResponse, SeatSignal, SeatStatus, SeatView, ServerEnvelope, ServerPayload, SessionNotice,
+    SessionNoticeKind, SetPreActionCmd, ShowCardsCmd, ShowMask, SignalMapUpdate, SignalQuality,
+    Street, TableDelta, TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
     DELTA_RING_BUFFER_CAPACITY, MAX_COMPACT_ACTION_FRAME_BYTES, OUTBOUND_SOCKET_QUEUE_BOUND,
     PING_INTERVAL_DEFAULT_MS, PING_INTERVAL_MAX_MS, PING_INTERVAL_MIN_MS,
 };
@@ -254,6 +254,30 @@ mod tests {
                     turn_token: 441_221,
                 }),
             ),
+            ClientEnvelope::new(
+                17,
+                ClientPayload::SetPreAction(SetPreActionCmd {
+                    hand_id: 0,
+                    kind: PreActionKind::PreActionNone,
+                    expected_bet: 0,
+                }),
+            ),
+            ClientEnvelope::new(
+                18,
+                ClientPayload::SetPreAction(SetPreActionCmd {
+                    hand_id: 9_876,
+                    kind: PreActionKind::PreActionCall,
+                    expected_bet: 600,
+                }),
+            ),
+            ClientEnvelope::new(
+                19,
+                ClientPayload::SetPreAction(SetPreActionCmd {
+                    hand_id: 9_876,
+                    kind: PreActionKind::PreActionCallAny,
+                    expected_bet: 0,
+                }),
+            ),
         ];
 
         for env in &cases {
@@ -342,6 +366,8 @@ mod tests {
             require_buyin_approval: true,
             pending_buyin_request_count: 4,
             timebank_chip_ms: 30_000,
+            viewer_pre_action: PreActionKind::PreActionCall,
+            viewer_pre_action_amount: 2_400,
         };
 
         let cases = vec![
@@ -957,5 +983,31 @@ mod tests {
         for i in 0..=5 {
             assert_eq!(ActionRejectReason::try_from(i).unwrap() as i32, i);
         }
+        for i in 0..=5 {
+            assert_eq!(PreActionKind::try_from(i).unwrap() as i32, i);
+        }
+        assert!(PreActionKind::try_from(99).is_err());
+
+        // Golden zero-value SetPreActionCmd submessage preserves ClientPayload::SetPreAction variant.
+        let clear_env = ClientEnvelope::new(
+            5,
+            ClientPayload::SetPreAction(SetPreActionCmd {
+                hand_id: 0,
+                kind: PreActionKind::PreActionNone,
+                expected_bet: 0,
+            }),
+        );
+        let clear_bytes = clear_env.encode_to_vec();
+        assert_eq!(clear_bytes, vec![0x08, 0x05, 0x62, 0x00]);
+        assert_eq!(ClientEnvelope::decode(&clear_bytes).unwrap(), clear_env);
+
+        // TableSnapshot with viewer_pre_action = PreActionNone omits fields 37 and 38 on the wire and decodes as default.
+        let default_snap = TableSnapshot::default();
+        assert!(default_snap.encode_to_vec().is_empty());
+        assert_eq!(
+            TableSnapshot::decode(&[]).unwrap().viewer_pre_action,
+            PreActionKind::PreActionNone
+        );
+        assert_eq!(TableSnapshot::decode(&[]).unwrap().viewer_pre_action_amount, 0);
     }
 }

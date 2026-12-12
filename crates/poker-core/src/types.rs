@@ -221,6 +221,8 @@ pub enum PreAction {
         /// Maximum total street bet the player consents to call.
         expected_bet: u64,
     },
+    /// Automatically check when facing no bet or call any wager amount.
+    CallAny,
     /// Fold immediately when turn arrives.
     Fold,
 }

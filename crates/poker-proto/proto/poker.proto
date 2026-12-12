@@ -67,6 +67,16 @@ enum ActionRejectReason {
   ACTION_REJECT_TABLE_PAUSED = 5;
 }
 
+// Client-configured automatic pre-action for the upcoming turn.
+enum PreActionKind {
+  PRE_ACTION_NONE = 0;
+  PRE_ACTION_CHECK_OR_FOLD = 1;
+  PRE_ACTION_CHECK = 2;
+  PRE_ACTION_CALL = 3;
+  PRE_ACTION_CALL_ANY = 4;
+  PRE_ACTION_FOLD = 5;
+}
+
 // Top-level server-to-client frame envelope.
 message ServerEnvelope {
   uint64 server_seq = 1;       // Monotonic per-table sequence
@@ -95,7 +105,15 @@ message ClientEnvelope {
     FloorCommand floor_cmd = 9; // Host/Manager actions (ApproveBuyIn, Pause, BombPot, Kick)
     ChatCommand chat = 10;      // Text chat or quick preset reaction ID
     ActivateTimebankCmd activate_timebank = 11; // Manually activate personal timebank
+    SetPreActionCmd set_pre_action = 12; // Configure or clear queued pre-action
   }
+}
+
+// Configure or clear a queued pre-action before the player's turn arrives.
+message SetPreActionCmd {
+  uint64 hand_id = 1;
+  PreActionKind kind = 2;
+  uint64 expected_bet = 3;
 }
 
 // Manually activate personal timebank during the acting player's turn.
@@ -249,6 +267,8 @@ message TableSnapshot {
   bool require_buyin_approval = 34;
   uint32 pending_buyin_request_count = 35;
   uint32 timebank_chip_ms = 36;
+  PreActionKind viewer_pre_action = 37;
+  uint64 viewer_pre_action_amount = 38;
 }
 
 // Pot and eligible seat list.

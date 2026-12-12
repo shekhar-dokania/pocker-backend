@@ -16,8 +16,8 @@ use poker_billing::{
 use poker_clubs::{ClubPort, FloorPermission};
 use poker_core::{
     project_view, BetAction, ClubId, EngineCommand, EngineEvent, GrantId, PlayerView,
-    ProjectedHoleCards, ShowMask as CoreShowMask, Street as CoreStreet, TableConfig, TableId,
-    TablePhase, TableState, TimelineEventKind, UserId, Variant,
+    PreAction, ProjectedHoleCards, ShowMask as CoreShowMask, Street as CoreStreet, TableConfig,
+    TableId, TablePhase, TableState, TimelineEventKind, UserId, Variant,
 };
 use poker_eval::{compute_all_in_equity_bps, Card, EquityVariant};
 use poker_history::HistorySink;
@@ -26,11 +26,11 @@ use poker_proto::{
     plan_hydration, ActionAck, ActionApplied, ActionKind, ActionRejectReason, BoardPotAward,
     ChatContent, ChatEvent, ClientEnvelope, ClientPayload, DealEvent, DoubleBoardAwardEvent,
     FloorControlKind, GameVariant, HydrationPlan, JoinOrResume, LowCreditsWarning,
-    ModerationNotice, Pong, PotView, RabbitHuntEvent, RevealedHand, RitOfferEvent, SeatSignal,
-    SeatStatus, SeatView, ServerEnvelope, ServerPayload, SessionNotice, SessionNoticeKind,
-    ShowMask as ProtoShowMask, SignalMapUpdate, SignalQuality, Street as ProtoStreet, TableDelta,
-    TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
-    DELTA_RING_BUFFER_CAPACITY,
+    ModerationNotice, Pong, PotView, PreActionKind, RabbitHuntEvent, RevealedHand, RitOfferEvent,
+    SeatSignal, SeatStatus, SeatView, ServerEnvelope, ServerPayload, SessionNotice,
+    SessionNoticeKind, ShowMask as ProtoShowMask, SignalMapUpdate, SignalQuality,
+    Street as ProtoStreet, TableDelta, TableDeltaKind, TablePausedNotice, TableSnapshot,
+    TakenOverByNewDevice, DELTA_RING_BUFFER_CAPACITY,
 };
 use poker_wal::{
     BoxFuture as WalBoxFuture, SnapshotPolicy, WalEntry, WalError, WalSnapshotRecord, WalStore,
@@ -2026,6 +2026,52 @@ impl TableActor {
                     }
                 }
             }
+            ClientPayload::SetPreAction(cmd) => {
+                let pre_action = match cmd.kind {
+                    PreActionKind::PreActionNone => PreAction::None,
+                    PreActionKind::PreActionCheckOrFold => PreAction::CheckOrFold,
+                    PreActionKind::PreActionCheck => PreAction::Check,
+                    PreActionKind::PreActionCall => PreAction::Call {
+                        expected_bet: cmd.expected_bet,
+                    },
+                    PreActionKind::PreActionCallAny => PreAction::CallAny,
+                    PreActionKind::PreActionFold => PreAction::Fold,
+                };
+                let current_hand = self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0);
+                if (pre_action != PreAction::None
+                    && (current_hand == 0 || cmd.hand_id != current_hand))
+                    || (pre_action == PreAction::None
+                        && cmd.hand_id != 0
+                        && current_hand != 0
+                        && cmd.hand_id != current_hand)
+                {
+                    let snap = self.build_snapshot_envelope(Some(user_id), t_ms);
+                    if let Some(client) = self.clients.get(&conn_id) {
+                        client.outbound.push_envelope(&snap);
+                    }
+                    return;
+                }
+                if self
+                    .apply_and_broadcast(
+                        EngineCommand::SetPreAction {
+                            player_id: user_id,
+                            pre_action,
+                            now_ms: t_ms,
+                        },
+                        t_ms,
+                    )
+                    .await
+                    .is_ok()
+                    && pre_action != PreAction::None
+                {
+                    self.record_human_activity(t_ms);
+                    self.hand_had_human_action = true;
+                }
+                let snap = self.build_snapshot_envelope(Some(user_id), t_ms);
+                if let Some(client) = self.clients.get(&conn_id) {
+                    client.outbound.push_envelope(&snap);
+                }
+            }
         }
     }
 
@@ -2591,6 +2637,17 @@ impl TableActor {
         if is_explicit_sit_out {
             self.record_human_activity(timestamp_ms);
         }
+        let timed_out_sitout_seats: Vec<u8> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                EngineEvent::SitOutChanged {
+                    seat,
+                    sitting_out: true,
+                    ..
+                } => Some(*seat),
+                _ => None,
+            })
+            .collect();
 
         if let Some(runout) = self.try_build_pending_runout(
             &events,
@@ -2641,7 +2698,7 @@ impl TableActor {
                     if !*is_auto {
                         self.hand_had_human_action = true;
                         self.record_human_activity(timestamp_ms);
-                    } else {
+                    } else if timed_out_sitout_seats.contains(seat) {
                         self.notify_timeout_sitout_if_applicable(*seat, timestamp_ms);
                     }
                     let delta = TableDelta {
@@ -2659,7 +2716,8 @@ impl TableActor {
                     };
                     self.push_and_broadcast_delta(delta, HashMap::new(), timestamp_ms);
                 } else {
-                    self.process_engine_event(ev, timestamp_ms).await;
+                    self.process_engine_event(ev, &timed_out_sitout_seats, timestamp_ms)
+                        .await;
                 }
             }
             self.pending_runout = Some(runout);
@@ -2669,7 +2727,8 @@ impl TableActor {
         }
 
         for ev in &events {
-            self.process_engine_event(ev, timestamp_ms).await;
+            self.process_engine_event(ev, &timed_out_sitout_seats, timestamp_ms)
+                .await;
         }
         let needs_snapshot = events.iter().any(|ev| {
             matches!(
@@ -2686,6 +2745,7 @@ impl TableActor {
                     | EngineEvent::DisconnectGraceCancelled { .. }
                     | EngineEvent::TimebankActivated { .. }
                     | EngineEvent::StandUpDeferred { .. }
+                    | EngineEvent::PreActionCleared { .. }
             )
         });
         if needs_snapshot {
@@ -2767,7 +2827,12 @@ impl TableActor {
         }
     }
 
-    async fn process_engine_event(&mut self, ev: &EngineEvent, t_ms: u64) {
+    async fn process_engine_event(
+        &mut self,
+        ev: &EngineEvent,
+        timed_out_sitout_seats: &[u8],
+        t_ms: u64,
+    ) {
         let state = self.wal.state();
         let hand_id = state
             .hand
@@ -2972,7 +3037,7 @@ impl TableActor {
                 if !*is_auto {
                     self.hand_had_human_action = true;
                     self.record_human_activity(t_ms);
-                } else {
+                } else if timed_out_sitout_seats.contains(seat) {
                     self.notify_timeout_sitout_if_applicable(*seat, t_ms);
                 }
                 let delta = TableDelta {
@@ -3447,6 +3512,27 @@ impl TableActor {
                 .collect()
         };
 
+        let (viewer_pre_action, viewer_pre_action_amount) = pv
+            .seats
+            .iter()
+            .flatten()
+            .find(|s| Some(s.player_id) == viewer)
+            .and_then(|s| {
+                if clear_finished_hand {
+                    None
+                } else {
+                    s.pre_action
+                }
+            })
+            .map_or((PreActionKind::PreActionNone, 0), |pa| match pa {
+                PreAction::None => (PreActionKind::PreActionNone, 0),
+                PreAction::CheckOrFold => (PreActionKind::PreActionCheckOrFold, 0),
+                PreAction::Check => (PreActionKind::PreActionCheck, 0),
+                PreAction::Call { expected_bet } => (PreActionKind::PreActionCall, expected_bet),
+                PreAction::CallAny => (PreActionKind::PreActionCallAny, 0),
+                PreAction::Fold => (PreActionKind::PreActionFold, 0),
+            });
+
         let snap = TableSnapshot {
             table_id: self.metadata.table_id.0.to_string(),
             table_name: self.metadata.table_name.clone(),
@@ -3514,6 +3600,8 @@ impl TableActor {
             require_buyin_approval: pv.config.require_buyin_approval,
             pending_buyin_request_count: self.pending_chip_requests.len() as u32,
             timebank_chip_ms: pv.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
+            viewer_pre_action,
+            viewer_pre_action_amount,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -4149,6 +4237,8 @@ impl TableActor {
             require_buyin_approval: state.config.require_buyin_approval,
             pending_buyin_request_count: self.pending_chip_requests.len() as u32,
             timebank_chip_ms: state.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
+            viewer_pre_action: PreActionKind::PreActionNone,
+            viewer_pre_action_amount: 0,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -4239,7 +4329,7 @@ impl TableActor {
     async fn finalize_pending_runout(&mut self, runout: PendingAllInRunout, cur_ms: u64) {
         self.pending_runout = None;
         for ev in &runout.post_events {
-            self.process_engine_event(ev, cur_ms).await;
+            self.process_engine_event(ev, &[], cur_ms).await;
         }
         self.broadcast_snapshots_to_all(cur_ms);
 

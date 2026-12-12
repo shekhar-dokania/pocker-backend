@@ -744,6 +744,7 @@ fn write_pre_action(buf: &mut Vec<u8>, pa: &PreAction) {
             write_u64(buf, *expected_bet);
         }
         PreAction::Fold => write_u8(buf, 4),
+        PreAction::CallAny => write_u8(buf, 5),
     }
 }
 
@@ -756,6 +757,7 @@ fn read_pre_action(cur: &mut Cursor<'_>) -> Result<PreAction, WalError> {
             expected_bet: cur.read_u64()?,
         }),
         4 => Ok(PreAction::Fold),
+        5 => Ok(PreAction::CallAny),
         other => Err(WalError::CorruptedPayload(format!(
             "invalid PreAction tag {other}"
         ))),

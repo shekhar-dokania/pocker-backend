@@ -1565,7 +1565,7 @@ async fn close_club_ledger_cycle_handler(
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| format!("Club #{club_id}"));
+                .unwrap_or_else(|| "Your Club".to_string());
             let members = pg_club
                 .list_active_member_ids(AuthClubId(club_id))
                 .await
@@ -3108,7 +3108,7 @@ async fn approve_club_request_handler(
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| format!("Club #{club_id}"));
+                .unwrap_or_else(|| "Your Club".to_string());
             hub.notify_users(
                 vec![target_user_id],
                 "CLUB_JOIN_DECISION",
@@ -3158,7 +3158,7 @@ async fn reject_club_request_handler(
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| format!("Club #{club_id}"));
+                .unwrap_or_else(|| "Your Club".to_string());
             hub.notify_users(
                 vec![target_user_id],
                 "CLUB_JOIN_DECISION",
@@ -3207,7 +3207,7 @@ async fn remove_club_member_handler(
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| format!("Club #{club_id}"));
+                .unwrap_or_else(|| "Your Club".to_string());
             hub.notify_users(
                 vec![target_user_id],
                 "CLUB_MEMBER_REMOVED",
@@ -3252,7 +3252,7 @@ async fn appoint_club_manager_handler(
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| format!("Club #{club_id}"));
+                .unwrap_or_else(|| "Your Club".to_string());
             hub.notify_users(
                 vec![target_user_id],
                 "CLUB_ROLE_CHANGED",
@@ -3297,7 +3297,7 @@ async fn revoke_club_manager_handler(
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| format!("Club #{club_id}"));
+                .unwrap_or_else(|| "Your Club".to_string());
             hub.notify_users(
                 vec![target_user_id],
                 "CLUB_ROLE_CHANGED",
@@ -3495,7 +3495,7 @@ async fn launch_club_table_handler(
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| format!("Club #{launched_club_id}"));
+                .unwrap_or_else(|| "Your Club".to_string());
             let members = pg_club_bg
                 .list_active_member_ids(AuthClubId(launched_club_id))
                 .await
@@ -3739,6 +3739,64 @@ async fn terminate_table_handler(
     }
 }
 
+async fn resolve_club_name(
+    state: &ApiState,
+    club_id: Option<ClubId>,
+    cache: &mut HashMap<u64, Option<String>>,
+) -> Option<String> {
+    let cid = club_id?;
+    if let Some(cached) = cache.get(&cid.0) {
+        return cached.clone();
+    }
+    let resolved = if let Some(pg_club) = &state.pg_club {
+        pg_club
+            .get_club_name(AuthClubId(cid.0))
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    cache.insert(cid.0, resolved.clone());
+    resolved
+}
+
+async fn resolve_table_name_for_billing(
+    state: &ApiState,
+    table_id_str: Option<&str>,
+    cache: &mut HashMap<u64, Option<String>>,
+) -> Option<String> {
+    let tid_num = table_id_str?.trim().parse::<u64>().ok()?;
+    if let Some(cached) = cache.get(&tid_num) {
+        return cached.clone();
+    }
+    let tid = poker_core::TableId(tid_num);
+    let mut resolved = state
+        .handle
+        .table_metadata(tid)
+        .map(|m| m.table_name)
+        .or_else(|| {
+            state
+                .handle
+                .get_terminated_table_in_memory(tid)
+                .map(|r| r.meta.table_name)
+        });
+    if resolved.is_none() {
+        if let Some(pg_tables) = &state.pg_tables {
+            if let Ok(Some(rec)) = pg_tables.get_table_record(tid).await {
+                resolved = Some(rec.table_name);
+            }
+        }
+    }
+    let clean = resolved
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    cache.insert(tid_num, clean.clone());
+    clean
+}
+
 async fn list_terminated_tables_handler(
     headers: HeaderMap,
     State(state): State<ApiState>,
@@ -3746,6 +3804,7 @@ async fn list_terminated_tables_handler(
     let claims = authenticate_bearer(&headers, &state).await?;
     let mut rows = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
+    let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
 
     if let Some(pg_tables) = &state.pg_tables {
         if let Ok(records) = pg_tables.list_terminated_tables(50).await {
@@ -3770,10 +3829,12 @@ async fn list_terminated_tables_handler(
                     continue;
                 }
                 seen_ids.insert(rec.table_id.0);
+                let club_name = resolve_club_name(&state, rec.club_id, &mut club_names).await;
                 rows.push(serde_json::json!({
                     "table_id": rec.table_id.0,
                     "table_name": rec.table_name,
                     "club_id": rec.club_id.map(|c| c.0),
+                    "club_name": club_name,
                     "room_code": rec.room_code,
                     "variant": format_variant_wire(rec.config.variant),
                     "small_blind": rec.config.small_blind,
@@ -3807,10 +3868,12 @@ async fn list_terminated_tables_handler(
         if !allowed {
             continue;
         }
+        let club_name = resolve_club_name(&state, rec.meta.club_id, &mut club_names).await;
         rows.push(serde_json::json!({
             "table_id": rec.meta.table_id.0,
             "table_name": rec.meta.table_name,
             "club_id": rec.meta.club_id.map(|c| c.0),
+            "club_name": club_name,
             "room_code": rec.meta.room_code,
             "variant": format_variant_wire(rec.config.variant),
             "small_blind": rec.config.small_blind,
@@ -3876,7 +3939,7 @@ fn aggregate_table_ledger_rows(
         .map(|r| {
             serde_json::json!({
                 "user_id": r.user_id,
-                "display_name": if r.display_name.is_empty() { format!("Player #{}", r.user_id) } else { r.display_name },
+                "display_name": if r.display_name.is_empty() { "Player".to_string() } else { r.display_name },
                 "chips_in": r.chips_in,
                 "chips_out": r.chips_out,
                 "net_delta": r.net_delta,
@@ -3943,10 +4006,13 @@ async fn get_table_ledger_handler(
         } else {
             "Running"
         };
+        let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
+        let club_name = resolve_club_name(&state, meta.club_id, &mut club_names).await;
         return Ok(Json(serde_json::json!({
             "table_id": tid.0,
             "table_name": meta.table_name,
             "club_id": meta.club_id.map(|c| c.0),
+            "club_name": club_name,
             "room_code": meta.room_code,
             "status": status,
             "variant": format_variant_wire(view.config.variant),
@@ -3999,10 +4065,13 @@ async fn get_table_ledger_handler(
             let total_buy_in: u64 = entries.iter().map(|e| e.chips_in).sum();
             let total_chips_out: u64 = entries.iter().map(|e| e.chips_out).sum();
             let rows = aggregate_table_ledger_rows(&entries);
+            let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
+            let club_name = resolve_club_name(&state, rec.club_id, &mut club_names).await;
             return Ok(Json(serde_json::json!({
                 "table_id": rec.table_id.0,
                 "table_name": rec.table_name,
                 "club_id": rec.club_id.map(|c| c.0),
+                "club_name": club_name,
                 "room_code": rec.room_code,
                 "status": "Terminated",
                 "variant": format_variant_wire(rec.config.variant),
@@ -4031,10 +4100,13 @@ async fn get_table_ledger_handler(
         let total_buy_in: u64 = rec.sessions.iter().map(|e| e.chips_in).sum();
         let total_chips_out: u64 = rec.sessions.iter().map(|e| e.chips_out).sum();
         let rows = aggregate_table_ledger_rows(&rec.sessions);
+        let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
+        let club_name = resolve_club_name(&state, rec.meta.club_id, &mut club_names).await;
         return Ok(Json(serde_json::json!({
             "table_id": rec.meta.table_id.0,
             "table_name": rec.meta.table_name,
             "club_id": rec.meta.club_id.map(|c| c.0),
+            "club_name": club_name,
             "room_code": rec.meta.room_code,
             "status": "Terminated",
             "variant": format_variant_wire(rec.config.variant),
@@ -4064,6 +4136,7 @@ async fn list_active_tables_handler(
     let claims = authenticate_bearer(&headers, &state).await?;
     let metas = state.handle.list_active_tables();
     let mut rows = Vec::with_capacity(metas.len());
+    let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
     for m in metas {
         if let Some(cid) = m.club_id {
             if state
@@ -4104,10 +4177,12 @@ async fn list_active_tables_handler(
                 }
             }
             let can_terminate = can_terminate_table(&state, &m, claims.sub).await;
+            let club_name = resolve_club_name(&state, m.club_id, &mut club_names).await;
             rows.push(serde_json::json!({
                 "table_id": m.table_id.0,
                 "room_code": m.room_code,
                 "club_id": m.club_id.map(|c| c.0),
+                "club_name": club_name,
                 "table_name": m.table_name,
                 "variant": format_variant_wire(view.config.variant),
                 "is_roe": view.config.variant.is_roe(),
@@ -5482,21 +5557,22 @@ async fn get_billing_history_handler(
         })
         .await?;
 
-    let entries: Vec<serde_json::Value> = page
-        .entries
-        .into_iter()
-        .map(|e| {
-            serde_json::json!({
-                "entry_id": e.entry_id,
-                "delta_centi_credits": e.delta_centi,
-                "balance_after_centi_credits": e.balance_after_centi,
-                "kind": e.kind.as_str(),
-                "reason": e.reason,
-                "table_id": e.table_id,
-                "created_at_secs": e.created_at_secs,
-            })
-        })
-        .collect();
+    let mut table_names: HashMap<u64, Option<String>> = HashMap::new();
+    let mut entries = Vec::with_capacity(page.entries.len());
+    for e in page.entries {
+        let table_name =
+            resolve_table_name_for_billing(&state, e.table_id.as_deref(), &mut table_names).await;
+        entries.push(serde_json::json!({
+            "entry_id": e.entry_id,
+            "delta_centi_credits": e.delta_centi,
+            "balance_after_centi_credits": e.balance_after_centi,
+            "kind": e.kind.as_str(),
+            "reason": e.reason,
+            "table_id": e.table_id,
+            "table_name": table_name,
+            "created_at_secs": e.created_at_secs,
+        }));
+    }
 
     Ok(Json(serde_json::json!({
         "owner_id": claims.sub.0,

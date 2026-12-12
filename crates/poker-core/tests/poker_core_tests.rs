@@ -2882,3 +2882,723 @@ fn resume_inactive_table_clears_felt_while_mid_hand_resume_preserves_hand() {
     assert!(state.hand.is_some());
     assert_eq!(state.phase, TablePhase::Betting);
 }
+
+#[test]
+fn pre_action_call_any_checks_when_uncontested_and_calls_through_raises() {
+    let mut state = TableState::new(TableId(960), None, base_config(Variant::Nlh)).unwrap();
+    seat_players(&mut state, 3, 1_000);
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(960),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Seat 0 (BTN) acts first preflop; Seat 1 (SB) and Seat 2 (BB) wait.
+    let (p0, tok0, seat0) = acting_info(&state);
+    assert_eq!(seat0, 0);
+
+    // Seat 2 (BB) queues CallAny.
+    let bb_uid = UserId(3);
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: bb_uid,
+            pre_action: PreAction::CallAny,
+            now_ms: 1_050,
+        },
+    )
+    .unwrap();
+
+    // Owner sees CallAny; other players & spectators see None.
+    assert_no_hole_card_leaks(&state);
+    assert_eq!(
+        project_view(&state, Some(bb_uid)).seats[2]
+            .as_ref()
+            .unwrap()
+            .pre_action,
+        Some(PreAction::CallAny)
+    );
+    assert_eq!(
+        project_view(&state, Some(UserId(1))).seats[2]
+            .as_ref()
+            .unwrap()
+            .pre_action,
+        None
+    );
+
+    // Seat 0 raises to 80 -> CallAny must NOT auto-clear!
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: tok0,
+            action: BetAction::RaiseTo(80),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    assert!(!evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::PreActionCleared {
+            player_id,
+            ..
+        } if *player_id == bb_uid
+    )));
+    assert_eq!(
+        state.seats[2].as_ref().unwrap().pre_action,
+        Some(PreAction::CallAny)
+    );
+
+    // Seat 1 raises again to 160 -> CallAny STILL stays queued and executes BetAction::Call when Seat 1 completes.
+    let (p1, tok1, seat1) = acting_info(&state);
+    assert_eq!(seat1, 1);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: tok1,
+            action: BetAction::RaiseTo(160),
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 2,
+            action: BetAction::Call,
+            chips_committed: 140,
+            is_auto: true,
+            ..
+        }
+    )));
+    // Executed CallAny never sets sitting_out!
+    assert!(!state.seats[2].as_ref().unwrap().sitting_out);
+    assert_eq!(state.seats[2].as_ref().unwrap().pre_action, None);
+
+    // Seat 0 calls 160 -> Flop dealt, Seat 1 acts first.
+    let (p0, tok0, seat0) = acting_info(&state);
+    assert_eq!(seat0, 0);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: tok0,
+            action: BetAction::Call,
+            now_ms: 1_300,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+
+    // On Flop (to_call == 0), BB queues CallAny; SB checks -> BB auto-checks via CallAny!
+    let (p1, tok1, seat1) = acting_info(&state);
+    assert_eq!(seat1, 1);
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: bb_uid,
+            pre_action: PreAction::CallAny,
+            now_ms: 1_350,
+        },
+    )
+    .unwrap();
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: tok1,
+            action: BetAction::Check,
+            now_ms: 1_400,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 2,
+            action: BetAction::Check,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert!(!state.seats[2].as_ref().unwrap().sitting_out);
+}
+
+#[test]
+fn pre_action_validation_and_clear_semantics() {
+    let mut state = TableState::new(TableId(961), None, base_config(Variant::Nlh)).unwrap();
+    seat_players(&mut state, 3, 1_000);
+
+    // WaitingForHand: non-None rejected with NoActiveHand, PreAction::None allowed when seated.
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::SetPreAction {
+                player_id: UserId(1),
+                pre_action: PreAction::CheckOrFold,
+                now_ms: 900,
+            }
+        ),
+        Err(EngineError::NoActiveHand)
+    ));
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: UserId(1),
+            pre_action: PreAction::None,
+            now_ms: 901,
+        },
+    )
+    .unwrap();
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(961),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Seat 0 is acting preflop: cannot set non-None pre-action on own turn, but None succeeds.
+    let (p0, tok0, seat0) = acting_info(&state);
+    assert_eq!(seat0, 0);
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::SetPreAction {
+                player_id: p0,
+                pre_action: PreAction::Fold,
+                now_ms: 1_010,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: p0,
+            pre_action: PreAction::None,
+            now_ms: 1_011,
+        },
+    )
+    .unwrap();
+
+    // Seat 1 (SB, street_bet=10, current_bet=20) cannot pre-Check (facing a bet) or Call with stale expected_bet < 20.
+    let sb_uid = UserId(2);
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::SetPreAction {
+                player_id: sb_uid,
+                pre_action: PreAction::Check,
+                now_ms: 1_020,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::SetPreAction {
+                player_id: sb_uid,
+                pre_action: PreAction::Call { expected_bet: 10 },
+                now_ms: 1_021,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+
+    // Seat 2 (BB, street_bet=20, current_bet=20) cannot pre-Call when to_call == 0.
+    let bb_uid = UserId(3);
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::SetPreAction {
+                player_id: bb_uid,
+                pre_action: PreAction::Call { expected_bet: 20 },
+                now_ms: 1_022,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+
+    // Seat 1 sets Call { expected_bet: 20 } validly; Seat 0 raises to 60 -> Seat 1's Call auto-clears!
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: sb_uid,
+            pre_action: PreAction::Call { expected_bet: 20 },
+            now_ms: 1_030,
+        },
+    )
+    .unwrap();
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: tok0,
+            action: BetAction::RaiseTo(60),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::PreActionCleared {
+            seat: 1,
+            player_id,
+        } if *player_id == sb_uid
+    )));
+    assert_eq!(state.seats[1].as_ref().unwrap().pre_action, None);
+
+    // Seat 1 folds -> folded player cannot set non-None pre-action, while PreAction::None still succeeds.
+    let (p1, tok1, seat1) = acting_info(&state);
+    assert_eq!(seat1, 1);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: tok1,
+            action: BetAction::Fold,
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::SetPreAction {
+                player_id: sb_uid,
+                pre_action: PreAction::CallAny,
+                now_ms: 1_210,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: sb_uid,
+            pre_action: PreAction::None,
+            now_ms: 1_211,
+        },
+    )
+    .unwrap();
+
+    // Seat 2 sets PreAction::Fold? Wait, Seat 2 is currently acting; let Seat 2 fold to reach BetweenHands.
+    let (p2, tok2, seat2) = acting_info(&state);
+    assert_eq!(seat2, 2);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p2,
+            turn_token: tok2,
+            action: BetAction::Fold,
+            now_ms: 1_300,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::SetPreAction {
+                player_id: p0,
+                pre_action: PreAction::CheckOrFold,
+                now_ms: 1_310,
+            }
+        ),
+        Err(EngineError::NoActiveHand)
+    ));
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: p0,
+            pre_action: PreAction::None,
+            now_ms: 1_311,
+        },
+    )
+    .unwrap();
+
+    // During AwaitingRitConsent (hand.is_some(), phase != Betting), non-None returns InvalidAction, None succeeds.
+    let mut rit_cfg = base_config(Variant::Nlh);
+    rit_cfg.allow_run_it_twice = true;
+    let mut rit_state = TableState::new(TableId(963), None, rit_cfg).unwrap();
+    seat_players(&mut rit_state, 2, 1_000);
+    apply(
+        &mut rit_state,
+        EngineCommand::StartHand {
+            rng_seed: seed(963),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    let (a0, tok0, _) = acting_info(&rit_state);
+    apply(
+        &mut rit_state,
+        EngineCommand::PlayerAction {
+            player_id: a0,
+            turn_token: tok0,
+            action: BetAction::RaiseTo(1_000),
+            now_ms: 2_100,
+        },
+    )
+    .unwrap();
+    let (a1, tok1, _) = acting_info(&rit_state);
+    apply(
+        &mut rit_state,
+        EngineCommand::PlayerAction {
+            player_id: a1,
+            turn_token: tok1,
+            action: BetAction::Call,
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(rit_state.phase, TablePhase::AwaitingRitConsent);
+    assert!(matches!(
+        apply(
+            &mut rit_state,
+            EngineCommand::SetPreAction {
+                player_id: a0,
+                pre_action: PreAction::CheckOrFold,
+                now_ms: 2_210,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+    apply(
+        &mut rit_state,
+        EngineCommand::SetPreAction {
+            player_id: a0,
+            pre_action: PreAction::None,
+            now_ms: 2_211,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn pre_action_fold_and_check_or_fold_never_trigger_sit_out() {
+    let mut state = TableState::new(TableId(962), None, base_config(Variant::Nlh)).unwrap();
+    seat_players(&mut state, 3, 1_000);
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(962),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Seat 1 sets PreAction::Fold; Seat 2 sets PreAction::CheckOrFold.
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: UserId(2),
+            pre_action: PreAction::Fold,
+            now_ms: 1_010,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: UserId(3),
+            pre_action: PreAction::CheckOrFold,
+            now_ms: 1_020,
+        },
+    )
+    .unwrap();
+
+    // Seat 0 raises to 60 -> Seat 1 auto-folds (PreAction::Fold), Seat 2 auto-folds (PreAction::CheckOrFold).
+    let (p0, tok0, seat0) = acting_info(&state);
+    assert_eq!(seat0, 0);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: tok0,
+            action: BetAction::RaiseTo(60),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 1,
+            action: BetAction::Fold,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 2,
+            action: BetAction::Fold,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::SitOutChanged { .. })));
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+    assert!(!state.seats[2].as_ref().unwrap().sitting_out);
+}
+
+#[test]
+fn pre_action_short_stack_all_in_and_disconnect_and_uncontested_clear() {
+    // 1. Short-stack player (stack < to_call) queues Call { expected_bet: current_bet }
+    //    and goes all-in automatically when turn arrives, conserving chips and never sitting out.
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.min_buyin = 20;
+    let mut state = TableState::new(TableId(964), None, cfg).unwrap();
+    for (seat, uid, stack) in [(0u8, 1u64, 1_000), (1, 2, 1_000), (2, 3, 50)] {
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(uid),
+                display_name: format!("P{uid}"),
+                seat,
+                buyin: stack,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    }
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(964),
+            force_bomb_pot: false,
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    // Seat 0 (BTN) raises to 80; Seat 2 (BB) has street_bet=20, remaining stack=30 (to_call=60 > 30).
+    let (p0, t0, s0) = acting_info(&state);
+    assert_eq!(s0, 0);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::RaiseTo(80),
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+
+    // Seat 2 queues Call { expected_bet: 80 } even though stack (30) < to_call (60).
+    apply(
+        &mut state,
+        EngineCommand::SetPreAction {
+            player_id: UserId(3),
+            pre_action: PreAction::Call { expected_bet: 80 },
+            now_ms: 1_250,
+        },
+    )
+    .unwrap();
+
+    // Seat 1 (SB) calls 80 -> Seat 2's turn arrives and auto-calls all-in for 30!
+    let (p1, t1, s1) = acting_info(&state);
+    assert_eq!(s1, 1);
+    let evs = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Call,
+            now_ms: 1_300,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 2,
+            action: BetAction::Call,
+            chips_committed: 30,
+            is_all_in: true,
+            is_auto: true,
+            ..
+        }
+    )));
+    let s2 = state.seats[2].as_ref().unwrap();
+    assert_eq!(s2.stack, 0);
+    assert!(s2.all_in);
+    assert!(!s2.sitting_out);
+    assert_eq!(s2.pre_action, None);
+    assert!(state.is_chip_conserved());
+
+    // 2. Queued CallAny executes immediately even if player disconnects before turn arrives,
+    //    and uncontested finish_betting_round clears leftover pre-actions with PreActionCleared.
+    let mut state2 = TableState::new(TableId(965), None, base_config(Variant::Nlh)).unwrap();
+    seat_players(&mut state2, 3, 1_000);
+    apply(
+        &mut state2,
+        EngineCommand::StartHand {
+            rng_seed: seed(965),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    // Seat 0 acts; Seat 2 queues CallAny, then disconnects before turn arrives.
+    apply(
+        &mut state2,
+        EngineCommand::SetPreAction {
+            player_id: UserId(3),
+            pre_action: PreAction::CallAny,
+            now_ms: 2_050,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state2,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(3),
+            connected: false,
+            now_ms: 2_060,
+        },
+    )
+    .unwrap();
+    let (p0, t0, _) = acting_info(&state2);
+    apply(
+        &mut state2,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::RaiseTo(200),
+            now_ms: 2_100,
+        },
+    )
+    .unwrap();
+    let (p1, t1, _) = acting_info(&state2);
+    let evs = apply(
+        &mut state2,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Call,
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    // Disconnected Seat 2 immediately auto-called via CallAny (and on Flop Seat 1 acts first, so no DisconnectGraceStarted!).
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 2,
+            action: BetAction::Call,
+            chips_committed: 180,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert!(!evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::DisconnectGraceStarted { seat: 2, .. }
+    )));
+    assert!(!state2.seats[2].as_ref().unwrap().sitting_out);
+
+    // On Flop (Seat 1 acts first, checks; Seat 2 reconnects and checks), Seat 0 queues CallAny,
+    // then Seat 2 is kicked -> uncontested win clears Seat 0's pre-action via finish_betting_round!
+    apply(
+        &mut state2,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(3),
+            connected: true,
+            now_ms: 2_250,
+        },
+    )
+    .unwrap();
+    assert_eq!(state2.hand.as_ref().unwrap().street, Street::Flop);
+    let (p1_flop, t1_flop, s1_flop) = acting_info(&state2);
+    assert_eq!(s1_flop, 1);
+    apply(
+        &mut state2,
+        EngineCommand::PlayerAction {
+            player_id: p1_flop,
+            turn_token: t1_flop,
+            action: BetAction::Check,
+            now_ms: 2_255,
+        },
+    )
+    .unwrap();
+    assert_eq!(acting_info(&state2).2, 2);
+    apply(
+        &mut state2,
+        EngineCommand::SetPreAction {
+            player_id: UserId(1),
+            pre_action: PreAction::CallAny,
+            now_ms: 2_260,
+        },
+    )
+    .unwrap();
+    let kick_evs = apply(
+        &mut state2,
+        EngineCommand::ManagerKick {
+            player_id: UserId(3),
+            expected_seat: Some(2),
+            now_ms: 2_300,
+        },
+    )
+    .unwrap();
+    // Seat 1 is still in hand on Flop after Seat 2 is kicked -> Seat 1 acts next? Wait: Seat 1 already checked, Seat 0 is next!
+    // Actually on Flop with Seat 0 still to act, Seat 0's CallAny executes Check when Seat 2 is kicked, finishing Flop -> Turn!
+    assert!(kick_evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::ActionApplied {
+            seat: 0,
+            action: BetAction::Check,
+            is_auto: true,
+            ..
+        }
+    )));
+    assert_eq!(state2.hand.as_ref().unwrap().street, Street::Turn);
+    assert_eq!(state2.seats[0].as_ref().unwrap().pre_action, None);
+
+    // Now on Turn, Seat 0 queues CallAny while Seat 1 acts, then Seat 1 is kicked -> uncontested win clears Seat 0's pre-action via finish_betting_round!
+    assert_eq!(acting_info(&state2).2, 1);
+    apply(
+        &mut state2,
+        EngineCommand::SetPreAction {
+            player_id: UserId(1),
+            pre_action: PreAction::CallAny,
+            now_ms: 2_310,
+        },
+    )
+    .unwrap();
+    let kick_evs2 = apply(
+        &mut state2,
+        EngineCommand::ManagerKick {
+            player_id: UserId(2),
+            expected_seat: Some(1),
+            now_ms: 2_320,
+        },
+    )
+    .unwrap();
+    assert!(kick_evs2.iter().any(|e| matches!(
+        e,
+        EngineEvent::PreActionCleared {
+            seat: 0,
+            player_id,
+        } if *player_id == UserId(1)
+    )));
+    assert_eq!(state2.seats[0].as_ref().unwrap().pre_action, None);
+    assert!(state2.is_chip_conserved());
+}
