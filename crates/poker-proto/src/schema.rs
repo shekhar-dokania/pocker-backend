@@ -1340,6 +1340,8 @@ pub struct TableSnapshot {
     pub allow_mississippi_straddle: bool,
     /// Whether the viewing player currently has auto-straddle opted in.
     pub viewer_straddle_opt_in: bool,
+    /// `true` while an all-in runout is being staged street by street.
+    pub is_all_in_runout: bool,
 }
 
 impl ProtoMessage for TableSnapshot {
@@ -1377,6 +1379,7 @@ impl ProtoMessage for TableSnapshot {
         encode_bool_field(buf, 27, self.allow_utg_straddle);
         encode_bool_field(buf, 28, self.allow_mississippi_straddle);
         encode_bool_field(buf, 29, self.viewer_straddle_opt_in);
+        encode_bool_field(buf, 30, self.is_all_in_runout);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1525,6 +1528,11 @@ impl ProtoMessage for TableSnapshot {
                 self.viewer_straddle_opt_in = r.read_bool()?;
                 Ok(true)
             }
+            30 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.is_all_in_runout = r.read_bool()?;
+                Ok(true)
+            }
             _ => Ok(false),
         })
     }
@@ -1588,6 +1596,8 @@ pub struct SeatView {
     pub is_straddling: bool,
     /// Optional preset avatar identifier (e.g. "shark"). Empty falls back to initials.
     pub avatar_id: String,
+    /// Live win-equity in basis points (`0..=10_000`) during an all-in runout.
+    pub equity_bps: Option<u32>,
 }
 
 impl ProtoMessage for SeatView {
@@ -1604,6 +1614,7 @@ impl ProtoMessage for SeatView {
         encode_u32_field(buf, 10, self.timebank_remaining_ms);
         encode_bool_field(buf, 11, self.is_straddling);
         encode_string_field(buf, 12, &self.avatar_id);
+        encode_opt_u32_field(buf, 13, self.equity_bps);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1664,6 +1675,11 @@ impl ProtoMessage for SeatView {
             12 => {
                 expect_wire_type(wt, WireType::LengthDelimited)?;
                 self.avatar_id = r.read_string()?;
+                Ok(true)
+            }
+            13 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.equity_bps = Some(r.read_u32()?);
                 Ok(true)
             }
             _ => Ok(false),

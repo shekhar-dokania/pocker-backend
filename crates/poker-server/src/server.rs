@@ -1062,7 +1062,7 @@ impl ServerHandle {
         handle.project_view(viewer).map_err(ServerError::Engine)
     }
 
-    /// Fetch a strictly redacted [`PlayerView`] asynchronously from inside Tokio handlers.
+    /// Async version of [`ServerState::project_table_view`].
     pub async fn project_table_view_async(
         &self,
         table_id: TableId,
@@ -1073,6 +1073,17 @@ impl ServerHandle {
             .project_view_async(viewer)
             .await
             .map_err(ServerError::Engine)
+    }
+
+    /// Override per-step all-in runout pacing in milliseconds for tests (`Some(0)` disables staging).
+    pub fn set_table_all_in_runout_step_ms(
+        &self,
+        table_id: TableId,
+        step_ms: Option<u64>,
+    ) -> Result<(), ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle.set_all_in_runout_step_ms(step_ms);
+        Ok(())
     }
 
     /// Trigger a deterministic 15-minute billing tick on `table_id`.

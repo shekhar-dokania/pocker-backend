@@ -235,6 +235,7 @@ message TableSnapshot {
   bool allow_utg_straddle = 27;
   bool allow_mississippi_straddle = 28;
   bool viewer_straddle_opt_in = 29;
+  bool is_all_in_runout = 30;
 }
 
 // Pot and eligible seat list.
@@ -257,6 +258,7 @@ message SeatView {
   uint32 timebank_remaining_ms = 10;
   bool is_straddling = 11;
   string avatar_id = 12;
+  optional uint32 equity_bps = 13;
 }
 
 // Incremental redacted table state update for low-bandwidth delta sync.

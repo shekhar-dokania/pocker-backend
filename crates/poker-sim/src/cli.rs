@@ -427,6 +427,7 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
                 timebank_remaining_ms: s.timebank_ms as u32,
                 is_straddling: false,
                 avatar_id: String::new(),
+                equity_bps: None,
             }
         })
         .collect();
@@ -468,6 +469,7 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         allow_utg_straddle: state.config.allow_utg_straddle,
         allow_mississippi_straddle: state.config.allow_mississippi_straddle,
         viewer_straddle_opt_in: false,
+        is_all_in_runout: false,
     }
 }
 

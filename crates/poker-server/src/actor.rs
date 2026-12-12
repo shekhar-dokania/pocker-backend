@@ -17,8 +17,9 @@ use poker_clubs::{ClubPort, FloorPermission};
 use poker_core::{
     project_view, BetAction, ClubId, EngineCommand, EngineEvent, GrantId, PlayerView,
     ProjectedHoleCards, ShowMask as CoreShowMask, Street as CoreStreet, TableConfig, TableId,
-    TablePhase, TableState, UserId, Variant,
+    TablePhase, TableState, TimelineEventKind, UserId, Variant,
 };
+use poker_eval::{compute_all_in_equity_bps, Card, EquityVariant};
 use poker_history::HistorySink;
 use poker_ledger::{LedgerPort, PlayerSessionClose, SessionId, TransferId};
 use poker_proto::{
@@ -285,6 +286,11 @@ pub enum ActorInput {
     },
     /// Broadcast fresh redacted snapshots to all connected clients (e.g. after avatar update).
     RefreshSnapshots,
+    /// Override per-step all-in runout pacing in milliseconds (`Some(0)` disables staging).
+    SetAllInRunoutStepMs {
+        /// Optional step delay in milliseconds (`None` restores adaptive defaults).
+        step_ms: Option<u64>,
+    },
     /// Simulate an abrupt worker crash (`SIGKILL`) without clean shutdown.
     CrashImmediately,
     /// Graceful shutdown (optional completion ack after flushing WAL/sockets).
@@ -412,6 +418,13 @@ impl TableActorHandle {
             .map_err(|_| "table actor dropped terminate reply".to_owned())
     }
 
+    /// Override per-step all-in runout pacing for this actor (`Some(0)` disables staging).
+    pub fn set_all_in_runout_step_ms(&self, step_ms: Option<u64>) {
+        let _ = self
+            .tx
+            .send(ActorInput::SetAllInRunoutStepMs { step_ms });
+    }
+
     /// Crash the actor loop immediately (simulating worker `SIGKILL`).
     pub fn crash(&self) {
         self.alive.store(false, Ordering::SeqCst);
@@ -519,6 +532,7 @@ fn spawn_actor_loop(
                         }
                         Some(ActorInput::FlushAndShutdown { reply }) => {
                             alive_clone.store(false, Ordering::SeqCst);
+                            actor.flush_pending_runout_now(now_ms()).await;
                             let _ = actor.wal.save_snapshot(now_ms(), None).await;
                             for c in actor.clients.values() {
                                 c.outbound.close();
@@ -532,7 +546,7 @@ fn spawn_actor_loop(
                         }) => {
                             let cur_ms = now_ms();
                             actor.on_terminated_hook = Some(on_finalized);
-                            if actor.wal.state().hand.is_none() {
+                            if actor.wal.state().hand.is_none() && actor.pending_runout.is_none() {
                                 actor.finalize_and_close_clients(cur_ms).await;
                                 alive_clone.store(false, Ordering::SeqCst);
                                 let _ = reply.send(TerminateTableOutcome::TerminatedNow);
@@ -609,6 +623,57 @@ struct TableActor {
     pending_terminate: bool,
     terminate_deadline_ms: Option<u64>,
     on_terminated_hook: Option<TableFinalizedHook>,
+    /// Staged all-in runout ("sweat mode") awaiting street-by-street reveal ticks.
+    pending_runout: Option<PendingAllInRunout>,
+    /// Optional fixed step delay override (`Some(0)` disables all-in runout staging).
+    all_in_runout_step_override_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct StagedRunoutSeat {
+    seat: u8,
+    user_id: UserId,
+    display_name: String,
+    pre_payout_stack: u64,
+    status: SeatStatus,
+    hole_cards: Vec<Card>,
+    hole_card_count: u32,
+    timebank_ms: u64,
+    is_straddling: bool,
+    is_contender: bool,
+}
+
+#[derive(Clone, Debug)]
+enum RunoutStage {
+    DealStreet {
+        street: CoreStreet,
+        board_a_cards: Vec<Card>,
+        board_b_cards: Vec<Card>,
+        init_rit_board_b: bool,
+        is_rit_second_board: bool,
+        delay_after_ms: u64,
+    },
+    Finalize,
+}
+
+#[derive(Clone, Debug)]
+struct PendingAllInRunout {
+    hand_id: u64,
+    variant: Variant,
+    dealer_seat: u8,
+    is_bomb_pot: bool,
+    is_run_it_twice: bool,
+    is_double_board: bool,
+    rit_prefix: Vec<Card>,
+    current_board_a: Vec<Card>,
+    current_board_b: Vec<Card>,
+    current_street: CoreStreet,
+    pots: Vec<PotView>,
+    seats: Vec<StagedRunoutSeat>,
+    equities_bps: HashMap<u8, u32>,
+    stages: VecDeque<RunoutStage>,
+    post_events: Vec<EngineEvent>,
+    next_step_at_ms: u64,
 }
 
 const AUTO_DEAL_DELAY_MS: u64 = 5_000;
@@ -620,6 +685,33 @@ const TERMINATE_POST_HAND_DELAY_MS: u64 = 2_500;
 pub const INACTIVITY_PAUSE_REASON: &str = "Paused due to player inactivity";
 const DEFAULT_INACTIVITY_PAUSE_SECS: u64 = 300;
 const MAX_CONSECUTIVE_AFK_HANDS: u32 = 2;
+
+fn configured_all_in_step_override_ms() -> Option<u64> {
+    std::env::var("POKER_ALLIN_RUNOUT_STEP_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn default_stage_delay_ms(
+    is_rit_second_board: bool,
+    next_street: Option<CoreStreet>,
+    override_ms: Option<u64>,
+) -> u64 {
+    if let Some(ms) = override_ms {
+        return ms;
+    }
+    match (is_rit_second_board, next_street) {
+        (_, None) => 1_200, // River settled -> brief dramatic pause before pot sweep
+        (false, Some(CoreStreet::Flop)) => 1_600,
+        (false, Some(CoreStreet::Turn)) => 1_900,
+        (false, Some(CoreStreet::River)) => 2_400,
+        (false, Some(CoreStreet::Preflop)) => 1_500,
+        (true, Some(CoreStreet::Flop)) => 1_500,
+        (true, Some(CoreStreet::Turn)) => 1_500,
+        (true, Some(CoreStreet::River)) => 2_000,
+        (true, Some(CoreStreet::Preflop)) => 1_500,
+    }
+}
 
 fn configured_inactivity_pause_ms() -> u64 {
     std::env::var("POKER_INACTIVITY_PAUSE_SECS")
@@ -700,6 +792,8 @@ impl TableActor {
             pending_terminate: false,
             terminate_deadline_ms: None,
             on_terminated_hook: None,
+            pending_runout: None,
+            all_in_runout_step_override_ms: configured_all_in_step_override_ms(),
         }
     }
 
@@ -767,6 +861,7 @@ impl TableActor {
     fn should_finalize_termination(&self, cur_ms: u64) -> bool {
         self.pending_terminate
             && self.wal.state().hand.is_none()
+            && self.pending_runout.is_none()
             && self.terminate_deadline_ms.is_some_and(|dl| cur_ms >= dl)
     }
 
@@ -885,6 +980,10 @@ impl TableActor {
                     ));
                     return;
                 }
+                if self.pending_runout.is_some() && matches!(cmd, EngineCommand::StartHand { .. }) {
+                    let _ = reply.send(Err("all-in runout in progress".to_owned()));
+                    return;
+                }
                 let res = self.apply_and_broadcast(cmd, timestamp_ms).await;
                 let _ = reply.send(res);
             }
@@ -907,6 +1006,9 @@ impl TableActor {
             }
             ActorInput::RefreshSnapshots => {
                 self.broadcast_snapshots_to_all(now_ms());
+            }
+            ActorInput::SetAllInRunoutStepMs { step_ms } => {
+                self.all_in_runout_step_override_ms = step_ms;
             }
             ActorInput::RequestTerminate { .. }
             | ActorInput::CrashImmediately
@@ -1226,6 +1328,9 @@ impl TableActor {
                     .await;
             }
             ClientPayload::ShowCards(sc) => {
+                if self.pending_runout.is_some() {
+                    return;
+                }
                 let mask = match sc.mask {
                     ProtoShowMask::Muck => CoreShowMask::None,
                     ProtoShowMask::First => CoreShowMask::First,
@@ -1261,6 +1366,9 @@ impl TableActor {
                 }
             }
             ClientPayload::RabbitHunt(_) => {
+                if self.pending_runout.is_some() {
+                    return;
+                }
                 if let Err(err) = self
                     .apply_and_broadcast(
                         EngineCommand::RequestRabbitHunt {
@@ -1469,6 +1577,7 @@ impl TableActor {
         match kind {
             FloorControlKind::Pause(p) => {
                 if p.paused {
+                    self.flush_pending_runout_now(t_ms).await;
                     let _ = self
                         .apply_and_broadcast(
                             EngineCommand::PauseTable {
@@ -1668,11 +1777,127 @@ impl TableActor {
         cmd: EngineCommand,
         timestamp_ms: u64,
     ) -> Result<Vec<EngineEvent>, String> {
+        let (pre_board_a_len, pre_board_b_len, pre_street, pre_straddle_seat, non_hand_seats) = {
+            let st = self.wal.state();
+            let ba_len = st.hand.as_ref().map_or(0, |h| h.board_a.len());
+            let bb_len = st
+                .hand
+                .as_ref()
+                .and_then(|h| h.board_b.as_ref())
+                .map_or(0, |b| b.len());
+            let street = st.hand.as_ref().map_or(CoreStreet::Preflop, |h| h.street);
+            let straddle_seat = st.hand.as_ref().and_then(|h| h.straddle.map(|(s, _)| s));
+            let non_hand: Vec<StagedRunoutSeat> = st
+                .seats
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    let s = slot.as_ref()?;
+                    if s.in_hand {
+                        return None;
+                    }
+                    Some(StagedRunoutSeat {
+                        seat: idx as u8,
+                        user_id: s.player_id,
+                        display_name: s.display_name.clone(),
+                        pre_payout_stack: s.stack,
+                        status: if !s.connected {
+                            SeatStatus::Disconnected
+                        } else if s.sitting_out {
+                            SeatStatus::SittingOut
+                        } else {
+                            SeatStatus::Active
+                        },
+                        hole_cards: Vec::new(),
+                        hole_card_count: 0,
+                        timebank_ms: s.timebank_ms,
+                        is_straddling: straddle_seat == Some(idx as u8),
+                        is_contender: false,
+                    })
+                })
+                .collect();
+            (ba_len, bb_len, street, straddle_seat, non_hand)
+        };
+
         let events = self
             .wal
             .apply_command(cmd, timestamp_ms)
             .await
             .map_err(|e| format!("{e}"))?;
+
+        if let Some(runout) = self.try_build_pending_runout(
+            &events,
+            pre_board_a_len,
+            pre_board_b_len,
+            pre_street,
+            pre_straddle_seat,
+            non_hand_seats,
+            timestamp_ms,
+        ) {
+            let pre_events: Vec<EngineEvent> = events
+                .iter()
+                .take_while(|ev| !matches!(ev, EngineEvent::BoardDealt { .. }))
+                .cloned()
+                .collect();
+            let staged_pot_total: u64 = runout.pots.iter().map(|p| p.amount).sum();
+            let stack_by_seat: HashMap<u8, u64> = runout
+                .seats
+                .iter()
+                .map(|s| (s.seat, s.pre_payout_stack))
+                .collect();
+            for ev in &pre_events {
+                if let EngineEvent::ActionApplied {
+                    seat,
+                    action,
+                    chips_committed,
+                    is_all_in,
+                    is_auto,
+                    ..
+                } = ev
+                {
+                    let action_kind = if *is_all_in {
+                        ActionKind::AllIn
+                    } else {
+                        match action {
+                            BetAction::Fold => ActionKind::Fold,
+                            BetAction::Check => ActionKind::Check,
+                            BetAction::Call => ActionKind::Call,
+                            BetAction::Bet(_) => ActionKind::Bet,
+                            BetAction::RaiseTo(_) => ActionKind::RaiseTo,
+                        }
+                    };
+                    let amount = match action {
+                        BetAction::Bet(a) | BetAction::RaiseTo(a) => *a,
+                        _ => *chips_committed,
+                    };
+                    let new_stack = stack_by_seat.get(seat).copied().unwrap_or(0);
+                    if !*is_auto {
+                        self.hand_had_human_action = true;
+                        self.record_human_activity(timestamp_ms);
+                    }
+                    let delta = TableDelta {
+                        hand_id: runout.hand_id,
+                        kind: Some(TableDeltaKind::ActionApplied(ActionApplied {
+                            seat: u32::from(*seat),
+                            action_kind,
+                            amount,
+                            new_stack,
+                            pot_total: staged_pot_total,
+                            next_actor_seat: None,
+                            turn_remaining_ms: 0,
+                            is_auto_action: *is_auto,
+                        })),
+                    };
+                    self.push_and_broadcast_delta(delta, HashMap::new(), timestamp_ms);
+                } else {
+                    self.process_engine_event(ev, timestamp_ms).await;
+                }
+            }
+            self.pending_runout = Some(runout);
+            self.auto_deal_deadline_ms = None;
+            self.broadcast_snapshots_to_all(timestamp_ms);
+            return Ok(events);
+        }
 
         for ev in &events {
             self.process_engine_event(ev, timestamp_ms).await;
@@ -1719,7 +1944,7 @@ impl TableActor {
             self.meter.last_meter_ms = timestamp_ms;
         }
 
-        if self.wal.state().hand.is_none() {
+        if self.wal.state().hand.is_none() && self.pending_runout.is_none() {
             if let Some((reason, zero_balance)) = self.meter.pending_pause_after_hand.take() {
                 self.pause_with_notice(reason, zero_balance, timestamp_ms)
                     .await;
@@ -1730,6 +1955,7 @@ impl TableActor {
     }
 
     async fn pause_with_notice(&mut self, reason: String, zero_balance: bool, t_ms: u64) {
+        self.flush_pending_runout_now(t_ms).await;
         self.auto_deal_deadline_ms = None;
         if zero_balance {
             self.meter.paused_zero_balance = true;
@@ -2285,6 +2511,9 @@ impl TableActor {
     }
 
     fn build_snapshot_envelope(&self, viewer: Option<UserId>, t_ms: u64) -> ServerEnvelope {
+        if let Some(runout) = &self.pending_runout {
+            return self.build_staged_snapshot_envelope(runout, viewer, t_ms);
+        }
         let state = self.wal.state();
         let pv = project_view(state, viewer);
         let clear_finished_hand = (pv.paused || self.pending_terminate) && state.hand.is_none();
@@ -2378,6 +2607,7 @@ impl TableActor {
                     timebank_remaining_ms: s.timebank_ms as u32,
                     is_straddling: straddle_seat == Some(s.seat),
                     avatar_id,
+                    equity_bps: None,
                 }
             })
             .collect();
@@ -2449,14 +2679,21 @@ impl TableActor {
             allow_utg_straddle: pv.config.allow_utg_straddle,
             allow_mississippi_straddle: pv.config.allow_mississippi_straddle,
             viewer_straddle_opt_in,
+            is_all_in_runout: false,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
     }
 
     async fn on_timer_tick(&mut self, cur_ms: u64) {
+        // Advance any staged all-in runout ("sweat mode") before touching auto-deal or idle checks.
+        if self.pending_runout.is_some() {
+            self.advance_pending_runout_if_due(cur_ms).await;
+        }
+
         // Drive core FSM timers when a hand or waitlist offer is active.
         let needs_fsm_tick = !self.wal.state().paused
+            && self.pending_runout.is_none()
             && (self.wal.state().hand.is_some()
                 || self
                     .wal
@@ -2475,7 +2712,8 @@ impl TableActor {
         // if it ever becomes idle between hands with 2+ eligible players (e.g. after a
         // player sits back in, rebuys, or after a WAL recovery) and is neither paused
         // nor terminating, automatically schedule the next hand.
-        if self.auto_deal_deadline_ms.is_none()
+        if self.pending_runout.is_none()
+            && self.auto_deal_deadline_ms.is_none()
             && self.wal.state().hand_counter > 0
             && self.wal.state().hand.is_none()
             && !self.wal.state().paused
@@ -2493,38 +2731,40 @@ impl TableActor {
                 self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
             }
         }
-        if let Some(deadline) = self.auto_deal_deadline_ms {
-            if cur_ms >= deadline {
-                self.auto_deal_deadline_ms = None;
-                let eligible_players = self
-                    .wal
-                    .state()
-                    .seats
-                    .iter()
-                    .flatten()
-                    .filter(|s| s.stack > 0 && !s.sitting_out)
-                    .count();
-                if !self.wal.state().paused
-                    && self.wal.state().hand.is_none()
-                    && eligible_players >= 2
-                {
-                    let seed = generate_auto_deal_seed(self.metadata.table_id.0, cur_ms);
-                    let _ = self
-                        .apply_and_broadcast(
-                            EngineCommand::StartHand {
-                                rng_seed: seed,
-                                force_bomb_pot: false,
-                                now_ms: cur_ms,
-                            },
-                            cur_ms,
-                        )
-                        .await;
+        if self.pending_runout.is_none() {
+            if let Some(deadline) = self.auto_deal_deadline_ms {
+                if cur_ms >= deadline {
+                    self.auto_deal_deadline_ms = None;
+                    let eligible_players = self
+                        .wal
+                        .state()
+                        .seats
+                        .iter()
+                        .flatten()
+                        .filter(|s| s.stack > 0 && !s.sitting_out)
+                        .count();
+                    if !self.wal.state().paused
+                        && self.wal.state().hand.is_none()
+                        && eligible_players >= 2
+                    {
+                        let seed = generate_auto_deal_seed(self.metadata.table_id.0, cur_ms);
+                        let _ = self
+                            .apply_and_broadcast(
+                                EngineCommand::StartHand {
+                                    rng_seed: seed,
+                                    force_bomb_pot: false,
+                                    now_ms: cur_ms,
+                                },
+                                cur_ms,
+                            )
+                            .await;
+                    }
                 }
             }
         }
 
         // Auto-pause if all players at the table have been inactive for the configured duration.
-        if !self.wal.state().paused && !self.pending_terminate {
+        if self.pending_runout.is_none() && !self.wal.state().paused && !self.pending_terminate {
             let has_seated_or_history = self.wal.state().seats.iter().any(Option::is_some)
                 || self.wal.state().hand_counter > 0;
             if has_seated_or_history
@@ -2574,7 +2814,7 @@ impl TableActor {
                         | Err(_) => break,
                     }
                 }
-            } else {
+            } else if self.pending_runout.is_none() {
                 self.meter.idle_elapsed_ms += elapsed_ms;
                 if self.meter.idle_elapsed_ms >= poker_billing::IDLE_AUTO_PAUSE_SECS * 1_000 {
                     let b_tid = poker_billing::TableId::from(self.metadata.table_id.0.to_string());
@@ -2659,7 +2899,7 @@ impl TableActor {
             }
             TickOutcome::BalanceExhausted { .. } => {
                 let reason = "Hosting credits depleted".to_owned();
-                if self.wal.state().hand.is_some() {
+                if self.wal.state().hand.is_some() || self.pending_runout.is_some() {
                     self.meter.pending_pause_after_hand = Some((reason, true));
                 } else {
                     self.pause_with_notice(reason, true, t_ms).await;
@@ -2667,7 +2907,7 @@ impl TableActor {
             }
             TickOutcome::ManagerCapExceeded { kind, cap, .. } => {
                 let reason = format!("Manager spend cap exceeded ({kind:?}: {cap})");
-                if self.wal.state().hand.is_some() {
+                if self.wal.state().hand.is_some() || self.pending_runout.is_some() {
                     self.meter.pending_pause_after_hand = Some((reason, false));
                 } else {
                     self.pause_with_notice(reason, false, t_ms).await;
@@ -2677,6 +2917,646 @@ impl TableActor {
 
         Ok(outcome)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_pending_runout(
+        &self,
+        events: &[EngineEvent],
+        pre_board_a_len: usize,
+        pre_board_b_len: usize,
+        pre_street: CoreStreet,
+        pre_straddle_seat: Option<u8>,
+        non_hand_seats: Vec<StagedRunoutSeat>,
+        timestamp_ms: u64,
+    ) -> Option<PendingAllInRunout> {
+        if self.all_in_runout_step_override_ms == Some(0) || self.pending_runout.is_some() {
+            return None;
+        }
+        if events
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::HandStarted { .. }))
+        {
+            return None;
+        }
+        let first_board_idx = events
+            .iter()
+            .position(|ev| matches!(ev, EngineEvent::BoardDealt { .. }))?;
+        let last_board_idx = events
+            .iter()
+            .rposition(|ev| matches!(ev, EngineEvent::BoardDealt { .. }))?;
+
+        let awards = events.iter().find_map(|ev| match ev {
+            EngineEvent::PotsAwarded { awards } => Some(awards.as_slice()),
+            _ => None,
+        })?;
+        let record = events.iter().find_map(|ev| match ev {
+            EngineEvent::HandCompleted(rec) => Some(rec),
+            _ => None,
+        })?;
+
+        let board_events: Vec<(u8, CoreStreet, Vec<Card>)> = events
+            [first_board_idx..=last_board_idx]
+            .iter()
+            .filter_map(|ev| match ev {
+                EngineEvent::BoardDealt {
+                    board_index,
+                    street,
+                    cards,
+                } => Some((*board_index, *street, cards.clone())),
+                _ => None,
+            })
+            .collect();
+        if board_events.is_empty() {
+            return None;
+        }
+
+        let post_events: Vec<EngineEvent> = events[(last_board_idx + 1)..].to_vec();
+
+        // Recover per-seat pot winnings so displayed stacks are pre-payout during the sweat.
+        let mut won_by_seat: HashMap<u8, u64> = HashMap::new();
+        let mut pot_totals_by_idx: HashMap<usize, u64> = HashMap::new();
+        for a in awards {
+            *won_by_seat.entry(a.seat).or_insert(0) += a.amount;
+            *pot_totals_by_idx.entry(a.pot_index).or_insert(0) += a.amount;
+        }
+
+        // Recover pot eligible seats from timeline SidePotFormed entries (or fallback to awards).
+        let mut eligible_by_idx: HashMap<usize, Vec<u32>> = HashMap::new();
+        for entry in &record.timeline {
+            if let TimelineEventKind::SidePotFormed {
+                pot_index,
+                eligible_seats,
+                ..
+            } = &entry.kind
+            {
+                eligible_by_idx.insert(
+                    *pot_index,
+                    eligible_seats.iter().map(|&s| u32::from(s)).collect(),
+                );
+            }
+        }
+        let mut pot_indices: Vec<usize> = pot_totals_by_idx.keys().copied().collect();
+        pot_indices.sort_unstable();
+        let pots: Vec<PotView> = pot_indices
+            .into_iter()
+            .map(|idx| {
+                let amount = pot_totals_by_idx.get(&idx).copied().unwrap_or(0);
+                let eligible_seats = eligible_by_idx.remove(&idx).unwrap_or_else(|| {
+                    let mut list: Vec<u32> = awards
+                        .iter()
+                        .filter(|a| a.pot_index == idx)
+                        .map(|a| u32::from(a.seat))
+                        .collect();
+                    list.sort_unstable();
+                    list.dedup();
+                    list
+                });
+                PotView {
+                    amount,
+                    eligible_seats,
+                }
+            })
+            .collect();
+
+        let state = self.wal.state();
+        let mut seats: Vec<StagedRunoutSeat> = Vec::new();
+        for p in &record.participants {
+            let won = won_by_seat.get(&p.seat).copied().unwrap_or(0);
+            let pre_payout_stack = p.ending_stack.saturating_sub(won);
+            let is_contender = p.revealed_mask != 0;
+            let live_seat = state
+                .seats
+                .get(p.seat as usize)
+                .and_then(|slot| slot.as_ref())
+                .filter(|s| s.player_id == p.player_id);
+            let connected = live_seat.map_or_else(
+                || self.user_conns.contains_key(&p.player_id),
+                |s| s.connected,
+            );
+            let timebank_ms = live_seat.map_or(30_000, |s| s.timebank_ms);
+            let status = if !connected {
+                SeatStatus::Disconnected
+            } else if !is_contender {
+                SeatStatus::Folded
+            } else if pre_payout_stack == 0 {
+                SeatStatus::AllIn
+            } else {
+                SeatStatus::Active
+            };
+            seats.push(StagedRunoutSeat {
+                seat: p.seat,
+                user_id: p.player_id,
+                display_name: p.display_name.clone(),
+                pre_payout_stack,
+                status,
+                hole_cards: p.dealt_hole_cards.clone(),
+                hole_card_count: p.dealt_hole_cards.len() as u32,
+                timebank_ms,
+                is_straddling: pre_straddle_seat == Some(p.seat),
+                is_contender,
+            });
+        }
+        seats.extend(non_hand_seats);
+        seats.sort_by_key(|s| s.seat);
+
+        let ba_prefix_len = pre_board_a_len.min(record.board_a.len());
+        let current_board_a = record.board_a[..ba_prefix_len].to_vec();
+        let rit_prefix = if record.is_run_it_twice {
+            current_board_a.clone()
+        } else {
+            Vec::new()
+        };
+        let current_board_b = if record.is_double_board && !record.is_run_it_twice {
+            record
+                .board_b
+                .as_ref()
+                .map(|b| b[..pre_board_b_len.min(b.len())].to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // Group BoardDealt events into visual reveal stages and attach adaptive delays.
+        struct RawStage {
+            street: CoreStreet,
+            board_a_cards: Vec<Card>,
+            board_b_cards: Vec<Card>,
+            init_rit_board_b: bool,
+            is_rit_second_board: bool,
+        }
+        let mut raw_stages: Vec<RawStage> = Vec::new();
+        let mut idx = 0usize;
+        let mut saw_rit_b = false;
+        while idx < board_events.len() {
+            let (b_idx, st, ref cards) = board_events[idx];
+            if record.is_double_board && !record.is_run_it_twice && idx + 1 < board_events.len() {
+                let (b_idx2, st2, ref cards2) = board_events[idx + 1];
+                if b_idx == 0 && b_idx2 == 1 && st == st2 {
+                    raw_stages.push(RawStage {
+                        street: st,
+                        board_a_cards: cards.clone(),
+                        board_b_cards: cards2.clone(),
+                        init_rit_board_b: false,
+                        is_rit_second_board: false,
+                    });
+                    idx += 2;
+                    continue;
+                }
+            }
+            if b_idx == 0 {
+                raw_stages.push(RawStage {
+                    street: st,
+                    board_a_cards: cards.clone(),
+                    board_b_cards: Vec::new(),
+                    init_rit_board_b: false,
+                    is_rit_second_board: false,
+                });
+            } else {
+                let first_b = record.is_run_it_twice && !saw_rit_b;
+                saw_rit_b = true;
+                raw_stages.push(RawStage {
+                    street: st,
+                    board_a_cards: Vec::new(),
+                    board_b_cards: cards.clone(),
+                    init_rit_board_b: first_b,
+                    is_rit_second_board: record.is_run_it_twice,
+                });
+            }
+            idx += 1;
+        }
+        if raw_stages.is_empty() {
+            return None;
+        }
+
+        let initial_delay_ms = default_stage_delay_ms(
+            raw_stages[0].is_rit_second_board,
+            Some(raw_stages[0].street),
+            self.all_in_runout_step_override_ms,
+        );
+        let mut stages = VecDeque::with_capacity(raw_stages.len() + 1);
+        for i in 0..raw_stages.len() {
+            let next_info = raw_stages
+                .get(i + 1)
+                .map(|nxt| (nxt.is_rit_second_board, Some(nxt.street)))
+                .unwrap_or((raw_stages[i].is_rit_second_board, None));
+            let delay_after_ms = default_stage_delay_ms(
+                next_info.0,
+                next_info.1,
+                self.all_in_runout_step_override_ms,
+            );
+            stages.push_back(RunoutStage::DealStreet {
+                street: raw_stages[i].street,
+                board_a_cards: std::mem::take(&mut raw_stages[i].board_a_cards),
+                board_b_cards: std::mem::take(&mut raw_stages[i].board_b_cards),
+                init_rit_board_b: raw_stages[i].init_rit_board_b,
+                is_rit_second_board: raw_stages[i].is_rit_second_board,
+                delay_after_ms,
+            });
+        }
+        stages.push_back(RunoutStage::Finalize);
+
+        let equities_bps = compute_staged_equities(
+            record.variant,
+            record.hand_id.0,
+            record.is_run_it_twice,
+            record.is_double_board,
+            &rit_prefix,
+            &current_board_a,
+            &current_board_b,
+            &seats,
+        );
+
+        Some(PendingAllInRunout {
+            hand_id: record.hand_id.0,
+            variant: record.variant,
+            dealer_seat: record.dealer_seat,
+            is_bomb_pot: record.is_bomb_pot,
+            is_run_it_twice: record.is_run_it_twice,
+            is_double_board: record.is_double_board,
+            rit_prefix,
+            current_board_a,
+            current_board_b,
+            current_street: pre_street,
+            pots,
+            seats,
+            equities_bps,
+            stages,
+            post_events,
+            next_step_at_ms: timestamp_ms.saturating_add(initial_delay_ms),
+        })
+    }
+
+    fn build_staged_snapshot_envelope(
+        &self,
+        runout: &PendingAllInRunout,
+        viewer: Option<UserId>,
+        t_ms: u64,
+    ) -> ServerEnvelope {
+        let state = self.wal.state();
+        let viewer_straddle_opt_in = viewer.is_some_and(|uid| {
+            state
+                .seats
+                .iter()
+                .flatten()
+                .any(|s| s.player_id == uid && s.straddle_enabled)
+        });
+
+        let seats: Vec<SeatView> = runout
+            .seats
+            .iter()
+            .map(|s| {
+                let live_seat = state
+                    .seats
+                    .get(s.seat as usize)
+                    .and_then(|slot| slot.as_ref())
+                    .filter(|rs| rs.player_id == s.user_id);
+                let connected = live_seat.map_or_else(
+                    || self.user_conns.contains_key(&s.user_id),
+                    |rs| rs.connected,
+                );
+                let status = if !connected {
+                    SeatStatus::Disconnected
+                } else {
+                    s.status
+                };
+                let reveal_cards = s.is_contender || viewer == Some(s.user_id);
+                let hole_cards = if reveal_cards {
+                    s.hole_cards.iter().map(|c| c.0).collect()
+                } else {
+                    Vec::new()
+                };
+                let signal = self
+                    .user_conns
+                    .get(&s.user_id)
+                    .and_then(|cid| self.clients.get(cid))
+                    .map_or(SignalQuality::Good, |c| c.signal);
+                let avatar_id = self
+                    .ports
+                    .avatars
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(&s.user_id).cloned())
+                    .unwrap_or_default();
+                let equity_bps = runout.equities_bps.get(&s.seat).copied();
+
+                SeatView {
+                    seat: u32::from(s.seat),
+                    user_id: s.user_id.0,
+                    display_name: s.display_name.clone(),
+                    stack: s.pre_payout_stack,
+                    street_bet: 0,
+                    status,
+                    hole_cards,
+                    hole_card_count: s.hole_card_count,
+                    signal,
+                    timebank_remaining_ms: s.timebank_ms as u32,
+                    is_straddling: s.is_straddling,
+                    avatar_id,
+                    equity_bps,
+                }
+            })
+            .collect();
+
+        let snap = TableSnapshot {
+            table_id: self.metadata.table_id.0.to_string(),
+            table_name: self.metadata.table_name.clone(),
+            variant: match runout.variant {
+                Variant::Nlh => GameVariant::Nlh,
+                Variant::Plo4 => GameVariant::Plo4,
+            },
+            max_seats: u32::from(state.config.max_seats),
+            small_blind: state.config.small_blind,
+            big_blind: state.config.big_blind,
+            ante: state.config.ante,
+            hand_id: runout.hand_id,
+            street: to_proto_street(runout.current_street),
+            dealer_seat: u32::from(runout.dealer_seat),
+            acting_seat: None,
+            turn_token: 0,
+            turn_remaining_ms: 0,
+            is_disconnect_grace: false,
+            is_paused: state.paused,
+            is_double_board: runout.is_double_board
+                || (runout.is_run_it_twice && !runout.current_board_b.is_empty()),
+            board_a: runout.current_board_a.iter().map(|c| c.0).collect(),
+            board_b: runout.current_board_b.iter().map(|c| c.0).collect(),
+            pots: runout.pots.clone(),
+            seats,
+            current_bet: 0,
+            min_raise_to: state.config.big_blind,
+            waitlist_user_ids: state.waitlist.iter().map(|w| w.player_id.0).collect(),
+            rit_offered: false,
+            rit_remaining_ms: 0,
+            rabbit_hunt_available: false,
+            allow_utg_straddle: state.config.allow_utg_straddle,
+            allow_mississippi_straddle: state.config.allow_mississippi_straddle,
+            viewer_straddle_opt_in,
+            is_all_in_runout: true,
+        };
+
+        ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
+    }
+
+    async fn advance_pending_runout_if_due(&mut self, cur_ms: u64) {
+        if self.wal.state().paused {
+            return;
+        }
+        let due = self
+            .pending_runout
+            .as_ref()
+            .is_some_and(|r| cur_ms >= r.next_step_at_ms);
+        if !due {
+            return;
+        }
+        let Some(mut runout) = self.pending_runout.take() else {
+            return;
+        };
+        let Some(stage) = runout.stages.pop_front() else {
+            self.finalize_pending_runout(runout, cur_ms).await;
+            return;
+        };
+
+        match stage {
+            RunoutStage::DealStreet {
+                street,
+                board_a_cards,
+                board_b_cards,
+                init_rit_board_b,
+                is_rit_second_board,
+                delay_after_ms,
+            } => {
+                if init_rit_board_b {
+                    runout.current_board_b = runout.rit_prefix.clone();
+                }
+                runout.current_board_a.extend_from_slice(&board_a_cards);
+                runout.current_board_b.extend_from_slice(&board_b_cards);
+                runout.current_street = street;
+                runout.equities_bps = compute_staged_equities(
+                    runout.variant,
+                    runout.hand_id,
+                    runout.is_run_it_twice,
+                    runout.is_double_board,
+                    &runout.rit_prefix,
+                    &runout.current_board_a,
+                    &runout.current_board_b,
+                    &runout.seats,
+                );
+                let delta_b_cards: Vec<u8> = if init_rit_board_b {
+                    runout
+                        .rit_prefix
+                        .iter()
+                        .chain(board_b_cards.iter())
+                        .map(|c| c.0)
+                        .collect()
+                } else {
+                    board_b_cards.iter().map(|c| c.0).collect()
+                };
+                let pot_total: u64 = runout.pots.iter().map(|p| p.amount).sum();
+                let delta = TableDelta {
+                    hand_id: runout.hand_id,
+                    kind: Some(TableDeltaKind::Deal(DealEvent {
+                        street: to_proto_street(street),
+                        board_a_cards: board_a_cards.iter().map(|c| c.0).collect(),
+                        board_b_cards: delta_b_cards,
+                        viewer_hole_cards: Vec::new(),
+                        dealer_seat: u32::from(runout.dealer_seat),
+                        next_actor_seat: None,
+                        turn_remaining_ms: 0,
+                        turn_token: 0,
+                        is_bomb_pot: runout.is_bomb_pot,
+                        is_double_board: runout.is_double_board || is_rit_second_board,
+                        pot_total,
+                    })),
+                };
+                self.push_and_broadcast_delta(delta, HashMap::new(), cur_ms);
+                runout.next_step_at_ms = cur_ms.saturating_add(delay_after_ms);
+                self.pending_runout = Some(runout);
+                self.broadcast_snapshots_to_all(cur_ms);
+            }
+            RunoutStage::Finalize => {
+                self.finalize_pending_runout(runout, cur_ms).await;
+            }
+        }
+    }
+
+    async fn finalize_pending_runout(&mut self, runout: PendingAllInRunout, cur_ms: u64) {
+        self.pending_runout = None;
+        for ev in &runout.post_events {
+            self.process_engine_event(ev, cur_ms).await;
+        }
+        self.broadcast_snapshots_to_all(cur_ms);
+
+        let funded = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .filter(|s| s.stack > 0 && !s.sitting_out)
+            .count();
+        if !self.meter.billing_activated
+            && should_start_billing(funded, self.meter.first_hand_dealt)
+        {
+            let b_tid = poker_billing::TableId::from(self.metadata.table_id.0.to_string());
+            let _ = self
+                .ports
+                .billing
+                .activate_table_billing(b_tid, funded, true)
+                .await;
+            self.meter.billing_activated = true;
+            self.meter.last_meter_ms = cur_ms;
+        }
+
+        if self.wal.state().hand.is_none() {
+            if let Some((reason, zero_balance)) = self.meter.pending_pause_after_hand.take() {
+                Box::pin(self.pause_with_notice(reason, zero_balance, cur_ms)).await;
+            }
+        }
+    }
+
+    async fn flush_pending_runout_now(&mut self, cur_ms: u64) {
+        let Some(mut runout) = self.pending_runout.take() else {
+            return;
+        };
+        while let Some(stage) = runout.stages.pop_front() {
+            if let RunoutStage::DealStreet {
+                street,
+                board_a_cards,
+                board_b_cards,
+                init_rit_board_b,
+                is_rit_second_board,
+                ..
+            } = stage
+            {
+                if init_rit_board_b {
+                    runout.current_board_b = runout.rit_prefix.clone();
+                }
+                runout.current_board_a.extend_from_slice(&board_a_cards);
+                runout.current_board_b.extend_from_slice(&board_b_cards);
+                runout.current_street = street;
+                let delta_b_cards: Vec<u8> = if init_rit_board_b {
+                    runout
+                        .rit_prefix
+                        .iter()
+                        .chain(board_b_cards.iter())
+                        .map(|c| c.0)
+                        .collect()
+                } else {
+                    board_b_cards.iter().map(|c| c.0).collect()
+                };
+                let pot_total: u64 = runout.pots.iter().map(|p| p.amount).sum();
+                let delta = TableDelta {
+                    hand_id: runout.hand_id,
+                    kind: Some(TableDeltaKind::Deal(DealEvent {
+                        street: to_proto_street(street),
+                        board_a_cards: board_a_cards.iter().map(|c| c.0).collect(),
+                        board_b_cards: delta_b_cards,
+                        viewer_hole_cards: Vec::new(),
+                        dealer_seat: u32::from(runout.dealer_seat),
+                        next_actor_seat: None,
+                        turn_remaining_ms: 0,
+                        turn_token: 0,
+                        is_bomb_pot: runout.is_bomb_pot,
+                        is_double_board: runout.is_double_board || is_rit_second_board,
+                        pot_total,
+                    })),
+                };
+                self.push_and_broadcast_delta(delta, HashMap::new(), cur_ms);
+            }
+        }
+        self.finalize_pending_runout(runout, cur_ms).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_staged_equities(
+    variant: Variant,
+    hand_id: u64,
+    is_run_it_twice: bool,
+    is_double_board: bool,
+    rit_prefix: &[Card],
+    current_board_a: &[Card],
+    current_board_b: &[Card],
+    seats: &[StagedRunoutSeat],
+) -> HashMap<u8, u32> {
+    let contenders: Vec<&StagedRunoutSeat> = seats
+        .iter()
+        .filter(|s| s.is_contender && !s.hole_cards.is_empty())
+        .collect();
+    if contenders.len() < 2 {
+        return HashMap::new();
+    }
+
+    let eq_variant = match variant {
+        Variant::Nlh => EquityVariant::Nlh,
+        Variant::Plo4 => EquityVariant::Plo4,
+    };
+    let hand_slices: Vec<&[Card]> = contenders.iter().map(|s| s.hole_cards.as_slice()).collect();
+    let n = contenders.len();
+    let mut map = HashMap::with_capacity(n);
+
+    if is_run_it_twice && !current_board_b.is_empty() {
+        let dead = &current_board_a[rit_prefix.len().min(current_board_a.len())..];
+        let mut out = vec![0u32; n];
+        if compute_all_in_equity_bps(
+            eq_variant,
+            &hand_slices,
+            current_board_b,
+            dead,
+            hand_id ^ (current_board_b.len() as u64),
+            &mut out,
+        )
+        .is_ok()
+        {
+            for (c, &bps) in contenders.iter().zip(out.iter()) {
+                map.insert(c.seat, bps);
+            }
+        }
+    } else if is_double_board && !is_run_it_twice && !current_board_b.is_empty() {
+        let mut out_a = vec![0u32; n];
+        let mut out_b = vec![0u32; n];
+        let ok_a = compute_all_in_equity_bps(
+            eq_variant,
+            &hand_slices,
+            current_board_a,
+            current_board_b,
+            hand_id ^ ((current_board_a.len() as u64) << 8),
+            &mut out_a,
+        )
+        .is_ok();
+        let ok_b = compute_all_in_equity_bps(
+            eq_variant,
+            &hand_slices,
+            current_board_b,
+            current_board_a,
+            hand_id ^ ((current_board_b.len() as u64) << 16),
+            &mut out_b,
+        )
+        .is_ok();
+        if ok_a && ok_b {
+            for (idx, c) in contenders.iter().enumerate() {
+                map.insert(c.seat, (out_a[idx] + out_b[idx]) / 2);
+            }
+        }
+    } else {
+        let mut out = vec![0u32; n];
+        if compute_all_in_equity_bps(
+            eq_variant,
+            &hand_slices,
+            current_board_a,
+            &[],
+            hand_id ^ (current_board_a.len() as u64),
+            &mut out,
+        )
+        .is_ok()
+        {
+            for (c, &bps) in contenders.iter().zip(out.iter()) {
+                map.insert(c.seat, bps);
+            }
+        }
+    }
+
+    map
 }
 
 fn materialize_delta_for_viewer(entry: &BufferedDelta, viewer: Option<UserId>) -> ServerEnvelope {
