@@ -669,3 +669,24 @@ fn soft_limits_owned_clubs_and_members_per_club() {
         Err(ClubError::MemberLimitReached { limit: 4 })
     );
 }
+
+#[test]
+fn legacy_guardrails_with_nlh_and_plo4_permit_roe_while_single_variant_rejects_roe() {
+    let mut roe_cfg = default_nlh_config();
+    roe_cfg.variant = Variant::Roe;
+
+    let legacy_both = ClubGuardrails {
+        allowed_variants: vec![Variant::Nlh, Variant::Plo4],
+        ..ClubGuardrails::default()
+    };
+    assert!(legacy_both.validate_table_config(&roe_cfg).is_ok());
+
+    let nlh_only = ClubGuardrails {
+        allowed_variants: vec![Variant::Nlh],
+        ..ClubGuardrails::default()
+    };
+    assert!(matches!(
+        nlh_only.validate_table_config(&roe_cfg),
+        Err(ClubError::GuardrailViolation(_))
+    ));
+}

@@ -113,7 +113,11 @@ impl ClubGuardrails {
         cfg.validate()
             .map_err(|e| ClubError::GuardrailViolation(format!("invalid table config: {e}")))?;
 
-        if !self.allowed_variants.contains(&cfg.variant) {
+        let variant_allowed = self.allowed_variants.contains(&cfg.variant)
+            || (cfg.variant == Variant::Roe
+                && self.allowed_variants.contains(&Variant::Nlh)
+                && self.allowed_variants.contains(&Variant::Plo4));
+        if !variant_allowed {
             return Err(ClubError::GuardrailViolation(format!(
                 "variant {:?} is not permitted by club guardrails",
                 cfg.variant
