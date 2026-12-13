@@ -48,6 +48,7 @@ fn rehydrate_inner(
     let mut last_ts: u64 = 0;
     let mut applied_billing_ticks = BTreeSet::new();
     let mut applied_ledger_grants = BTreeSet::new();
+    let mut seed_proofs = std::collections::BTreeMap::new();
 
     if let Some(snap) = &bundle.snapshot {
         let snap_data = match cipher {
@@ -59,6 +60,7 @@ fn rehydrate_inner(
         hand_commands = snap_data.hand_commands;
         applied_billing_ticks = snap_data.applied_billing_ticks;
         applied_ledger_grants = snap_data.applied_ledger_grants;
+        seed_proofs = snap_data.seed_proofs;
         wal_seq = snap.wal_seq;
         last_ts = snap.timestamp_ms.max(snap_data.timestamp_ms);
         state_opt = Some(materialized);
@@ -115,6 +117,11 @@ fn rehydrate_inner(
             WalPayload::LedgerGrant(tx_id) => {
                 applied_ledger_grants.insert(*tx_id);
             }
+            WalPayload::SeedCeremonyInputs { hand_id, proof } => {
+                seed_proofs.insert(*hand_id, proof.clone());
+                let min_keep = hand_id.0.saturating_sub(1);
+                seed_proofs.retain(|id, _| id.0 >= min_keep);
+            }
             WalPayload::Scrubbed => {
                 return Err(WalError::CorruptedPayload(format!(
                     "encountered scrubbed entry at active tail seq {}",
@@ -137,6 +144,7 @@ fn rehydrate_inner(
         downtime_ms,
         applied_billing_ticks,
         applied_ledger_grants,
+        seed_proofs,
     };
 
     Ok((recovered, pre_hand, hand_commands))
@@ -157,6 +165,7 @@ pub struct WalTableSession<S: WalStore> {
     policy: SnapshotPolicy,
     applied_billing_ticks: BTreeSet<u64>,
     applied_ledger_grants: BTreeSet<TransferId>,
+    seed_proofs: std::collections::BTreeMap<poker_core::HandId, poker_core::HandSeedProof>,
 }
 
 impl<S: WalStore> WalTableSession<S> {
@@ -192,6 +201,7 @@ impl<S: WalStore> WalTableSession<S> {
             policy,
             applied_billing_ticks: BTreeSet::new(),
             applied_ledger_grants: BTreeSet::new(),
+            seed_proofs: std::collections::BTreeMap::new(),
         })
     }
 
@@ -223,6 +233,7 @@ impl<S: WalStore> WalTableSession<S> {
             policy,
             applied_billing_ticks: recovered.applied_billing_ticks,
             applied_ledger_grants: recovered.applied_ledger_grants,
+            seed_proofs: recovered.seed_proofs,
         };
         Ok((session, downtime_ms))
     }
@@ -255,6 +266,56 @@ impl<S: WalStore> WalTableSession<S> {
     #[inline]
     pub const fn applied_ledger_grants(&self) -> &BTreeSet<TransferId> {
         &self.applied_ledger_grants
+    }
+
+    /// Rehydrated commit-reveal seed proofs keyed by `HandId`.
+    #[inline]
+    pub const fn seed_proofs(
+        &self,
+    ) -> &std::collections::BTreeMap<poker_core::HandId, poker_core::HandSeedProof> {
+        &self.seed_proofs
+    }
+
+    /// Stores the server-computed SHA-256 runout commitment hash on the active hand state.
+    pub fn set_active_fairness_hash(&mut self, hash: String) {
+        self.state.set_active_fairness_hash(hash);
+    }
+
+    /// Backfills `fairness_hash` and `seed_proof` on `last_hand.record` so post-hand
+    /// `ShowCards` re-enqueues preserve full provably-fair metadata.
+    pub fn enrich_last_hand_fairness(
+        &mut self,
+        fairness_hash: Option<String>,
+        seed_proof: Option<poker_core::HandSeedProof>,
+    ) {
+        self.state
+            .enrich_last_hand_fairness(fairness_hash, seed_proof);
+    }
+
+    /// Records the pre-deal multi-party commit-reveal seed ceremony inputs into the WAL.
+    pub async fn record_seed_ceremony(
+        &mut self,
+        hand_id: poker_core::HandId,
+        proof: poker_core::HandSeedProof,
+        timestamp_ms: u64,
+    ) -> Result<(), WalError> {
+        let next_seq = self.wal_seq + 1;
+        let entry = WalEntry {
+            table_id: self.state.table_id,
+            wal_seq: next_seq,
+            timestamp_ms,
+            payload: WalPayload::SeedCeremonyInputs {
+                hand_id,
+                proof: proof.clone(),
+            },
+        };
+        self.store.append(entry).await?;
+        self.wal_seq = next_seq;
+        self.last_wal_timestamp_ms = self.last_wal_timestamp_ms.max(timestamp_ms);
+        self.seed_proofs.insert(hand_id, proof);
+        let min_keep = hand_id.0.saturating_sub(1);
+        self.seed_proofs.retain(|id, _| id.0 >= min_keep);
+        Ok(())
     }
 
     /// Applies an [`EngineCommand`] deterministically, appends it to the WAL on success,
@@ -382,6 +443,7 @@ impl<S: WalStore> WalTableSession<S> {
             hand_commands: self.current_hand_commands.clone(),
             applied_billing_ticks: self.applied_billing_ticks.clone(),
             applied_ledger_grants: self.applied_ledger_grants.clone(),
+            seed_proofs: self.seed_proofs.clone(),
         };
         let bytes = match cipher {
             Some(c) => {

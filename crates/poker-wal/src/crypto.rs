@@ -180,21 +180,31 @@ pub fn is_sensitive_entry(entry: &WalEntry) -> bool {
     matches!(
         entry.payload,
         WalPayload::CommandWithSeed(EngineCommand::StartHand { .. })
+            | WalPayload::SeedCeremonyInputs { .. }
     )
 }
 
-/// Scrubs sensitive payloads (such as `StartHand { rng_seed }`) from an entry
-/// once it is safely superseded by a durable snapshot, overwriting seed bytes
+/// Scrubs sensitive payloads (such as `StartHand { rng_seed }` and `SeedCeremonyInputs`)
+/// from an entry once it is safely superseded by a durable snapshot, overwriting seed bytes
 /// and replacing the payload with [`WalPayload::Scrubbed`].
 pub fn scrub_entry(entry: &mut WalEntry) -> bool {
-    if let WalPayload::CommandWithSeed(EngineCommand::StartHand { rng_seed, .. }) =
-        &mut entry.payload
-    {
-        rng_seed.fill(0);
-        entry.payload = WalPayload::Scrubbed;
-        true
-    } else {
-        false
+    match &mut entry.payload {
+        WalPayload::CommandWithSeed(EngineCommand::StartHand { rng_seed, .. }) => {
+            rng_seed.fill(0);
+            entry.payload = WalPayload::Scrubbed;
+            true
+        }
+        WalPayload::SeedCeremonyInputs { proof, .. } => {
+            proof.server_seed.clear();
+            for c in &mut proof.contributions {
+                if let Some(secret) = c.client_secret.as_mut() {
+                    secret.clear();
+                }
+            }
+            entry.payload = WalPayload::Scrubbed;
+            true
+        }
+        _ => false,
     }
 }
 

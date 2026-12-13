@@ -10,6 +10,7 @@ poker-eval = { path = "../poker-eval" }
 poker-core = { path = "../poker-core" }
 poker-proto = { path = "../poker-proto" }
 poker-wal = { path = "../poker-wal" }
+ring = "0.17"
 poker-auth = { path = "../poker-auth" }
 poker-clubs = { path = "../poker-clubs" }
 poker-ledger = { path = "../poker-ledger" }

@@ -16,7 +16,8 @@ pub use schema::{
     FloorControlKind, ForceSitOut, GameVariant, JoinOrResume, KickPlayer, LowCreditsWarning,
     ModerationNotice, NeedsSnapshotResync, PauseTable, Ping, PlayerAction, Pong, PotView,
     PreActionKind, QueueBombPot, RabbitHuntCmd, RabbitHuntEvent, RevealedHand, RitOfferEvent,
-    RitResponse, SeatSignal, SeatStatus, SeatView, ServerEnvelope, ServerPayload, SessionNotice,
+    RitResponse, SeatSeedCommit, SeatSignal, SeatStatus, SeatView, SeedCeremonyEvent,
+    SeedCeremonyPhase, SeedCommitCmd, SeedRevealCmd, ServerEnvelope, ServerPayload, SessionNotice,
     SessionNoticeKind, SetPreActionCmd, ShowCardsCmd, ShowMask, SignalMapUpdate, SignalQuality,
     Street, TableDelta, TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
     DELTA_RING_BUFFER_CAPACITY, MAX_COMPACT_ACTION_FRAME_BYTES, OUTBOUND_SOCKET_QUEUE_BOUND,
@@ -276,6 +277,20 @@ mod tests {
                     hand_id: 9_876,
                     kind: PreActionKind::PreActionCallAny,
                     expected_bet: 0,
+                }),
+            ),
+            ClientEnvelope::new(
+                20,
+                ClientPayload::SeedCommit(SeedCommitCmd {
+                    hand_id: 9_877,
+                    client_commit: vec![0xAA; 32],
+                }),
+            ),
+            ClientEnvelope::new(
+                21,
+                ClientPayload::SeedReveal(SeedRevealCmd {
+                    hand_id: 9_877,
+                    client_secret: vec![0x55; 32],
                 }),
             ),
         ];
@@ -586,6 +601,25 @@ mod tests {
                     notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
                         message: "Play-time reminder: 2 hours elapsed".into(),
                     })),
+                }),
+            ),
+            ServerEnvelope::new(
+                116,
+                1_780_000_001_600,
+                ServerPayload::SeedCeremony(SeedCeremonyEvent {
+                    hand_id: 502,
+                    phase: SeedCeremonyPhase::SeedCeremonyReveal,
+                    server_commit: vec![0x11; 32],
+                    client_commits: vec![
+                        SeatSeedCommit {
+                            seat: 0,
+                            client_commit: vec![0x22; 32],
+                        },
+                        SeatSeedCommit {
+                            seat: 3,
+                            client_commit: vec![0x33; 32],
+                        },
+                    ],
                 }),
             ),
         ];

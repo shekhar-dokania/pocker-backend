@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use poker_core::{
-    Card, ClubId, HandId, HandTimelineEntry, StraddleKind, TableId, UserId, Variant,
+    Card, ClubId, HandId, HandSeedProof, HandTimelineEntry, StraddleKind, TableId, UserId, Variant,
 };
 
 /// Maximum number of pinned/starred hand bookmarks permitted per user in MVP.
@@ -167,6 +167,8 @@ pub struct RedactedHandReplay {
     pub fairness_runout: Vec<Card>,
     /// Independent 256-bit hex salt revealed after the hand.
     pub fairness_salt: Option<String>,
+    /// Multi-party commit-reveal seed proof (revealed after hand completion).
+    pub seed_proof: Option<HandSeedProof>,
 }
 
 /// Compact summary row for session drawers and filtered hand lists.

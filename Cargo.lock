@@ -1559,6 +1559,7 @@ dependencies = [
  "poker-pg",
  "poker-proto",
  "poker-wal",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

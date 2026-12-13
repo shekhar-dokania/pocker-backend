@@ -1,4 +1,4 @@
-//! Privacy-preserving provably fair runout commit-reveal primitives.
+//! Privacy-preserving provably fair runout and seed commit-reveal primitives.
 //!
 //! Before community cards are revealed, the engine commits to the top
 //! [`MAX_COMMITTED_RUNOUT_CARDS`] undealt cards of the shuffled deck using
@@ -6,6 +6,9 @@
 //! ChaCha20 (`nonce = "CP_FAIR_SALT"`). Revealing the runout and salt after the
 //! hand proves upcoming community cards were never swapped mid-hand while keeping
 //! mucked opponent hole cards secret.
+//!
+//! Cryptographic SHA-256 hashing is injected by the caller (e.g. `poker-server`
+//! via `ring::digest::SHA256`) so `poker-eval` remains `no_std` and dependency-free.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -21,6 +24,9 @@ use crate::rng::ChaCha20Rng;
 /// deduction of mucked opponent hole cards by set subtraction.
 pub const MAX_COMMITTED_RUNOUT_CARDS: usize = 10;
 
+/// Domain separation prefix mixed into multi-party hand seed derivation.
+pub const SEED_DOMAIN_TAG: &[u8] = b"CP_SEED_V1";
+
 /// Authoritative commit-reveal record computed right after hole cards are dealt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HandFairnessCommitment {
@@ -30,162 +36,6 @@ pub struct HandFairnessCommitment {
     pub runout: Vec<Card>,
     /// Independent 64-char hex salt revealed after hand completion.
     pub salt: String,
-}
-
-const H_INIT: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
-
-const K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
-
-fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    let (word_chunks, _) = block.as_chunks::<4>();
-    for (i, chunk) in word_chunks.iter().enumerate() {
-        w[i] = u32::from_be_bytes(*chunk);
-    }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
-    }
-
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
-}
-
-/// Computes the FIPS 180-4 SHA-256 digest of `data`.
-#[must_use]
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state = H_INIT;
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-
-    let (chunks, rem) = data.as_chunks::<64>();
-    for chunk in chunks {
-        compress_block(&mut state, chunk);
-    }
-
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-
-    let total_tail_len = if rem.len() < 56 { 64 } else { 128 };
-    tail[total_tail_len - 8..total_tail_len].copy_from_slice(&bit_len.to_be_bytes());
-
-    let (tail_blocks, _) = tail[..total_tail_len].as_chunks::<64>();
-    for block in tail_blocks {
-        compress_block(&mut state, block);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
 
 /// Encodes arbitrary bytes as lowercase hexadecimal.
@@ -200,10 +50,32 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Computes the lowercase hex-encoded SHA-256 digest of `data`.
+/// Decodes a 64-character hex string (case-insensitive, surrounding whitespace trimmed)
+/// into 32 raw bytes.
 #[must_use]
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex_encode(&sha256(data))
+pub fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out[idx] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+#[inline]
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Derives an independent deterministic 256-bit salt (64 hex chars) from `rng_seed`.
@@ -221,6 +93,13 @@ pub fn derive_fairness_salt(rng_seed: [u8; 32]) -> String {
     hex_encode(&salt)
 }
 
+/// Extracts the committed top runout slice (capped at [`MAX_COMMITTED_RUNOUT_CARDS`]).
+#[must_use]
+pub fn extract_fairness_runout(remaining_deck: &[Card]) -> Vec<Card> {
+    let take = remaining_deck.len().min(MAX_COMMITTED_RUNOUT_CARDS);
+    remaining_deck[..take].to_vec()
+}
+
 /// Formats the canonical `v1` runout preimage string:
 /// `v1:runout=<c0>,<c1>,...,<cN>:salt=<64-hex-salt>`.
 #[must_use]
@@ -235,22 +114,71 @@ pub fn format_fairness_preimage(runout: &[Card], salt: &str) -> String {
     format!("v1:runout={cards_joined}:salt={salt}")
 }
 
-/// Computes the [`HandFairnessCommitment`] for a hand from `rng_seed` and `remaining_deck`.
+/// Computes the [`HandFairnessCommitment`] using the caller-provided SHA-256 function.
 #[must_use]
-pub fn compute_hand_fairness(rng_seed: [u8; 32], remaining_deck: &[Card]) -> HandFairnessCommitment {
-    let take = remaining_deck.len().min(MAX_COMMITTED_RUNOUT_CARDS);
-    let runout = remaining_deck[..take].to_vec();
+pub fn compute_hand_fairness_with<F>(
+    rng_seed: [u8; 32],
+    remaining_deck: &[Card],
+    sha256_fn: F,
+) -> HandFairnessCommitment
+where
+    F: FnOnce(&[u8]) -> [u8; 32],
+{
+    let runout = extract_fairness_runout(remaining_deck);
     let salt = derive_fairness_salt(rng_seed);
     let preimage = format_fairness_preimage(&runout, &salt);
-    let hash = sha256_hex(preimage.as_bytes());
+    let hash = hex_encode(&sha256_fn(preimage.as_bytes()));
     HandFairnessCommitment { hash, runout, salt }
 }
 
-/// Recomputes and verifies a revealed runout + salt against `expected_hash`.
+/// Recomputes and verifies a revealed runout + salt against `expected_hash`
+/// using the caller-provided SHA-256 function.
 #[must_use]
-pub fn verify_hand_fairness(runout: &[Card], salt: &str, expected_hash: &str) -> bool {
+pub fn verify_hand_fairness_with<F>(
+    runout: &[Card],
+    salt: &str,
+    expected_hash: &str,
+    sha256_fn: F,
+) -> bool
+where
+    F: FnOnce(&[u8]) -> [u8; 32],
+{
     let preimage = format_fairness_preimage(runout, salt);
-    sha256_hex(preimage.as_bytes()).eq_ignore_ascii_case(expected_hash.trim())
+    hex_encode(&sha256_fn(preimage.as_bytes())).eq_ignore_ascii_case(expected_hash.trim())
+}
+
+/// Builds the canonical preimage for multi-party seed mixing:
+/// `"CP_SEED_V1" || server_seed || client_secret_1 || ... || client_secret_n`.
+///
+/// Callers must pass `sorted_client_secrets` already ordered ascending by seat index.
+#[must_use]
+pub fn build_final_seed_preimage(
+    server_seed: [u8; 32],
+    sorted_client_secrets: &[[u8; 32]],
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(SEED_DOMAIN_TAG.len() + 32 + sorted_client_secrets.len() * 32);
+    out.extend_from_slice(SEED_DOMAIN_TAG);
+    out.extend_from_slice(&server_seed);
+    for secret in sorted_client_secrets {
+        out.extend_from_slice(secret);
+    }
+    out
+}
+
+/// Derives the final deterministic 32-byte hand seed from `server_seed` and
+/// seat-sorted `sorted_client_secrets` using the caller-provided SHA-256 function.
+#[must_use]
+pub fn compute_final_seed_with<F>(
+    server_seed: [u8; 32],
+    sorted_client_secrets: &[[u8; 32]],
+    sha256_fn: F,
+) -> [u8; 32]
+where
+    F: FnOnce(&[u8]) -> [u8; 32],
+{
+    let preimage = build_final_seed_preimage(server_seed, sorted_client_secrets);
+    sha256_fn(&preimage)
 }
 
 #[cfg(test)]
@@ -258,19 +186,44 @@ mod tests {
     use super::*;
     use crate::deck::Deck;
 
+    // Simple domain-free deterministic 256-bit mixer strictly for unit-testing closure plumbing
+    // without embedding SHA-256 inside `poker-eval`.
+    fn test_digest(data: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, &b) in data.iter().enumerate() {
+            let slot = i % 32;
+            out[slot] = out[slot].wrapping_add(b).rotate_left(((i % 7) + 1) as u32);
+        }
+        out
+    }
+
     #[test]
-    fn sha256_matches_nist_fips_180_4_vectors() {
+    fn hex_decode_32_round_trips_and_rejects_bad_inputs() {
+        let raw: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(9).wrapping_add(3));
+        let encoded = hex_encode(&raw);
+        assert_eq!(hex_decode_32(&encoded), Some(raw));
         assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            hex_decode_32(&format!("  {} \n", encoded.to_ascii_uppercase())),
+            Some(raw)
         );
+        assert_eq!(hex_decode_32(&encoded[..62]), None);
+        assert_eq!(hex_decode_32(&format!("zz{}", &encoded[2..])), None);
+    }
+
+    #[test]
+    fn final_seed_preimage_layout_matches_spec() {
+        let server_seed = [0xAAu8; 32];
+        let s1 = [0x11u8; 32];
+        let s2 = [0x22u8; 32];
+        let preimage = build_final_seed_preimage(server_seed, &[s1, s2]);
+        assert_eq!(preimage.len(), 10 + 32 + 32 + 32);
+        assert_eq!(&preimage[..10], b"CP_SEED_V1");
+        assert_eq!(&preimage[10..42], &server_seed);
+        assert_eq!(&preimage[42..74], &s1);
+        assert_eq!(&preimage[74..106], &s2);
         assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+            compute_final_seed_with(server_seed, &[s1, s2], test_digest),
+            test_digest(&preimage)
         );
     }
 
@@ -279,36 +232,39 @@ mod tests {
         let seed = [0x42u8; 32];
         let mut deck = Deck::new_shuffled(seed);
         let _hole = deck.deal::<4>().unwrap();
-        let commitment = compute_hand_fairness(seed, deck.remaining());
+        let commitment = compute_hand_fairness_with(seed, deck.remaining(), test_digest);
 
         assert_eq!(commitment.hash.len(), 64);
         assert_eq!(commitment.salt.len(), 64);
         assert_eq!(commitment.runout.len(), MAX_COMMITTED_RUNOUT_CARDS);
-        assert!(verify_hand_fairness(
+        assert!(verify_hand_fairness_with(
             &commitment.runout,
             &commitment.salt,
-            &commitment.hash
+            &commitment.hash,
+            test_digest
         ));
 
-        // Salt must differ from seed hex and deck bytes.
+        // Salt must differ from seed hex.
         assert_ne!(commitment.salt, hex_encode(&seed));
 
         // Mutating any committed card breaks verification.
         let mut tampered_runout = commitment.runout.clone();
         tampered_runout.swap(0, 1);
-        assert!(!verify_hand_fairness(
+        assert!(!verify_hand_fairness_with(
             &tampered_runout,
             &commitment.salt,
-            &commitment.hash
+            &commitment.hash,
+            test_digest
         ));
 
-        // Mutating salt or hash breaks verification.
+        // Mutating salt breaks verification.
         let mut bad_salt = commitment.salt.clone();
         bad_salt.replace_range(0..1, if bad_salt.starts_with('0') { "1" } else { "0" });
-        assert!(!verify_hand_fairness(
+        assert!(!verify_hand_fairness_with(
             &commitment.runout,
             &bad_salt,
-            &commitment.hash
+            &commitment.hash,
+            test_digest
         ));
     }
 }

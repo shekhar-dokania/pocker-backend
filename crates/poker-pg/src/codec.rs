@@ -3,8 +3,8 @@
 use poker_clubs::{ClubGuardrails, ManagerPermissions};
 use poker_core::{
     BetAction, BombPotRule, Card, ClubId, CompletedHandRecord, HandCategory, HandId,
-    HandParticipantRecord, HandTimelineEntry, StraddleKind, Street, TableConfig, TableId,
-    TimelineEventKind, UserId, Variant,
+    HandParticipantRecord, HandSeedProof, HandTimelineEntry, SeedContribution, StraddleKind,
+    Street, TableConfig, TableId, TimelineEventKind, UserId, Variant,
 };
 use poker_history::{RedactedHandReplay, RedactedParticipant};
 use serde::{Deserialize, Serialize};
@@ -720,6 +720,69 @@ pub(crate) struct CompletedHandDto {
     pub fairness_runout: Vec<u8>,
     #[serde(default)]
     pub fairness_salt: Option<String>,
+    #[serde(default)]
+    pub seed_proof: Option<HandSeedProofDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SeedContributionDto {
+    pub player_id: u64,
+    pub seat: u8,
+    pub client_commit: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HandSeedProofDto {
+    pub server_seed: String,
+    pub server_commit: String,
+    pub final_seed: String,
+    #[serde(default)]
+    pub contributions: Vec<SeedContributionDto>,
+}
+
+impl From<&HandSeedProof> for HandSeedProofDto {
+    fn from(p: &HandSeedProof) -> Self {
+        Self {
+            server_seed: p.server_seed.clone(),
+            server_commit: p.server_commit.clone(),
+            final_seed: p.final_seed.clone(),
+            contributions: p
+                .contributions
+                .iter()
+                .map(|c| SeedContributionDto {
+                    player_id: c.player_id.0,
+                    seat: c.seat,
+                    client_commit: c.client_commit.clone(),
+                    client_secret: c.client_secret.clone(),
+                    verified: c.verified,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl HandSeedProofDto {
+    pub fn into_proof(self) -> HandSeedProof {
+        HandSeedProof {
+            server_seed: self.server_seed,
+            server_commit: self.server_commit,
+            final_seed: self.final_seed,
+            contributions: self
+                .contributions
+                .into_iter()
+                .map(|c| SeedContribution {
+                    player_id: UserId(c.player_id),
+                    seat: c.seat,
+                    client_commit: c.client_commit,
+                    client_secret: c.client_secret,
+                    verified: c.verified,
+                })
+                .collect(),
+        }
+    }
 }
 
 impl From<&CompletedHandRecord> for CompletedHandDto {
@@ -773,6 +836,7 @@ impl From<&CompletedHandRecord> for CompletedHandDto {
             fairness_hash: r.fairness_hash.clone(),
             fairness_runout: r.fairness_runout.iter().map(|c| c.0).collect(),
             fairness_salt: r.fairness_salt.clone(),
+            seed_proof: r.seed_proof.as_ref().map(HandSeedProofDto::from),
         }
     }
 }
@@ -833,6 +897,7 @@ impl CompletedHandDto {
             fairness_hash: self.fairness_hash,
             fairness_runout: self.fairness_runout.into_iter().map(Card).collect(),
             fairness_salt: self.fairness_salt,
+            seed_proof: self.seed_proof.map(HandSeedProofDto::into_proof),
         }
     }
 }
@@ -879,6 +944,8 @@ pub(crate) struct RedactedReplayDto {
     pub fairness_runout: Vec<u8>,
     #[serde(default)]
     pub fairness_salt: Option<String>,
+    #[serde(default)]
+    pub seed_proof: Option<HandSeedProofDto>,
 }
 
 impl From<&RedactedHandReplay> for RedactedReplayDto {
@@ -934,6 +1001,7 @@ impl From<&RedactedHandReplay> for RedactedReplayDto {
             fairness_hash: r.fairness_hash.clone(),
             fairness_runout: r.fairness_runout.iter().map(|c| c.0).collect(),
             fairness_salt: r.fairness_salt.clone(),
+            seed_proof: r.seed_proof.as_ref().map(HandSeedProofDto::from),
         }
     }
 }
@@ -995,6 +1063,7 @@ impl RedactedReplayDto {
             fairness_hash: self.fairness_hash,
             fairness_runout: self.fairness_runout.into_iter().map(Card).collect(),
             fairness_salt: self.fairness_salt,
+            seed_proof: self.seed_proof.map(HandSeedProofDto::into_proof),
         }
     }
 }
@@ -1078,6 +1147,18 @@ mod tests {
             fairness_hash: None,
             fairness_runout: Vec::new(),
             fairness_salt: None,
+            seed_proof: Some(HandSeedProof {
+                server_seed: "11".repeat(32),
+                server_commit: "22".repeat(32),
+                final_seed: "33".repeat(32),
+                contributions: vec![SeedContribution {
+                    player_id: UserId(101),
+                    seat: 0,
+                    client_commit: "44".repeat(32),
+                    client_secret: Some("55".repeat(32)),
+                    verified: true,
+                }],
+            }),
         };
 
         let dto = CompletedHandDto::from(&record);
@@ -1085,11 +1166,15 @@ mod tests {
         let decoded: CompletedHandDto = serde_json::from_value(json.clone()).unwrap();
         let round_tripped = decoded.into_record();
         assert_eq!(round_tripped.timeline, record.timeline);
+        assert_eq!(round_tripped.seed_proof, record.seed_proof);
 
-        // Legacy rows without `timeline` field deserialize cleanly with empty timeline.
+        // Legacy rows without `timeline` or `seed_proof` fields deserialize cleanly.
         let mut legacy = json;
         legacy.as_object_mut().unwrap().remove("timeline");
+        legacy.as_object_mut().unwrap().remove("seed_proof");
         let legacy_dto: CompletedHandDto = serde_json::from_value(legacy).unwrap();
-        assert!(legacy_dto.into_record().timeline.is_empty());
+        let legacy_rec = legacy_dto.into_record();
+        assert!(legacy_rec.timeline.is_empty());
+        assert!(legacy_rec.seed_proof.is_none());
     }
 }

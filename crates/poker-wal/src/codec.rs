@@ -34,6 +34,8 @@ pub struct WalSnapshotData {
     pub applied_billing_ticks: BTreeSet<u64>,
     /// Cumulative idempotent ledger grant checkpoints at `wal_seq`.
     pub applied_ledger_grants: BTreeSet<TransferId>,
+    /// Retained commit-reveal seed proofs for active/recent hands (survives WAL scrubbing).
+    pub seed_proofs: std::collections::BTreeMap<poker_core::HandId, poker_core::HandSeedProof>,
 }
 
 impl WalSnapshotData {
@@ -70,6 +72,11 @@ pub fn encode_snapshot(data: &WalSnapshotData) -> Result<Vec<u8>, WalError> {
     write_u32(&mut raw, data.applied_ledger_grants.len() as u32);
     for &tx in &data.applied_ledger_grants {
         write_u64(&mut raw, tx.0);
+    }
+    write_u32(&mut raw, data.seed_proofs.len() as u32);
+    for (hand_id, proof) in &data.seed_proofs {
+        write_u64(&mut raw, hand_id.0);
+        write_hand_seed_proof(&mut raw, proof);
     }
 
     let mut out = compress_bytes(&raw);
@@ -116,6 +123,15 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
     for _ in 0..grants_len {
         applied_ledger_grants.insert(TransferId(cur.read_u64()?));
     }
+    let mut seed_proofs = std::collections::BTreeMap::new();
+    if !cur.is_empty() {
+        let proofs_len = cur.read_len()?;
+        for _ in 0..proofs_len {
+            let hand_id = poker_core::HandId(cur.read_u64()?);
+            let proof = read_hand_seed_proof(&mut cur)?;
+            seed_proofs.insert(hand_id, proof);
+        }
+    }
     if !cur.is_empty() {
         return Err(WalError::CorruptedPayload("trailing bytes in snapshot".into()));
     }
@@ -126,6 +142,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
         hand_commands,
         applied_billing_ticks,
         applied_ledger_grants,
+        seed_proofs,
     })
 }
 
@@ -568,7 +585,54 @@ fn write_wal_payload(buf: &mut Vec<u8>, payload: &WalPayload) {
         WalPayload::Scrubbed => {
             write_u8(buf, 4);
         }
+        WalPayload::SeedCeremonyInputs { hand_id, proof } => {
+            write_u8(buf, 5);
+            write_u64(buf, hand_id.0);
+            write_hand_seed_proof(buf, proof);
+        }
     }
+}
+
+fn write_hand_seed_proof(buf: &mut Vec<u8>, proof: &poker_core::HandSeedProof) {
+    write_string(buf, &proof.server_seed);
+    write_string(buf, &proof.server_commit);
+    write_string(buf, &proof.final_seed);
+    write_u32(buf, proof.contributions.len() as u32);
+    for c in &proof.contributions {
+        write_u64(buf, c.player_id.0);
+        write_u8(buf, c.seat);
+        write_string(buf, &c.client_commit);
+        write_opt(buf, c.client_secret.as_ref(), |b, s| write_string(b, s));
+        write_bool(buf, c.verified);
+    }
+}
+
+fn read_hand_seed_proof(cur: &mut Cursor<'_>) -> Result<poker_core::HandSeedProof, WalError> {
+    let server_seed = cur.read_string()?;
+    let server_commit = cur.read_string()?;
+    let final_seed = cur.read_string()?;
+    let count = cur.read_len()?;
+    let mut contributions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let player_id = poker_core::UserId(cur.read_u64()?);
+        let seat = cur.read_u8()?;
+        let client_commit = cur.read_string()?;
+        let client_secret = read_opt(cur, Cursor::read_string)?;
+        let verified = cur.read_bool()?;
+        contributions.push(poker_core::SeedContribution {
+            player_id,
+            seat,
+            client_commit,
+            client_secret,
+            verified,
+        });
+    }
+    Ok(poker_core::HandSeedProof {
+        server_seed,
+        server_commit,
+        final_seed,
+        contributions,
+    })
 }
 
 fn read_wal_payload(cur: &mut Cursor<'_>, version: u8) -> Result<WalPayload, WalError> {
@@ -584,6 +648,11 @@ fn read_wal_payload(cur: &mut Cursor<'_>, version: u8) -> Result<WalPayload, Wal
         2 => Ok(WalPayload::BillingTick(cur.read_u64()?)),
         3 => Ok(WalPayload::LedgerGrant(TransferId(cur.read_u64()?))),
         4 => Ok(WalPayload::Scrubbed),
+        5 => {
+            let hand_id = poker_core::HandId(cur.read_u64()?);
+            let proof = read_hand_seed_proof(cur)?;
+            Ok(WalPayload::SeedCeremonyInputs { hand_id, proof })
+        }
         other => Err(WalError::CorruptedPayload(format!(
             "unknown WalPayload tag {other}"
         ))),

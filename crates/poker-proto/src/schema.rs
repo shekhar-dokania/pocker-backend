@@ -369,6 +369,34 @@ impl TryFrom<i32> for PreActionKind {
     }
 }
 
+/// Phase of the pre-deal multi-party commit-reveal seed ceremony.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(i32)]
+pub enum SeedCeremonyPhase {
+    /// Unspecified phase.
+    #[default]
+    SeedCeremonyUnspecified = 0,
+    /// Phase 1: server broadcasts `server_commit` and requests `client_commit`.
+    SeedCeremonyCommit = 1,
+    /// Phase 2: server broadcasts collected `client_commits` and requests `client_secret`.
+    SeedCeremonyReveal = 2,
+}
+
+impl TryFrom<i32> for SeedCeremonyPhase {
+    type Error = ProtoError;
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::SeedCeremonyUnspecified),
+            1 => Ok(Self::SeedCeremonyCommit),
+            2 => Ok(Self::SeedCeremonyReveal),
+            _ => Err(ProtoError::InvalidEnumValue {
+                enum_name: "SeedCeremonyPhase",
+                value,
+            }),
+        }
+    }
+}
+
 // ============================================================================
 // Envelopes
 // ============================================================================
@@ -411,6 +439,8 @@ pub enum ServerPayload {
     SignalUpdate(SignalMapUpdate),
     /// Session lifecycle, low-credit, takeover, or resync notice (field 8).
     Notice(SessionNotice),
+    /// Multi-party commit-reveal hand seed ceremony prompt (field 9).
+    SeedCeremony(SeedCeremonyEvent),
 }
 
 impl ProtoMessage for ServerEnvelope {
@@ -424,6 +454,7 @@ impl ProtoMessage for ServerEnvelope {
             Some(ServerPayload::Pong(m)) => encode_message_field(buf, 6, m),
             Some(ServerPayload::SignalUpdate(m)) => encode_message_field(buf, 7, m),
             Some(ServerPayload::Notice(m)) => encode_message_field(buf, 8, m),
+            Some(ServerPayload::SeedCeremony(m)) => encode_message_field(buf, 9, m),
             None => {}
         }
     }
@@ -506,6 +537,19 @@ impl ProtoMessage for ServerEnvelope {
                 )?;
                 Ok(true)
             }
+            9 => {
+                merge_oneof_msg(
+                    &mut self.payload,
+                    r,
+                    wt,
+                    ServerPayload::SeedCeremony,
+                    |p| match p {
+                        ServerPayload::SeedCeremony(m) => Some(m),
+                        _ => None,
+                    },
+                )?;
+                Ok(true)
+            }
             _ => Ok(false),
         })
     }
@@ -556,6 +600,10 @@ pub enum ClientPayload {
     ActivateTimebank(ActivateTimebankCmd),
     /// Configure or clear a queued pre-action before the player's turn arrives (field 12).
     SetPreAction(SetPreActionCmd),
+    /// Submit `SHA-256(client_secret)` commit for an upcoming hand (field 13).
+    SeedCommit(SeedCommitCmd),
+    /// Reveal 32-byte `client_secret` after server broadcasts commits (field 14).
+    SeedReveal(SeedRevealCmd),
 }
 
 impl ProtoMessage for ClientEnvelope {
@@ -573,6 +621,8 @@ impl ProtoMessage for ClientEnvelope {
             Some(ClientPayload::Chat(m)) => encode_message_field(buf, 10, m),
             Some(ClientPayload::ActivateTimebank(m)) => encode_message_field(buf, 11, m),
             Some(ClientPayload::SetPreAction(m)) => encode_message_field(buf, 12, m),
+            Some(ClientPayload::SeedCommit(m)) => encode_message_field(buf, 13, m),
+            Some(ClientPayload::SeedReveal(m)) => encode_message_field(buf, 14, m),
             None => {}
         }
     }
@@ -692,6 +742,32 @@ impl ProtoMessage for ClientEnvelope {
                     ClientPayload::SetPreAction,
                     |p| match p {
                         ClientPayload::SetPreAction(m) => Some(m),
+                        _ => None,
+                    },
+                )?;
+                Ok(true)
+            }
+            13 => {
+                merge_oneof_msg(
+                    &mut self.payload,
+                    r,
+                    wt,
+                    ClientPayload::SeedCommit,
+                    |p| match p {
+                        ClientPayload::SeedCommit(m) => Some(m),
+                        _ => None,
+                    },
+                )?;
+                Ok(true)
+            }
+            14 => {
+                merge_oneof_msg(
+                    &mut self.payload,
+                    r,
+                    wt,
+                    ClientPayload::SeedReveal,
+                    |p| match p {
+                        ClientPayload::SeedReveal(m) => Some(m),
                         _ => None,
                     },
                 )?;
@@ -2904,6 +2980,152 @@ impl ProtoMessage for ModerationNotice {
             1 => {
                 expect_wire_type(wt, WireType::LengthDelimited)?;
                 self.message = r.read_string()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+}
+
+/// Seated player's committed hash for the upcoming hand seed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SeatSeedCommit {
+    /// Seat index (`0..max_seats`).
+    pub seat: u32,
+    /// 32-byte `SHA-256(client_secret)` commit.
+    pub client_commit: Vec<u8>,
+}
+
+impl ProtoMessage for SeatSeedCommit {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        encode_u32_field(buf, 1, self.seat);
+        encode_bytes_field(buf, 2, &self.client_commit);
+    }
+
+    fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
+        decode_fields(reader, |field, wt, r| match field {
+            1 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.seat = r.read_u32()?;
+                Ok(true)
+            }
+            2 => {
+                expect_wire_type(wt, WireType::LengthDelimited)?;
+                self.client_commit = r.read_bytes()?.to_vec();
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+}
+
+/// Server broadcast orchestrating the pre-deal seed commit-reveal ceremony.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SeedCeremonyEvent {
+    /// Upcoming hand identifier.
+    pub hand_id: u64,
+    /// Ceremony phase (`Commit` or `Reveal`).
+    pub phase: SeedCeremonyPhase,
+    /// 32-byte `SHA-256(server_seed)` commit.
+    pub server_commit: Vec<u8>,
+    /// Collected player commits (populated in `Reveal`).
+    pub client_commits: Vec<SeatSeedCommit>,
+}
+
+impl ProtoMessage for SeedCeremonyEvent {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        encode_u64_field(buf, 1, self.hand_id);
+        encode_enum_field(buf, 2, self.phase as i32);
+        encode_bytes_field(buf, 3, &self.server_commit);
+        for c in &self.client_commits {
+            encode_message_field(buf, 4, c);
+        }
+    }
+
+    fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
+        decode_fields(reader, |field, wt, r| match field {
+            1 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.hand_id = r.read_varint()?;
+                Ok(true)
+            }
+            2 => {
+                self.phase = read_enum(r, wt)?;
+                Ok(true)
+            }
+            3 => {
+                expect_wire_type(wt, WireType::LengthDelimited)?;
+                self.server_commit = r.read_bytes()?.to_vec();
+                Ok(true)
+            }
+            4 => {
+                let mut item = SeatSeedCommit::default();
+                r.merge_submessage(wt, &mut item)?;
+                self.client_commits.push(item);
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+}
+
+/// Client commitment for the upcoming hand's RNG seed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SeedCommitCmd {
+    /// Upcoming hand identifier matching [`SeedCeremonyEvent::hand_id`].
+    pub hand_id: u64,
+    /// 32-byte `SHA-256(client_secret)` commit.
+    pub client_commit: Vec<u8>,
+}
+
+impl ProtoMessage for SeedCommitCmd {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        encode_u64_field(buf, 1, self.hand_id);
+        encode_bytes_field(buf, 2, &self.client_commit);
+    }
+
+    fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
+        decode_fields(reader, |field, wt, r| match field {
+            1 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.hand_id = r.read_varint()?;
+                Ok(true)
+            }
+            2 => {
+                expect_wire_type(wt, WireType::LengthDelimited)?;
+                self.client_commit = r.read_bytes()?.to_vec();
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+}
+
+/// Client reveal of the committed 32-byte RNG secret.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SeedRevealCmd {
+    /// Upcoming hand identifier matching [`SeedCeremonyEvent::hand_id`].
+    pub hand_id: u64,
+    /// Revealed 32 random bytes whose SHA-256 matches the previously sent commit.
+    pub client_secret: Vec<u8>,
+}
+
+impl ProtoMessage for SeedRevealCmd {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        encode_u64_field(buf, 1, self.hand_id);
+        encode_bytes_field(buf, 2, &self.client_secret);
+    }
+
+    fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
+        decode_fields(reader, |field, wt, r| match field {
+            1 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.hand_id = r.read_varint()?;
+                Ok(true)
+            }
+            2 => {
+                expect_wire_type(wt, WireType::LengthDelimited)?;
+                self.client_secret = r.read_bytes()?.to_vec();
                 Ok(true)
             }
             _ => Ok(false),

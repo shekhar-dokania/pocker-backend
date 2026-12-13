@@ -1000,7 +1000,7 @@ mod tests {
     fn pre_action_all_variants_wal_command_and_snapshot_roundtrip() {
         use poker_core::PreAction;
 
-        let store = InMemoryWalStore::new();
+        let store = FaultInjectingWalStore::new();
         let mut session = block_on(WalTableSession::create(
             store.clone(),
             TableId(99),
@@ -1115,5 +1115,72 @@ mod tests {
             assert_eq!(decoded.len(), 1);
             assert_eq!(decoded[0], entry);
         }
+    }
+
+    #[test]
+    fn seed_ceremony_inputs_wal_roundtrip_recovery_and_scrub() {
+        use poker_core::{HandId, HandSeedProof, SeedContribution};
+
+        let store = FaultInjectingWalStore::new();
+        let mut session =
+            setup_two_player_session(store.clone(), false, SnapshotPolicy::default());
+
+        let proof = HandSeedProof {
+            server_seed: "aa".repeat(32),
+            server_commit: "bb".repeat(32),
+            final_seed: "cc".repeat(32),
+            contributions: vec![
+                SeedContribution {
+                    player_id: UserId(1),
+                    seat: 0,
+                    client_commit: "11".repeat(32),
+                    client_secret: Some("22".repeat(32)),
+                    verified: true,
+                },
+                SeedContribution {
+                    player_id: UserId(2),
+                    seat: 1,
+                    client_commit: "33".repeat(32),
+                    client_secret: None,
+                    verified: false,
+                },
+            ],
+        };
+
+        block_on(session.record_seed_ceremony(HandId(1), proof.clone(), 1_900)).unwrap();
+        let seed_seq = session.wal_seq();
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0xCC; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+            2_000,
+        ))
+        .unwrap();
+
+        // Recovery before snapshot preserves seed proof in RecoveredTable / WalTableSession.
+        let (recovered, _) = block_on(WalTableSession::recover(
+            store.clone(),
+            TableId(42),
+            2_500,
+            SnapshotPolicy::default(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(recovered.seed_proofs().get(&HandId(1)), Some(&proof));
+
+        // Snapshot + scrub scrubs the WAL tail entry while preserving proof inside snapshot.
+        block_on(session.save_snapshot(2_600, None)).unwrap();
+        let scrubbed_count = block_on(session.scrub_superseded_entries()).unwrap();
+        assert!(scrubbed_count >= 2);
+        let bundle = block_on(store.load_recovery_stream(TableId(42))).unwrap();
+        assert!(bundle.entries.is_empty());
+        assert!(codec::decode_snapshot(&bundle.snapshot.unwrap().data)
+            .unwrap()
+            .seed_proofs
+            .get(&HandId(1))
+            == Some(&proof));
+        let _ = seed_seq;
     }
 }

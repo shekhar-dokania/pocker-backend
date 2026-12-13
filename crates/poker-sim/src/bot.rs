@@ -96,6 +96,7 @@ impl ClientTableMirror {
                     }
                 }
             }
+            ServerPayload::SeedCeremony(_) => {}
         }
     }
 

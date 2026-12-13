@@ -3707,11 +3707,26 @@ fn commit_reveal_fairness_publishes_hash_live_and_verifies_boards_without_leakin
         )
         .unwrap();
 
+        let test_digest = |data: &[u8]| -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (i, &b) in data.iter().enumerate() {
+                let slot = i % 32;
+                out[slot] = out[slot].wrapping_add(b).rotate_left(((i % 7) + 1) as u32);
+            }
+            out
+        };
+        let preimage = state
+            .active_fairness_preimage()
+            .expect("active hand must produce fairness preimage");
+        let computed_hash = poker_eval::hex_encode(&test_digest(preimage.as_bytes()));
+        state.set_active_fairness_hash(computed_hash.clone());
+
         let live_view = state.project_view(Some(UserId(1)));
         let live_hash = live_view
             .fairness_hash
             .clone()
-            .expect("live view must expose pre-deal fairness_hash");
+            .expect("live view must expose pre-deal fairness_hash once populated");
+        assert_eq!(live_hash, computed_hash);
         assert_eq!(live_hash.len(), 64);
 
         // Play all players to check/call to showdown.
@@ -3752,10 +3767,11 @@ fn commit_reveal_fairness_publishes_hash_live_and_verifies_boards_without_leakin
             .expect("completed hand must reveal fairness_salt");
         assert_eq!(rec_hash, live_hash);
         assert!(record.fairness_runout.len() <= poker_eval::MAX_COMMITTED_RUNOUT_CARDS);
-        assert!(poker_eval::verify_hand_fairness(
+        assert!(poker_eval::verify_hand_fairness_with(
             &record.fairness_runout,
             rec_salt,
-            rec_hash
+            rec_hash,
+            test_digest
         ));
         assert_strictly_increasing_subsequence(&record.fairness_runout, &record.board_a);
         if let Some(board_b) = &record.board_b {

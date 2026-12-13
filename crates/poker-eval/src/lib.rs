@@ -19,7 +19,9 @@ pub use eval::{
     HandDescription, HandRank,
 };
 pub use fairness::{
-    compute_hand_fairness, derive_fairness_salt, format_fairness_preimage, hex_encode, sha256,
-    sha256_hex, verify_hand_fairness, HandFairnessCommitment, MAX_COMMITTED_RUNOUT_CARDS,
+    build_final_seed_preimage, compute_final_seed_with, compute_hand_fairness_with,
+    derive_fairness_salt, extract_fairness_runout, format_fairness_preimage, hex_decode_32,
+    hex_encode, verify_hand_fairness_with, HandFairnessCommitment, MAX_COMMITTED_RUNOUT_CARDS,
+    SEED_DOMAIN_TAG,
 };
 pub use rng::ChaCha20Rng;

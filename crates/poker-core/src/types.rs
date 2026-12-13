@@ -1070,6 +1070,46 @@ pub struct CompletedHandRecord {
     pub fairness_runout: Vec<Card>,
     /// Independent 256-bit hex salt revealed after the hand.
     pub fairness_salt: Option<String>,
+    /// Multi-party commit-reveal seed proof (revealed after hand completion).
+    pub seed_proof: Option<HandSeedProof>,
+}
+
+/// Single player's commit-reveal contribution to a hand's RNG seed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SeedContribution {
+    /// Participating player ID.
+    pub player_id: UserId,
+    /// Seat index (`0..max_seats`), used for deterministic seed sorting.
+    pub seat: u8,
+    /// Client commitment hash sent in phase 1 (`SHA-256(client_secret)`, 64 hex chars).
+    pub client_commit: String,
+    /// Revealed 32-byte client secret (64 hex chars), `None` if timed out or missing.
+    pub client_secret: Option<String>,
+    /// Whether `SHA-256(client_secret) == client_commit` succeeded and was mixed into `final_seed`.
+    pub verified: bool,
+}
+
+/// Complete multi-party commit-reveal seed proof for a dealt hand.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HandSeedProof {
+    /// Revealed 32-byte OS CSPRNG server seed (64 hex chars). Kept secret server-side until hand completes.
+    pub server_seed: String,
+    /// Pre-deal SHA-256 commitment (`SHA-256(server_seed)`, 64 hex chars).
+    pub server_commit: String,
+    /// Deterministic mixed seed (`SHA-256("CP_SEED_V1" || server_seed || verified_client_secrets_by_seat)`, 64 hex chars).
+    pub final_seed: String,
+    /// Per-seat commit-reveal contributions sorted ascending by `seat`.
+    pub contributions: Vec<SeedContribution>,
+}
+
+impl CompletedHandRecord {
+    /// Returns the canonical `v1` runout commitment preimage if `fairness_salt` is present.
+    #[must_use]
+    pub fn fairness_preimage(&self) -> Option<String> {
+        self.fairness_salt
+            .as_deref()
+            .map(|salt| poker_eval::format_fairness_preimage(&self.fairness_runout, salt))
+    }
 }
 
 /// Redacted view of a participant's hole cards in [`PlayerView`].

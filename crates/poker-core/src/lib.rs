@@ -19,8 +19,8 @@ pub use state::{
 };
 pub use types::{
     BetAction, BombPotRule, ClubId, CompletedHandRecord, EngineCommand, EngineError, EngineEvent,
-    GrantId, HandId, HandParticipantRecord, HandTimelineEntry, PlayerView, Pot, PotAwardDetail,
-    PreAction, ProjectedHoleCards, SeatView, ShowMask, ShowdownEvalDetail, StraddleKind, Street,
-    TableConfig, TableId, TablePhase, TimelineEventKind, UserId, Variant, DEFAULT_RIT_OFFER_MS,
-    DEFAULT_WAITLIST_CLAIM_MS,
+    GrantId, HandId, HandParticipantRecord, HandSeedProof, HandTimelineEntry, PlayerView, Pot,
+    PotAwardDetail, PreAction, ProjectedHoleCards, SeatView, SeedContribution, ShowMask,
+    ShowdownEvalDetail, StraddleKind, Street, TableConfig, TableId, TablePhase, TimelineEventKind,
+    UserId, Variant, DEFAULT_RIT_OFFER_MS, DEFAULT_WAITLIST_CLAIM_MS,
 };

@@ -4633,6 +4633,7 @@ async fn sit_out_handler(
     .into_response())
 }
 
+#[cfg(test)]
 fn read_os_seed_from_path(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
     use std::io::Read;
     let mut seed = [0u8; 32];
@@ -4641,6 +4642,7 @@ fn read_os_seed_from_path(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
     Ok(seed)
 }
 
+#[cfg(test)]
 fn generate_hand_seed() -> std::io::Result<[u8; 32]> {
     read_os_seed_from_path(std::path::Path::new("/dev/urandom"))
 }
@@ -4665,28 +4667,9 @@ async fn start_hand_handler(
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
     ensure_club_table_member(&state, tid, claims.sub).await?;
-    let rng_seed = generate_hand_seed().map_err(|err| {
-        tracing::error!(
-            table_id = tid.0,
-            error = %err,
-            "CSPRNG /dev/urandom unavailable; refusing to start hand"
-        );
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "rng_unavailable",
-            "cryptographic randomness unavailable",
-        )
-    })?;
     let events = state
         .handle
-        .apply_table_command_async(
-            tid,
-            EngineCommand::StartHand {
-                rng_seed,
-                force_bomb_pot: false,
-                now_ms: now_ms(),
-            },
-        )
+        .start_hand_with_ceremony_async(tid, false)
         .await?;
     Ok(Json(serde_json::json!({
         "table_id": tid.0,
@@ -5118,6 +5101,36 @@ fn build_hand_replay_json(
         _ => serde_json::Value::Null,
     };
 
+    let seed_ceremony_json = match &replay.seed_proof {
+        Some(proof) => {
+            let verification = crate::fairness::verify_redacted_replay_deal(replay);
+            let contribs: Vec<serde_json::Value> = proof
+                .contributions
+                .iter()
+                .map(|c| {
+                    let mut obj = serde_json::json!({
+                        "seat": c.seat,
+                        "client_commit": c.client_commit,
+                        "client_secret": c.client_secret,
+                        "verified": c.verified,
+                    });
+                    if !replay.anonymized {
+                        obj["player_id"] = serde_json::json!(c.player_id.0);
+                    }
+                    obj
+                })
+                .collect();
+            serde_json::json!({
+                "server_seed": proof.server_seed,
+                "server_commit": proof.server_commit,
+                "final_seed": proof.final_seed,
+                "contributions": contribs,
+                "verification": verification,
+            })
+        }
+        None => serde_json::Value::Null,
+    };
+
     serde_json::json!({
         "hand_id": replay.hand_id.0,
         "table_id": replay.table_id.0,
@@ -5141,6 +5154,7 @@ fn build_hand_replay_json(
         "anonymized": replay.anonymized,
         "text_summary": replay.text_summary,
         "fairness": fairness_json,
+        "seed_ceremony": seed_ceremony_json,
     })
 }
 

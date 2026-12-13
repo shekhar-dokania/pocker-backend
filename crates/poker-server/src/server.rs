@@ -801,6 +801,19 @@ impl ServerHandle {
             .map_err(ServerError::Engine)
     }
 
+    /// Run the multi-party commit-reveal seed ceremony and start the next hand asynchronously.
+    pub async fn start_hand_with_ceremony_async(
+        &self,
+        table_id: TableId,
+        force_bomb_pot: bool,
+    ) -> Result<Vec<EngineEvent>, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .start_hand_with_ceremony_async(force_bomb_pot, now_ms())
+            .await
+            .map_err(ServerError::Engine)
+    }
+
     /// List metadata for all active tables hosted on this node.
     pub fn list_active_tables(&self) -> Vec<crate::actor::TableMetadata> {
         let guard = self.registry.read().expect("registry rwlock poisoned");
@@ -1190,6 +1203,18 @@ impl ServerHandle {
         let handle = self.get_actor(table_id)?;
         handle.set_all_in_runout_step_ms(step_ms);
         Ok(())
+    }
+
+    /// Override per-phase seed ceremony timeout in milliseconds for tests.
+    pub fn set_table_seed_ceremony_timeout_ms(
+        &self,
+        table_id: TableId,
+        timeout_ms: u64,
+    ) -> Result<(), ServerError> {
+        let handle = self.get_actor(table_id)?;
+        handle
+            .set_seed_ceremony_timeout_ms(timeout_ms)
+            .map_err(ServerError::Engine)
     }
 
     /// Trigger a deterministic 15-minute billing tick on `table_id`.

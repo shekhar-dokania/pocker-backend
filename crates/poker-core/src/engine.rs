@@ -846,7 +846,8 @@ fn start_hand(
         }
     }
 
-    let fairness = poker_eval::compute_hand_fairness(rng_seed, deck.remaining());
+    let fairness_runout = poker_eval::extract_fairness_runout(deck.remaining());
+    let fairness_salt = poker_eval::derive_fairness_salt(rng_seed);
 
     let is_bomb_pot = bomb_pot.is_some();
     let is_double_board = bomb_pot.is_some_and(|b| b.double_board);
@@ -967,9 +968,9 @@ fn start_hand(
             rit_offer: None,
             timers: TurnTimerState::default(),
             timeline,
-            fairness_hash: fairness.hash,
-            fairness_runout: fairness.runout,
-            fairness_salt: fairness.salt,
+            fairness_hash: None,
+            fairness_runout: fairness_runout.clone(),
+            fairness_salt: fairness_salt.clone(),
         });
 
         if players_with_chips(&state.seats) <= 1 {
@@ -1196,9 +1197,9 @@ fn start_hand(
         rit_offer: None,
         timers: TurnTimerState::default(),
         timeline,
-        fairness_hash: fairness.hash,
-        fairness_runout: fairness.runout,
-        fairness_salt: fairness.salt,
+        fairness_hash: None,
+        fairness_runout,
+        fairness_salt,
     });
 
     if betting_round_done(&state.seats, current_bet) {
@@ -2316,9 +2317,10 @@ fn complete_hand(
         board_b: hand.board_b,
         participants,
         timeline: hand.timeline,
-        fairness_hash: Some(hand.fairness_hash),
+        fairness_hash: hand.fairness_hash,
         fairness_runout: hand.fairness_runout,
         fairness_salt: Some(hand.fairness_salt),
+        seed_proof: None,
     };
 
     state.phase = TablePhase::BetweenHands;

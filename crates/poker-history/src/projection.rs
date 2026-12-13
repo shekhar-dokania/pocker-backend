@@ -84,6 +84,7 @@ pub fn project_hand(
         fairness_hash: record.fairness_hash.clone(),
         fairness_runout: record.fairness_runout.clone(),
         fairness_salt: record.fairness_salt.clone(),
+        seed_proof: record.seed_proof.clone(),
     };
 
     replay.text_summary = render_text_summary(&replay);

@@ -88,6 +88,7 @@ message ServerEnvelope {
     Pong pong = 6;
     SignalMapUpdate signal_update = 7;
     SessionNotice notice = 8;  // e.g. LowCreditsWarning, TakenOverByNewDevice
+    SeedCeremonyEvent seed_ceremony = 9; // Multi-party commit-reveal hand seed ceremony
   }
 }
 
@@ -106,7 +107,42 @@ message ClientEnvelope {
     ChatCommand chat = 10;      // Text chat or quick preset reaction ID
     ActivateTimebankCmd activate_timebank = 11; // Manually activate personal timebank
     SetPreActionCmd set_pre_action = 12; // Configure or clear queued pre-action
+    SeedCommitCmd seed_commit = 13; // Submit SHA-256(client_secret) commit for upcoming hand
+    SeedRevealCmd seed_reveal = 14; // Reveal 32-byte client_secret after commits broadcast
   }
+}
+
+// Phase of the pre-deal multi-party commit-reveal seed ceremony.
+enum SeedCeremonyPhase {
+  SEED_CEREMONY_UNSPECIFIED = 0;
+  SEED_CEREMONY_COMMIT = 1;
+  SEED_CEREMONY_REVEAL = 2;
+}
+
+// Seated player's committed hash for the upcoming hand seed.
+message SeatSeedCommit {
+  uint32 seat = 1;
+  bytes client_commit = 2; // 32-byte SHA-256(client_secret)
+}
+
+// Server broadcast orchestrating the pre-deal seed commit-reveal ceremony.
+message SeedCeremonyEvent {
+  uint64 hand_id = 1;
+  SeedCeremonyPhase phase = 2;
+  bytes server_commit = 3; // 32-byte SHA-256(server_seed)
+  repeated SeatSeedCommit client_commits = 4; // Populated in SEED_CEREMONY_REVEAL
+}
+
+// Client commitment for the upcoming hand's RNG seed.
+message SeedCommitCmd {
+  uint64 hand_id = 1;
+  bytes client_commit = 2; // 32-byte SHA-256(client_secret)
+}
+
+// Client reveal of the committed 32-byte RNG secret.
+message SeedRevealCmd {
+  uint64 hand_id = 1;
+  bytes client_secret = 2; // 32 random bytes
 }
 
 // Configure or clear a queued pre-action before the player's turn arrives.

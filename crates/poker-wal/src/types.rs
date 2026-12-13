@@ -72,6 +72,13 @@ pub enum WalPayload {
     LedgerGrant(TransferId),
     /// Sensitive payload redacted/scrubbed after snapshot compaction window expiry.
     Scrubbed,
+    /// Pre-deal multi-party commit-reveal inputs persisted alongside `StartHand`.
+    SeedCeremonyInputs {
+        /// Hand identifier this proof belongs to.
+        hand_id: poker_core::HandId,
+        /// Complete seed ceremony proof (server seed + commit + final seed + seat contributions).
+        proof: poker_core::HandSeedProof,
+    },
 }
 
 /// Single ordered Write-Ahead Log record keyed by `(table_id, wal_seq)`.
@@ -146,6 +153,8 @@ pub struct RecoveredTable {
     pub applied_billing_ticks: BTreeSet<u64>,
     /// Idempotent set of already-recorded [`TransferId`] ledger grant checkpoints.
     pub applied_ledger_grants: BTreeSet<TransferId>,
+    /// Rehydrated commit-reveal seed proofs keyed by `HandId`.
+    pub seed_proofs: std::collections::BTreeMap<poker_core::HandId, poker_core::HandSeedProof>,
 }
 
 /// Errors produced by [`crate::WalStore`], snapshot codecs, encryption, and recovery.

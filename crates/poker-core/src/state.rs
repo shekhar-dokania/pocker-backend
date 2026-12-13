@@ -155,12 +155,21 @@ pub struct HandState {
     pub timers: TurnTimerState,
     /// Ordered timeline of hand events for `CompletedHandRecord`.
     pub timeline: Vec<HandTimelineEntry>,
-    /// Live SHA-256 commitment hash over upcoming community cards + secret salt.
-    pub fairness_hash: String,
+    /// Live SHA-256 commitment hash over upcoming community cards + secret salt
+    /// (populated by the server using `ring::digest::SHA256`).
+    pub fairness_hash: Option<String>,
     /// Committed top undealt cards (<= 10) revealed only in `CompletedHandRecord`.
     pub fairness_runout: Vec<Card>,
     /// Secret 256-bit salt (64 hex chars) revealed only after hand completion.
     pub fairness_salt: String,
+}
+
+impl HandState {
+    /// Returns the canonical `v1` runout commitment preimage for this active hand.
+    #[must_use]
+    pub fn fairness_preimage(&self) -> String {
+        poker_eval::format_fairness_preimage(&self.fairness_runout, &self.fairness_salt)
+    }
 }
 
 /// Queued manual bomb pot parameters for the next hand.
@@ -287,6 +296,34 @@ impl TableState {
     /// Return the most recently completed hand record, if any.
     pub fn last_hand_record(&self) -> Option<&CompletedHandRecord> {
         self.last_hand.as_ref().map(|ctx| &ctx.record)
+    }
+
+    /// Return the canonical `v1` runout preimage for the currently active hand, if any.
+    pub fn active_fairness_preimage(&self) -> Option<String> {
+        self.hand.as_ref().map(HandState::fairness_preimage)
+    }
+
+    /// Store the server-computed SHA-256 runout commitment hash on the active hand.
+    pub fn set_active_fairness_hash(&mut self, hash: String) {
+        if let Some(hand) = self.hand.as_mut() {
+            hand.fairness_hash = Some(hash);
+        }
+    }
+
+    /// Backfill `fairness_hash` and `seed_proof` on `last_hand.record` after hand completion.
+    pub fn enrich_last_hand_fairness(
+        &mut self,
+        fairness_hash: Option<String>,
+        seed_proof: Option<crate::types::HandSeedProof>,
+    ) {
+        if let Some(last) = self.last_hand.as_mut() {
+            if let Some(hash) = fairness_hash {
+                last.record.fairness_hash = Some(hash);
+            }
+            if let Some(proof) = seed_proof {
+                last.record.seed_proof = Some(proof);
+            }
+        }
     }
 
     /// Shift active deadlines forward by `downtime_ms` (used by `poker-wal` failover rehydration).
@@ -510,6 +547,6 @@ pub fn project_view(state: &TableState, viewer: Option<UserId>) -> PlayerView {
             .and_then(|ctx| ctx.rabbit_hunt_cards.clone()),
         waitlist: state.waitlist.iter().map(|w| w.player_id).collect(),
         seats,
-        fairness_hash: state.hand.as_ref().map(|h| h.fairness_hash.clone()),
+        fairness_hash: state.hand.as_ref().and_then(|h| h.fairness_hash.clone()),
     }
 }

@@ -15,11 +15,12 @@ use poker_billing::{
 };
 use poker_clubs::{ClubPort, FloorPermission};
 use poker_core::{
-    project_view, BetAction, ClubId, EngineCommand, EngineEvent, GrantId, PlayerView,
-    PreAction, ProjectedHoleCards, ShowMask as CoreShowMask, Street as CoreStreet, TableConfig,
-    TableId, TablePhase, TableState, TimelineEventKind, UserId, Variant,
+    project_view, BetAction, ClubId, EngineCommand, EngineEvent, GrantId, HandId, HandSeedProof,
+    PlayerView, PreAction, ProjectedHoleCards, SeedContribution, ShowMask as CoreShowMask,
+    Street as CoreStreet, TableConfig, TableId, TablePhase, TableState, TimelineEventKind,
+    UserId, Variant,
 };
-use poker_eval::{compute_all_in_equity_bps, Card, EquityVariant};
+use poker_eval::{compute_all_in_equity_bps, hex_encode, Card, EquityVariant};
 use poker_history::HistorySink;
 use poker_ledger::{LedgerPort, PlayerSessionClose, SessionId, TransferId};
 use poker_proto::{
@@ -27,10 +28,11 @@ use poker_proto::{
     ChatContent, ChatEvent, ClientEnvelope, ClientPayload, DealEvent, DoubleBoardAwardEvent,
     FloorControlKind, GameVariant, HydrationPlan, JoinOrResume, LowCreditsWarning,
     ModerationNotice, Pong, PotView, PreActionKind, RabbitHuntEvent, RevealedHand, RitOfferEvent,
-    SeatSignal, SeatStatus, SeatView, ServerEnvelope, ServerPayload, SessionNotice,
-    SessionNoticeKind, ShowMask as ProtoShowMask, SignalMapUpdate, SignalQuality,
-    Street as ProtoStreet, TableDelta, TableDeltaKind, TablePausedNotice, TableSnapshot,
-    TakenOverByNewDevice, DELTA_RING_BUFFER_CAPACITY,
+    SeatSeedCommit, SeatSignal, SeatStatus, SeatView, SeedCeremonyEvent, SeedCeremonyPhase,
+    SeedCommitCmd, SeedRevealCmd, ServerEnvelope, ServerPayload, SessionNotice, SessionNoticeKind,
+    ShowMask as ProtoShowMask, SignalMapUpdate, SignalQuality, Street as ProtoStreet, TableDelta,
+    TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
+    DELTA_RING_BUFFER_CAPACITY,
 };
 use poker_wal::{
     BoxFuture as WalBoxFuture, SnapshotPolicy, WalEntry, WalError, WalSnapshotRecord, WalStore,
@@ -420,6 +422,20 @@ pub enum ActorInput {
         /// Optional completion signal.
         reply: oneshot::Sender<()>,
     },
+    /// Run the pre-deal multi-party commit-reveal seed ceremony and start the next hand.
+    StartHandWithCeremony {
+        /// Force bomb pot if configured.
+        force_bomb_pot: bool,
+        /// Server timestamp in milliseconds.
+        timestamp_ms: u64,
+        /// Async reply channel resolving once `StartHand` is applied.
+        reply: oneshot::Sender<Result<Vec<EngineEvent>, String>>,
+    },
+    /// Override the commit/reveal seed ceremony timeout window (in ms, >= 10ms) for testing.
+    SetSeedCeremonyTimeoutMs {
+        /// Timeout in milliseconds per phase.
+        timeout_ms: u64,
+    },
 }
 
 /// Handle to a running single-writer [`TableActor`].
@@ -464,6 +480,31 @@ impl TableActorHandle {
         tokio::task::spawn_blocking(move || handle.apply_command(cmd, timestamp_ms))
             .await
             .map_err(|e| format!("apply_command task join error: {e}"))?
+    }
+
+    /// Run the pre-deal multi-party commit-reveal seed ceremony and apply `StartHand`.
+    pub async fn start_hand_with_ceremony_async(
+        &self,
+        force_bomb_pot: bool,
+        timestamp_ms: u64,
+    ) -> Result<Vec<EngineEvent>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::StartHandWithCeremony {
+                force_bomb_pot,
+                timestamp_ms,
+                reply,
+            })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped reply".to_owned())?
+    }
+
+    /// Override per-phase commit/reveal ceremony timeout in milliseconds (testing hook).
+    pub fn set_seed_ceremony_timeout_ms(&self, timeout_ms: u64) -> Result<(), String> {
+        self.tx
+            .send(ActorInput::SetSeedCeremonyTimeoutMs { timeout_ms })
+            .map_err(|_| "table actor offline".to_owned())
     }
 
     /// Fetch a strictly redacted [`PlayerView`] from the actor.
@@ -809,6 +850,12 @@ struct TableActor {
     pending_chip_requests: Vec<PendingChipRequest>,
     /// Monotonic counter for `PendingChipRequest::request_id`.
     next_chip_request_id: u64,
+    /// In-flight pre-deal commit-reveal ceremony (before `StartHand`).
+    pending_seed_ceremony: Option<PendingSeedCeremony>,
+    /// Per-phase Commit/Reveal timeout window in milliseconds.
+    seed_ceremony_timeout_ms: u64,
+    /// Authoritative seed ceremony proofs held server-side until each hand completes.
+    active_seed_proofs: HashMap<HandId, HandSeedProof>,
 }
 
 #[derive(Clone, Debug)]
@@ -858,6 +905,42 @@ struct PendingAllInRunout {
     post_events: Vec<EngineEvent>,
     next_step_at_ms: u64,
     fairness_hash: String,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SeedCeremonyStage {
+    Commit,
+    Reveal,
+}
+
+struct SeedContributorSlot {
+    player_id: UserId,
+    seat: u8,
+    commit: Option<[u8; 32]>,
+    secret: Option<[u8; 32]>,
+    revealed: bool,
+    verified: bool,
+}
+
+struct PendingSeedCeremony {
+    hand_id: HandId,
+    force_bomb_pot: bool,
+    server_seed: [u8; 32],
+    server_commit: [u8; 32],
+    stage: SeedCeremonyStage,
+    deadline_ms: u64,
+    slots: Vec<SeedContributorSlot>,
+    reply: Option<oneshot::Sender<Result<Vec<EngineEvent>, String>>>,
+}
+
+const DEFAULT_SEED_CEREMONY_TIMEOUT_MS: u64 = 2_000;
+
+fn configured_seed_ceremony_timeout_ms() -> u64 {
+    std::env::var("POKER_SEED_CEREMONY_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.max(10))
+        .unwrap_or(DEFAULT_SEED_CEREMONY_TIMEOUT_MS)
 }
 
 const AUTO_DEAL_DELAY_MS: u64 = 5_000;
@@ -921,12 +1004,21 @@ fn generate_auto_deal_seed() -> std::io::Result<[u8; 32]> {
 
 impl TableActor {
     fn new(
-        wal: WalTableSession<SharedWalStore>,
+        mut wal: WalTableSession<SharedWalStore>,
         metadata: TableMetadata,
         node_id: String,
         ports: ActorPorts,
         initial_server_seq: u64,
     ) -> Self {
+        if let Some(preimage) = wal.state().active_fairness_preimage() {
+            let hash = crate::fairness::sha256_hex(preimage.as_bytes());
+            wal.set_active_fairness_hash(hash);
+        }
+        let active_seed_proofs: HashMap<HandId, HandSeedProof> = wal
+            .seed_proofs()
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
         let mut meter = SessionMeter {
             paused_zero_balance: wal.state().paused
                 && wal.state().pause_reason.as_deref() == Some("Hosting credits depleted"),
@@ -977,6 +1069,9 @@ impl TableActor {
             all_in_runout_step_override_ms: configured_all_in_step_override_ms(),
             pending_chip_requests: Vec::new(),
             next_chip_request_id: 1,
+            pending_seed_ceremony: None,
+            seed_ceremony_timeout_ms: configured_seed_ceremony_timeout_ms(),
+            active_seed_proofs,
         }
     }
 
@@ -997,6 +1092,7 @@ impl TableActor {
 
     fn maybe_arm_auto_deal(&mut self, t_ms: u64) {
         if self.pending_runout.is_none()
+            && self.pending_seed_ceremony.is_none()
             && self.auto_deal_deadline_ms.is_none()
             && self.wal.state().hand_counter > 0
             && self.wal.state().hand.is_none()
@@ -1005,6 +1101,416 @@ impl TableActor {
             && self.eligible_non_leaving_count() >= 2
         {
             self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+        }
+    }
+
+    fn sync_active_fairness_hash(&mut self) {
+        if let Some(preimage) = self.wal.state().active_fairness_preimage() {
+            let hash = crate::fairness::sha256_hex(preimage.as_bytes());
+            self.wal.set_active_fairness_hash(hash);
+        }
+    }
+
+    fn cancel_pending_seed_ceremony(&mut self, reason: &str) {
+        if let Some(ceremony) = self.pending_seed_ceremony.take() {
+            if let Some(reply) = ceremony.reply {
+                let _ = reply.send(Err(reason.to_owned()));
+            }
+        }
+    }
+
+    async fn begin_seed_ceremony(
+        &mut self,
+        force_bomb_pot: bool,
+        t_ms: u64,
+        reply: Option<oneshot::Sender<Result<Vec<EngineEvent>, String>>>,
+    ) {
+        if self.pending_seed_ceremony.is_some() {
+            if let Some(tx) = reply {
+                let _ = tx.send(Err("Seed ceremony already in progress".to_owned()));
+            }
+            return;
+        }
+        if self.wal.state().hand.is_some() || self.pending_runout.is_some() {
+            if let Some(tx) = reply {
+                let _ = tx.send(Err("HandAlreadyActive".to_owned()));
+            }
+            return;
+        }
+        if self.wal.state().paused || self.pending_terminate {
+            if let Some(tx) = reply {
+                let _ = tx.send(Err("TablePaused".to_owned()));
+            }
+            return;
+        }
+        if self.eligible_non_leaving_count() < 2 {
+            if let Some(tx) = reply {
+                let _ = tx.send(Err("NotEnoughPlayers".to_owned()));
+            }
+            return;
+        }
+
+        let server_seed = match generate_auto_deal_seed() {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(
+                    table_id = self.metadata.table_id.0,
+                    error = %err,
+                    "CSPRNG /dev/urandom unavailable; aborting hand deal"
+                );
+                if reply.is_none() {
+                    self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(Err(format!("CSPRNG entropy unavailable: {err}")));
+                }
+                return;
+            }
+        };
+
+        let server_commit = crate::fairness::sha256(&server_seed);
+        let hand_id = HandId(self.wal.state().hand_counter + 1);
+        let slots: Vec<SeedContributorSlot> = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let s = slot.as_ref()?;
+                if s.stack > 0
+                    && s.connected
+                    && !s.sitting_out
+                    && !s.leaving_after_hand
+                    && self.user_conns.contains_key(&s.player_id)
+                {
+                    Some(SeedContributorSlot {
+                        player_id: s.player_id,
+                        seat: idx as u8,
+                        commit: None,
+                        secret: None,
+                        revealed: false,
+                        verified: false,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if slots.is_empty() {
+            self.finalize_seed_ceremony_with_inputs(
+                hand_id,
+                force_bomb_pot,
+                server_seed,
+                server_commit,
+                Vec::new(),
+                Vec::new(),
+                reply,
+                t_ms,
+            )
+            .await;
+            return;
+        }
+
+        self.auto_deal_deadline_ms = None;
+        let commit_env = ServerEnvelope::new(
+            self.server_seq,
+            t_ms,
+            ServerPayload::SeedCeremony(SeedCeremonyEvent {
+                hand_id: hand_id.0,
+                phase: SeedCeremonyPhase::SeedCeremonyCommit,
+                server_commit: server_commit.to_vec(),
+                client_commits: Vec::new(),
+            }),
+        );
+        for slot in &slots {
+            if let Some(conn_id) = self.user_conns.get(&slot.player_id) {
+                if let Some(client) = self.clients.get(conn_id) {
+                    client.outbound.push_envelope(&commit_env);
+                }
+            }
+        }
+
+        self.pending_seed_ceremony = Some(PendingSeedCeremony {
+            hand_id,
+            force_bomb_pot,
+            server_seed,
+            server_commit,
+            stage: SeedCeremonyStage::Commit,
+            deadline_ms: t_ms.saturating_add(self.seed_ceremony_timeout_ms),
+            slots,
+            reply,
+        });
+    }
+
+    async fn handle_seed_commit(&mut self, user_id: UserId, cmd: SeedCommitCmd, t_ms: u64) {
+        let Some(ceremony) = self.pending_seed_ceremony.as_mut() else {
+            return;
+        };
+        if ceremony.stage != SeedCeremonyStage::Commit || ceremony.hand_id.0 != cmd.hand_id {
+            return;
+        }
+        if cmd.client_commit.len() != 32 {
+            tracing::warn!(
+                table_id = self.metadata.table_id.0,
+                hand_id = cmd.hand_id,
+                player_id = user_id.0,
+                len = cmd.client_commit.len(),
+                "ignoring malformed SeedCommit length"
+            );
+            return;
+        }
+        let mut commit_32 = [0u8; 32];
+        commit_32.copy_from_slice(&cmd.client_commit);
+        if let Some(slot) = ceremony
+            .slots
+            .iter_mut()
+            .find(|s| s.player_id == user_id && s.commit.is_none())
+        {
+            slot.commit = Some(commit_32);
+        }
+        self.maybe_advance_seed_ceremony(t_ms).await;
+    }
+
+    async fn handle_seed_reveal(&mut self, user_id: UserId, cmd: SeedRevealCmd, t_ms: u64) {
+        let Some(ceremony) = self.pending_seed_ceremony.as_mut() else {
+            return;
+        };
+        if ceremony.stage != SeedCeremonyStage::Reveal || ceremony.hand_id.0 != cmd.hand_id {
+            return;
+        }
+        if let Some(slot) = ceremony
+            .slots
+            .iter_mut()
+            .find(|s| s.player_id == user_id && s.commit.is_some() && !s.revealed)
+        {
+            slot.revealed = true;
+            if cmd.client_secret.len() == 32 {
+                let mut secret_32 = [0u8; 32];
+                secret_32.copy_from_slice(&cmd.client_secret);
+                let expected = slot.commit.unwrap_or([0u8; 32]);
+                let valid = crate::fairness::sha256(&secret_32) == expected;
+                slot.secret = Some(secret_32);
+                slot.verified = valid;
+                if !valid {
+                    tracing::warn!(
+                        table_id = self.metadata.table_id.0,
+                        hand_id = cmd.hand_id,
+                        player_id = user_id.0,
+                        seat = slot.seat,
+                        "seed reveal SHA-256 mismatch; excluding client secret from final seed"
+                    );
+                }
+            } else {
+                slot.verified = false;
+                tracing::warn!(
+                    table_id = self.metadata.table_id.0,
+                    hand_id = cmd.hand_id,
+                    player_id = user_id.0,
+                    seat = slot.seat,
+                    len = cmd.client_secret.len(),
+                    "invalid client_secret length during seed reveal; excluding from final seed"
+                );
+            }
+        }
+        self.maybe_advance_seed_ceremony(t_ms).await;
+    }
+
+    async fn maybe_advance_seed_ceremony(&mut self, t_ms: u64) {
+        let Some(ceremony_stage) = self.pending_seed_ceremony.as_ref().map(|c| c.stage) else {
+            return;
+        };
+        match ceremony_stage {
+            SeedCeremonyStage::Commit => {
+                let state = self.wal.state();
+                let all_committed = self
+                    .pending_seed_ceremony
+                    .as_ref()
+                    .is_some_and(|c| {
+                        c.slots.iter().all(|slot| {
+                            if slot.commit.is_some() {
+                                return true;
+                            }
+                            let still_connected = self.user_conns.contains_key(&slot.player_id);
+                            let still_eligible = state
+                                .seats
+                                .get(slot.seat as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| {
+                                    s.player_id == slot.player_id
+                                        && s.stack > 0
+                                        && s.connected
+                                        && !s.sitting_out
+                                        && !s.leaving_after_hand
+                                });
+                            !still_connected || !still_eligible
+                        })
+                    });
+                let expired = self
+                    .pending_seed_ceremony
+                    .as_ref()
+                    .is_some_and(|c| t_ms >= c.deadline_ms);
+                if !all_committed && !expired {
+                    return;
+                }
+                let has_any_commits = self
+                    .pending_seed_ceremony
+                    .as_ref()
+                    .is_some_and(|c| c.slots.iter().any(|s| s.commit.is_some()));
+                if !has_any_commits {
+                    if let Some(ceremony) = self.pending_seed_ceremony.take() {
+                        self.finalize_seed_ceremony(ceremony, t_ms).await;
+                    }
+                    return;
+                }
+                if let Some(c) = self.pending_seed_ceremony.as_mut() {
+                    c.stage = SeedCeremonyStage::Reveal;
+                    c.deadline_ms = t_ms.saturating_add(self.seed_ceremony_timeout_ms);
+                    let client_commits: Vec<SeatSeedCommit> = c
+                        .slots
+                        .iter()
+                        .filter_map(|s| {
+                            s.commit.map(|hash| SeatSeedCommit {
+                                seat: u32::from(s.seat),
+                                client_commit: hash.to_vec(),
+                            })
+                        })
+                        .collect();
+                    let reveal_env = ServerEnvelope::new(
+                        self.server_seq,
+                        t_ms,
+                        ServerPayload::SeedCeremony(SeedCeremonyEvent {
+                            hand_id: c.hand_id.0,
+                            phase: SeedCeremonyPhase::SeedCeremonyReveal,
+                            server_commit: c.server_commit.to_vec(),
+                            client_commits,
+                        }),
+                    );
+                    for client in self.clients.values() {
+                        client.outbound.push_envelope(&reveal_env);
+                    }
+                }
+            }
+            SeedCeremonyStage::Reveal => {
+                let all_revealed = self.pending_seed_ceremony.as_ref().is_some_and(|c| {
+                    c.slots.iter().all(|slot| {
+                        slot.commit.is_none()
+                            || slot.revealed
+                            || !self.user_conns.contains_key(&slot.player_id)
+                    })
+                });
+                let expired = self
+                    .pending_seed_ceremony
+                    .as_ref()
+                    .is_some_and(|c| t_ms >= c.deadline_ms);
+                if all_revealed || expired {
+                    if let Some(ceremony) = self.pending_seed_ceremony.take() {
+                        self.finalize_seed_ceremony(ceremony, t_ms).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finalize_seed_ceremony(&mut self, ceremony: PendingSeedCeremony, t_ms: u64) {
+        let mut committed: Vec<SeedContributorSlot> = ceremony
+            .slots
+            .into_iter()
+            .filter(|s| s.commit.is_some())
+            .collect();
+        committed.sort_by_key(|s| s.seat);
+
+        let mut contributions = Vec::with_capacity(committed.len());
+        let mut verified_secrets = Vec::new();
+        for slot in committed {
+            let commit_bytes = slot.commit.unwrap_or([0u8; 32]);
+            if slot.verified {
+                if let Some(sec) = slot.secret {
+                    verified_secrets.push(sec);
+                }
+            }
+            contributions.push(SeedContribution {
+                player_id: slot.player_id,
+                seat: slot.seat,
+                client_commit: hex_encode(&commit_bytes),
+                client_secret: slot.secret.as_ref().map(|s| hex_encode(s)),
+                verified: slot.verified,
+            });
+        }
+
+        self.finalize_seed_ceremony_with_inputs(
+            ceremony.hand_id,
+            ceremony.force_bomb_pot,
+            ceremony.server_seed,
+            ceremony.server_commit,
+            contributions,
+            verified_secrets,
+            ceremony.reply,
+            t_ms,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_seed_ceremony_with_inputs(
+        &mut self,
+        hand_id: HandId,
+        force_bomb_pot: bool,
+        server_seed: [u8; 32],
+        server_commit: [u8; 32],
+        contributions: Vec<SeedContribution>,
+        verified_secrets: Vec<[u8; 32]>,
+        reply: Option<oneshot::Sender<Result<Vec<EngineEvent>, String>>>,
+        t_ms: u64,
+    ) {
+        if self.wal.state().hand.is_some()
+            || self.pending_runout.is_some()
+            || self.wal.state().paused
+            || self.pending_terminate
+            || self.eligible_non_leaving_count() < 2
+        {
+            if let Some(tx) = reply {
+                let _ = tx.send(Err("Cannot start hand: table state changed".to_owned()));
+            }
+            return;
+        }
+
+        let final_seed = crate::fairness::compute_final_seed(server_seed, &verified_secrets);
+        let proof = HandSeedProof {
+            server_seed: hex_encode(&server_seed),
+            server_commit: hex_encode(&server_commit),
+            final_seed: hex_encode(&final_seed),
+            contributions,
+        };
+
+        if let Err(err) = self
+            .wal
+            .record_seed_ceremony(hand_id, proof.clone(), t_ms)
+            .await
+        {
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(format!("WAL seed ceremony record failed: {err}")));
+            }
+            return;
+        }
+        self.active_seed_proofs.insert(hand_id, proof);
+
+        let res = self
+            .apply_and_broadcast(
+                EngineCommand::StartHand {
+                    rng_seed: final_seed,
+                    force_bomb_pot,
+                    now_ms: t_ms,
+                },
+                t_ms,
+            )
+            .await;
+        if res.is_err() {
+            self.active_seed_proofs.remove(&hand_id);
+        }
+        if let Some(tx) = reply {
+            let _ = tx.send(res);
         }
     }
 
@@ -1279,6 +1785,17 @@ impl TableActor {
             }
             ActorInput::SetAllInRunoutStepMs { step_ms } => {
                 self.all_in_runout_step_override_ms = step_ms;
+            }
+            ActorInput::StartHandWithCeremony {
+                force_bomb_pot,
+                timestamp_ms,
+                reply,
+            } => {
+                self.begin_seed_ceremony(force_bomb_pot, timestamp_ms, Some(reply))
+                    .await;
+            }
+            ActorInput::SetSeedCeremonyTimeoutMs { timeout_ms } => {
+                self.seed_ceremony_timeout_ms = timeout_ms.max(10);
             }
             ActorInput::SubmitChipRequest {
                 kind,
@@ -1706,6 +2223,7 @@ impl TableActor {
                 }
                 self.broadcast_snapshots_to_all(t_ms);
             }
+            self.maybe_advance_seed_ceremony(t_ms).await;
         } else {
             self.clients.remove(&conn_id);
         }
@@ -2069,6 +2587,12 @@ impl TableActor {
                 if let Some(client) = self.clients.get(&conn_id) {
                     client.outbound.push_envelope(&snap);
                 }
+            }
+            ClientPayload::SeedCommit(cmd) => {
+                self.handle_seed_commit(user_id, cmd, t_ms).await;
+            }
+            ClientPayload::SeedReveal(cmd) => {
+                self.handle_seed_reveal(user_id, cmd, t_ms).await;
             }
         }
     }
@@ -2627,11 +3151,26 @@ impl TableActor {
         };
 
         let is_explicit_sit_out = matches!(cmd, EngineCommand::SetSitOut { .. });
-        let events = self
+        let mut events = self
             .wal
             .apply_command(cmd, timestamp_ms)
             .await
             .map_err(|e| format!("{e}"))?;
+        self.sync_active_fairness_hash();
+        for ev in &mut events {
+            if let EngineEvent::HandCompleted(rec) = ev {
+                if rec.fairness_hash.is_none() {
+                    if let Some(preimage) = rec.fairness_preimage() {
+                        rec.fairness_hash = Some(crate::fairness::sha256_hex(preimage.as_bytes()));
+                    }
+                }
+                if rec.seed_proof.is_none() {
+                    rec.seed_proof = self.active_seed_proofs.get(&rec.hand_id).cloned();
+                }
+                self.wal
+                    .enrich_last_hand_fairness(rec.fairness_hash.clone(), rec.seed_proof.clone());
+            }
+        }
         if is_explicit_sit_out {
             self.record_human_activity(timestamp_ms);
         }
@@ -3019,7 +3558,7 @@ impl TableActor {
                             .state()
                             .hand
                             .as_ref()
-                            .map(|h| h.fairness_hash.clone())
+                            .and_then(|h| h.fairness_hash.clone())
                             .unwrap_or_default(),
                     })),
                 };
@@ -3104,7 +3643,7 @@ impl TableActor {
                             fairness_hash: state
                                 .hand
                                 .as_ref()
-                                .map(|h| h.fairness_hash.clone())
+                                .and_then(|h| h.fairness_hash.clone())
                                 .or_else(|| {
                                     state
                                         .last_hand
@@ -3295,6 +3834,7 @@ impl TableActor {
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::HandCompleted(record) => {
+                self.active_seed_proofs.remove(&record.hand_id);
                 for p in &record.participants {
                     *self.session_hands_played.entry(p.player_id).or_insert(0) += 1;
                 }
@@ -3335,6 +3875,7 @@ impl TableActor {
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::TablePaused { reason } => {
+                self.cancel_pending_seed_ceremony("TablePaused");
                 self.auto_deal_deadline_ms = None;
                 if !self.meter.suppress_next_pause_notice {
                     let notice = ServerEnvelope::new(
@@ -3643,6 +4184,7 @@ impl TableActor {
         if self.pending_runout.is_some() {
             self.advance_pending_runout_if_due(cur_ms).await;
         }
+        self.maybe_advance_seed_ceremony(cur_ms).await;
 
         // Drive core FSM timers when a hand or waitlist offer is active.
         let needs_fsm_tick = !self.wal.state().paused
@@ -3666,6 +4208,7 @@ impl TableActor {
         // player sits back in, rebuys, or after a WAL recovery) and is neither paused
         // nor terminating, automatically schedule the next hand.
         if self.pending_runout.is_none()
+            && self.pending_seed_ceremony.is_none()
             && self.auto_deal_deadline_ms.is_none()
             && self.wal.state().hand_counter > 0
             && self.wal.state().hand.is_none()
@@ -3677,7 +4220,7 @@ impl TableActor {
                 self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
             }
         }
-        if self.pending_runout.is_none() {
+        if self.pending_runout.is_none() && self.pending_seed_ceremony.is_none() {
             if let Some(deadline) = self.auto_deal_deadline_ms {
                 if cur_ms >= deadline {
                     self.auto_deal_deadline_ms = None;
@@ -3686,29 +4229,7 @@ impl TableActor {
                         && self.wal.state().hand.is_none()
                         && eligible_players >= 2
                     {
-                        match generate_auto_deal_seed() {
-                            Ok(seed) => {
-                                let _ = self
-                                    .apply_and_broadcast(
-                                        EngineCommand::StartHand {
-                                            rng_seed: seed,
-                                            force_bomb_pot: false,
-                                            now_ms: cur_ms,
-                                        },
-                                        cur_ms,
-                                    )
-                                    .await;
-                            }
-                            Err(err) => {
-                                tracing::error!(
-                                    table_id = self.metadata.table_id.0,
-                                    error = %err,
-                                    "CSPRNG /dev/urandom unavailable; aborting auto-deal"
-                                );
-                                self.auto_deal_deadline_ms =
-                                    Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
-                            }
-                        }
+                        self.begin_seed_ceremony(false, cur_ms, None).await;
                     }
                 }
             }

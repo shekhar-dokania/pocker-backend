@@ -8,6 +8,7 @@
 pub mod actor;
 pub mod config;
 pub mod executor;
+pub mod fairness;
 pub mod http_api;
 pub mod notifications;
 pub mod routing;

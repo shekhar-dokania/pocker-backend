@@ -162,6 +162,7 @@ fn sample_hand(
         fairness_hash: None,
         fairness_runout: Vec::new(),
         fairness_salt: None,
+        seed_proof: None,
     }
 }
 
