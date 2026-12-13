@@ -55,6 +55,10 @@ pub struct SeatState {
     pub revealed_mask: u8,
     /// Queued pre-action for the upcoming turn.
     pub pre_action: Option<PreAction>,
+    /// Consecutive regular action-clock timeouts without a manual player action.
+    pub consecutive_timeouts: u8,
+    /// Consecutive dealt hands skipped because the player was disconnected.
+    pub offline_hands_missed: u8,
 }
 
 /// Waitlist queue entry.

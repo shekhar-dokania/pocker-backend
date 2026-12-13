@@ -10,6 +10,12 @@ pub const DEFAULT_RIT_OFFER_MS: u64 = 8_000;
 /// Default waitlist seat claim window in milliseconds (`45s`).
 pub const DEFAULT_WAITLIST_CLAIM_MS: u64 = 45_000;
 
+/// Number of consecutive regular action-clock timeouts before auto-sit-out triggers.
+pub const CONSECUTIVE_TIMEOUTS_FOR_SITOUT: u8 = 3;
+
+/// Number of consecutive dealt hands missed while offline before auto-sit-out triggers.
+pub const OFFLINE_HANDS_FOR_SITOUT: u8 = 2;
+
 /// Unique player identifier.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct UserId(pub u64);
@@ -503,6 +509,11 @@ pub enum EngineCommand {
         /// Command timestamp in milliseconds.
         now_ms: u64,
     },
+    /// Clear a completed showdown/between-hands felt back to `WaitingForHand`.
+    ClearFinishedHand {
+        /// Command timestamp in milliseconds.
+        now_ms: u64,
+    },
 }
 
 /// Pot award entry emitted when a pot slice is distributed.
@@ -802,6 +813,8 @@ pub enum EngineEvent {
         /// Active configuration after update.
         config: TableConfig,
     },
+    /// Completed showdown felt cleared back to `WaitingForHand`.
+    FinishedHandCleared,
 }
 
 /// Errors returned by `apply`.

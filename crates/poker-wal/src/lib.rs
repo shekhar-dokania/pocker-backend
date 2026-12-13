@@ -1183,4 +1183,76 @@ mod tests {
             == Some(&proof));
         let _ = seed_seq;
     }
+
+    #[test]
+    fn clear_finished_hand_command_wal_roundtrip() {
+        let entry = WalEntry {
+            table_id: TableId(42),
+            wal_seq: 99,
+            timestamp_ms: 12_345,
+            payload: WalPayload::CommandWithSeed(EngineCommand::ClearFinishedHand {
+                now_ms: 12_345,
+            }),
+        };
+        let frame = codec::encode_wal_frame(&entry);
+        let decoded = codec::decode_wal_frames(&frame, true).unwrap();
+        assert_eq!(decoded, vec![entry]);
+    }
+
+    #[test]
+    fn inactivity_counters_wal_snapshot_v3_roundtrip() {
+        let store = FaultInjectingWalStore::new();
+        let mut session =
+            setup_two_player_session(store.clone(), false, SnapshotPolicy::default());
+
+        // Hand 1: timeout seat 0 once -> consecutive_timeouts == 1.
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0x21; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+            2_000,
+        ))
+        .unwrap();
+        let dl = session
+            .state()
+            .hand
+            .as_ref()
+            .unwrap()
+            .timers
+            .action_deadline_ms
+            .unwrap();
+        block_on(session.apply_command(EngineCommand::Tick { now_ms: dl }, dl)).unwrap();
+
+        // Finish hand cleanly or mark seat 1 offline for 1 hand, save snapshot, and recover.
+        block_on(session.apply_command(
+            EngineCommand::SetConnectionState {
+                player_id: UserId(2),
+                connected: false,
+                now_ms: dl + 100,
+            },
+            dl + 100,
+        ))
+        .unwrap();
+        let seat0_ct_before = session.state().seats[0].as_ref().unwrap().consecutive_timeouts;
+        assert_eq!(seat0_ct_before, 1);
+
+        block_on(session.save_snapshot(dl + 200, None)).unwrap();
+        let (recovered, _) = block_on(WalTableSession::recover(
+            store,
+            TableId(42),
+            dl + 300,
+            SnapshotPolicy::default(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            recovered.state().seats[0]
+                .as_ref()
+                .unwrap()
+                .consecutive_timeouts,
+            1
+        );
+    }
 }

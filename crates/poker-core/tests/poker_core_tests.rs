@@ -1840,7 +1840,7 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
 
     let (acting_id, _tok, acting_seat) = acting_info(&state);
 
-    // Regular clock expires at 11_000 -> auto-folds directly AND immediately sets sitting_out = true!
+    // 1st regular clock timeout at 11_000 -> auto-folds/checks without setting sitting_out (1/3).
     let evs = apply(&mut state, EngineCommand::Tick { now_ms: 11_000 }).unwrap();
     assert!(!evs.iter().any(|e| matches!(e, EngineEvent::TimebankActivated { .. })));
     assert!(evs.iter().any(|e| matches!(
@@ -1852,17 +1852,19 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
             ..
         } if *seat == acting_seat
     )));
-    assert!(evs.iter().any(|e| matches!(
-        e,
-        EngineEvent::SitOutChanged {
-            seat,
-            sitting_out: true,
-            ..
-        } if *seat == acting_seat
-    )));
-    assert!(state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::SitOutChanged { sitting_out: true, .. })));
+    assert!(!state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
+    assert_eq!(
+        state.seats[acting_seat as usize]
+            .as_ref()
+            .unwrap()
+            .consecutive_timeouts,
+        1
+    );
 
-    // Finish hand 1 manually.
+    // Finish hand 1 manually (other players act), and verify acting player IS still dealt into hand 2.
     while state.phase == TablePhase::Betting {
         let (pid, tok, _) = acting_info(&state);
         apply(
@@ -1877,13 +1879,173 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
         .unwrap();
     }
 
-    // Start hand 2 -> timed-out player must be skipped!
-    let evs = apply(
+    // Hand 2 -> let target player time out a 2nd consecutive time (2/3), still NOT sitting out;
+    // then make a manual action on Hand 3 to verify the streak resets to 0.
+    apply(
         &mut state,
         EngineCommand::StartHand {
             rng_seed: seed(911),
             force_bomb_pot: false,
             now_ms: 20_000,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[acting_seat as usize].as_ref().unwrap().in_hand);
+    let mut ts = 20_500u64;
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, sidx) = acting_info(&state);
+        if pid == acting_id {
+            let dl = state.hand.as_ref().unwrap().timers.action_deadline_ms.unwrap();
+            apply(&mut state, EngineCommand::Tick { now_ms: dl }).unwrap();
+            assert_eq!(state.seats[sidx as usize].as_ref().unwrap().consecutive_timeouts, 2);
+            assert!(!state.seats[sidx as usize].as_ref().unwrap().sitting_out);
+            ts = dl + 500;
+        } else {
+            apply(
+                &mut state,
+                EngineCommand::PlayerAction {
+                    player_id: pid,
+                    turn_token: tok,
+                    action: BetAction::Fold,
+                    now_ms: ts,
+                },
+            )
+            .unwrap();
+            ts += 500;
+        }
+    }
+
+    // Hand 3: acting_id takes one manual action -> consecutive_timeouts resets to 0!
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(912),
+            force_bomb_pot: false,
+            now_ms: 40_000,
+        },
+    )
+    .unwrap();
+    ts = 40_500;
+    let mut manual_acted = false;
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        let cur_bet = state.hand.as_ref().unwrap().current_bet;
+        let s_bet = state
+            .seats
+            .iter()
+            .flatten()
+            .find(|s| s.player_id == pid)
+            .unwrap()
+            .street_bet;
+        let act = if pid == acting_id && !manual_acted {
+            manual_acted = true;
+            if s_bet < cur_bet {
+                BetAction::Call
+            } else {
+                BetAction::Check
+            }
+        } else {
+            BetAction::Fold
+        };
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: act,
+                now_ms: ts,
+            },
+        )
+        .unwrap();
+        ts += 500;
+    }
+    assert!(manual_acted);
+    assert_eq!(
+        state.seats[acting_seat as usize]
+            .as_ref()
+            .unwrap()
+            .consecutive_timeouts,
+        0
+    );
+
+    // Trigger 3 consecutive timeouts for acting_id across hands -> 3rd strike sets sitting_out = true!
+    let mut expected_strikes = 0u8;
+    let mut hand_idx = 0u64;
+    while !state.seats[acting_seat as usize].as_ref().unwrap().sitting_out {
+        hand_idx += 1;
+        assert!(hand_idx <= 5, "should sit out within 3 timeouts");
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: seed(920 + hand_idx),
+                force_bomb_pot: false,
+                now_ms: ts + 5_000,
+            },
+        )
+        .unwrap();
+        ts += 5_500;
+        while state.phase == TablePhase::Betting {
+            let (pid, tok, sidx) = acting_info(&state);
+            if pid == acting_id {
+                expected_strikes += 1;
+                let dl = state.hand.as_ref().unwrap().timers.action_deadline_ms.unwrap();
+                let evs = apply(&mut state, EngineCommand::Tick { now_ms: dl }).unwrap();
+                let s = state.seats[sidx as usize].as_ref().unwrap();
+                assert_eq!(s.consecutive_timeouts, expected_strikes);
+                if expected_strikes < 3 {
+                    assert!(!s.sitting_out);
+                } else {
+                    assert!(s.sitting_out);
+                    assert!(evs.iter().any(|e| matches!(
+                        e,
+                        EngineEvent::SitOutChanged {
+                            seat,
+                            sitting_out: true,
+                            ..
+                        } if *seat == acting_seat
+                    )));
+                }
+                ts = dl + 500;
+            } else {
+                let target_folded = state.seats[acting_seat as usize]
+                    .as_ref()
+                    .is_some_and(|s| s.folded || !s.in_hand);
+                let hand = state.hand.as_ref().unwrap();
+                let cur_bet = hand.current_bet;
+                let s_bet = state.seats[sidx as usize].as_ref().unwrap().street_bet;
+                let act = if target_folded {
+                    BetAction::Fold
+                } else if s_bet < cur_bet {
+                    BetAction::Call
+                } else if cur_bet == 0 && hand.street != Street::Preflop {
+                    BetAction::Bet(20)
+                } else {
+                    BetAction::Check
+                };
+                apply(
+                    &mut state,
+                    EngineCommand::PlayerAction {
+                        player_id: pid,
+                        turn_token: tok,
+                        action: act,
+                        now_ms: ts,
+                    },
+                )
+                .unwrap();
+                ts += 500;
+            }
+        }
+    }
+    assert_eq!(expected_strikes, 3);
+    assert!(state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
+
+    // Start next hand -> timed-out player must now be skipped!
+    let evs = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(930),
+            force_bomb_pot: false,
+            now_ms: ts + 5_000,
         },
     )
     .unwrap();
@@ -1897,7 +2059,7 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
     assert!(!participants.contains(&acting_seat));
     assert!(!state.seats[acting_seat as usize].as_ref().unwrap().in_hand);
 
-    // Finish hand 2, sit back in, and verify hand 3 deals the player back in.
+    // Finish hand, sit back in (resets consecutive_timeouts = 0), and verify next hand deals them back in.
     while state.phase == TablePhase::Betting {
         let (pid, tok, _) = acting_info(&state);
         apply(
@@ -1906,17 +2068,18 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
                 player_id: pid,
                 turn_token: tok,
                 action: BetAction::Fold,
-                now_ms: 21_000,
+                now_ms: ts + 6_000,
             },
         )
         .unwrap();
+        ts += 500;
     }
     let evs = apply(
         &mut state,
         EngineCommand::SetSitOut {
             player_id: acting_id,
             sitting_out: false,
-            now_ms: 22_000,
+            now_ms: ts + 7_000,
         },
     )
     .unwrap();
@@ -1928,13 +2091,20 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
             ..
         } if *seat == acting_seat
     )));
+    assert_eq!(
+        state.seats[acting_seat as usize]
+            .as_ref()
+            .unwrap()
+            .consecutive_timeouts,
+        0
+    );
 
     let evs = apply(
         &mut state,
         EngineCommand::StartHand {
-            rng_seed: seed(912),
+            rng_seed: seed(931),
             force_bomb_pot: false,
-            now_ms: 23_000,
+            now_ms: ts + 8_000,
         },
     )
     .unwrap();
@@ -1965,13 +2135,29 @@ fn inactivity_sit_out_then_sit_back_clears_stale_hand_and_show_cards() {
     )
     .unwrap();
 
-    // Seat times out while facing BB/bet -> auto-folds and is marked sitting_out = true, ending the heads-up hand.
-    let (acting_id, acting_seat, deadline_ms) = {
+    // Acting seat disconnects mid-hand and grace timer expires -> auto-folds and sets sitting_out = true, ending the heads-up hand.
+    let (acting_id, acting_seat, _) = {
         let h = state.hand.as_ref().unwrap();
         let seat = h.acting_seat.unwrap();
         let pid = state.seats[seat as usize].as_ref().unwrap().player_id;
         (pid, seat, h.timers.action_deadline_ms.unwrap())
     };
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: acting_id,
+            connected: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    let deadline_ms = state
+        .hand
+        .as_ref()
+        .unwrap()
+        .timers
+        .grace_deadline_ms
+        .unwrap();
     let evs = apply(
         &mut state,
         EngineCommand::Tick {
@@ -2090,7 +2276,8 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
     .unwrap();
     assert!(state.seats[1].as_ref().unwrap().in_hand);
 
-    // Finish hand 2, then keep seat 1 offline when hand 3 deals -> skipped and marked sitting_out!
+    // Finish hand 2, then keep seat 1 offline when hand 3 deals (1st missed deal offline) ->
+    // skipped for hand 3, offline_hands_missed == 1, NOT sitting_out yet!
     while state.phase == TablePhase::Betting {
         let (pid, tok, _) = acting_info(&state);
         apply(
@@ -2122,6 +2309,106 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
         },
     )
     .unwrap();
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::SitOutChanged { .. })));
+    assert!(!state.seats[1].as_ref().unwrap().in_hand);
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+    assert_eq!(state.seats[1].as_ref().unwrap().offline_hands_missed, 1);
+
+    // Reconnecting after missing just 1 hand offline resets offline_hands_missed and auto-rejoins!
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: true,
+            now_ms: 8_500,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.seats[1].as_ref().unwrap().offline_hands_missed, 0);
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 9_000,
+            },
+        )
+        .unwrap();
+    }
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(916),
+            force_bomb_pot: false,
+            now_ms: 9_500,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[1].as_ref().unwrap().in_hand);
+
+    // Finish hand 4, disconnect seat 1 for 2 consecutive deals -> 1st stays active, 2nd sets sitting_out = true!
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 10_000,
+            },
+        )
+        .unwrap();
+    }
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: false,
+            now_ms: 10_500,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(917),
+            force_bomb_pot: false,
+            now_ms: 11_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.seats[1].as_ref().unwrap().offline_hands_missed, 1);
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 11_500,
+            },
+        )
+        .unwrap();
+    }
+    let evs = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(918),
+            force_bomb_pot: false,
+            now_ms: 12_000,
+        },
+    )
+    .unwrap();
     assert!(evs.iter().any(|e| matches!(
         e,
         EngineEvent::SitOutChanged {
@@ -2132,14 +2419,15 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
     )));
     assert!(!state.seats[1].as_ref().unwrap().in_hand);
     assert!(state.seats[1].as_ref().unwrap().sitting_out);
+    assert_eq!(state.seats[1].as_ref().unwrap().offline_hands_missed, 2);
 
-    // Reconnecting after missing hand start preserves sitting_out = true until explicit SetSitOut(false).
+    // Reconnecting after missing 2+ hands offline preserves sitting_out = true until explicit SetSitOut(false).
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
             player_id: UserId(2),
             connected: true,
-            now_ms: 9_000,
+            now_ms: 12_500,
         },
     )
     .unwrap();
@@ -2151,13 +2439,14 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
         EngineCommand::SetSitOut {
             player_id: UserId(2),
             sitting_out: false,
-            now_ms: 9_500,
+            now_ms: 13_000,
         },
     )
     .unwrap();
     assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+    assert_eq!(state.seats[1].as_ref().unwrap().offline_hands_missed, 0);
 
-    // 3. Disconnecting while acting and letting disconnect_grace_ms expire auto-acts and sets sitting_out,
+    // 3. Disconnecting while acting and letting disconnect_grace_ms expire auto-acts and sets sitting_out immediately,
     // which persists across reconnect until SetSitOut(false).
     let (acting_id, _tok, acting_seat) = acting_info(&state);
     apply(
@@ -2165,11 +2454,11 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
         EngineCommand::SetConnectionState {
             player_id: acting_id,
             connected: false,
-            now_ms: 10_000,
+            now_ms: 14_000,
         },
     )
     .unwrap();
-    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 15_000 }).unwrap();
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 19_000 }).unwrap();
     assert!(evs.iter().any(|e| matches!(
         e,
         EngineEvent::SitOutChanged {
@@ -2185,7 +2474,7 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
         EngineCommand::SetConnectionState {
             player_id: acting_id,
             connected: true,
-            now_ms: 16_000,
+            now_ms: 20_000,
         },
     )
     .unwrap();
@@ -3785,4 +4074,68 @@ fn commit_reveal_fairness_publishes_hash_live_and_verifies_boards_without_leakin
             }
         }
     }
+}
+
+#[test]
+fn clear_finished_hand_resets_showdown_felt_and_is_idempotent() {
+    let mut state = TableState::new(TableId(78), None, base_config(Variant::Nlh)).unwrap();
+    seat_players(&mut state, 2, 1_000);
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(55),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Play all-in so one hand reaches BetweenHands with last_hand & seat hand state set.
+    let (p0, t0, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::RaiseTo(1_000),
+            now_ms: 1_100,
+        },
+    )
+    .unwrap();
+    let (p1, t1, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Call,
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+
+    assert!(state.hand.is_none());
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert!(state.last_hand.is_some());
+
+    let events = apply(&mut state, EngineCommand::ClearFinishedHand { now_ms: 6_200 }).unwrap();
+    assert_eq!(events, vec![EngineEvent::FinishedHandCleared]);
+    assert_eq!(state.phase, TablePhase::WaitingForHand);
+    assert!(state.last_hand.is_none());
+    for s in state.seats.iter().flatten() {
+        assert!(!s.in_hand);
+        assert!(!s.folded);
+        assert!(!s.all_in);
+        assert_eq!(s.street_bet, 0);
+        assert!(s.hole_cards.is_empty());
+    }
+
+    let v = state.project_view(Some(UserId(1)));
+    assert!(v.board_a.is_empty());
+    assert!(v.board_b.is_none());
+    assert!(v.current_hand_id.is_none());
+
+    // Second call is a clean no-op.
+    let second = apply(&mut state, EngineCommand::ClearFinishedHand { now_ms: 6_300 }).unwrap();
+    assert!(second.is_empty());
 }

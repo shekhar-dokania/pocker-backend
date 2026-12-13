@@ -833,6 +833,8 @@ struct TableActor {
     closed_table_sessions: Vec<TableLedgerSessionEntry>,
     /// Post-hand auto-deal deadline (`cur_ms` threshold) after Show/Muck window.
     auto_deal_deadline_ms: Option<u64>,
+    /// Post-hand cleanup deadline when `< 2` eligible funded players remain after a hand.
+    post_hand_cleanup_deadline_ms: Option<u64>,
     /// Automatic inactivity pause tracking.
     inactivity_pause_ms: u64,
     last_human_activity_ms: u64,
@@ -952,7 +954,7 @@ const TERMINATE_POST_HAND_DELAY_MS: u64 = 2_500;
 /// Pause reason emitted when all players at the table are inactive.
 pub const INACTIVITY_PAUSE_REASON: &str = "Paused due to player inactivity";
 const DEFAULT_INACTIVITY_PAUSE_SECS: u64 = 300;
-const MAX_CONSECUTIVE_AFK_HANDS: u32 = 2;
+const MAX_CONSECUTIVE_AFK_HANDS: u32 = 3;
 
 fn configured_all_in_step_override_ms() -> Option<u64> {
     std::env::var("POKER_ALLIN_RUNOUT_STEP_MS")
@@ -1058,6 +1060,7 @@ impl TableActor {
             player_display_names,
             closed_table_sessions: Vec::new(),
             auto_deal_deadline_ms: None,
+            post_hand_cleanup_deadline_ms: None,
             inactivity_pause_ms: configured_inactivity_pause_ms(),
             last_human_activity_ms: init_ms,
             hand_had_human_action: false,
@@ -1100,7 +1103,39 @@ impl TableActor {
             && !self.pending_terminate
             && self.eligible_non_leaving_count() >= 2
         {
+            self.post_hand_cleanup_deadline_ms = None;
             self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+        }
+    }
+
+    fn demote_auto_deal_to_cleanup(&mut self, t_ms: u64) {
+        let prev_dl = self.auto_deal_deadline_ms.take();
+        if self.wal.state().phase == TablePhase::BetweenHands
+            && !self.wal.state().paused
+            && !self.pending_terminate
+        {
+            self.post_hand_cleanup_deadline_ms =
+                Some(prev_dl.unwrap_or_else(|| t_ms.saturating_add(AUTO_DEAL_DELAY_MS)));
+        }
+    }
+
+    fn arm_auto_deal_after_seat_or_topup(&mut self, t_ms: u64) {
+        if self.wal.state().hand.is_none()
+            && self.pending_runout.is_none()
+            && !self.wal.state().paused
+            && !self.pending_terminate
+            && self.wal.state().hand_counter > 0
+            && self.eligible_non_leaving_count() >= 2
+        {
+            let prev_cleanup = self.post_hand_cleanup_deadline_ms.take();
+            if self.wal.state().last_hand.is_none() {
+                self.auto_deal_deadline_ms =
+                    Some(t_ms.saturating_add(AUTO_DEAL_AFTER_SIT_BACK_MS));
+            } else if self.auto_deal_deadline_ms.is_none() {
+                self.auto_deal_deadline_ms = Some(
+                    prev_cleanup.unwrap_or_else(|| t_ms.saturating_add(AUTO_DEAL_DELAY_MS)),
+                );
+            }
         }
     }
 
@@ -1214,6 +1249,7 @@ impl TableActor {
         }
 
         self.auto_deal_deadline_ms = None;
+        self.post_hand_cleanup_deadline_ms = None;
         let commit_env = ServerEnvelope::new(
             self.server_seq,
             t_ms,
@@ -1545,7 +1581,7 @@ impl TableActor {
         }
     }
 
-    fn notify_timeout_sitout_if_applicable(&self, seat: u8, t_ms: u64) {
+    fn notify_timeout_if_applicable(&self, seat: u8, sat_out_by_timeout: bool, t_ms: u64) {
         if let Some(s) = self
             .wal
             .state()
@@ -1553,12 +1589,27 @@ impl TableActor {
             .get(seat as usize)
             .and_then(|slot| slot.as_ref())
         {
-            if s.sitting_out && !s.leaving_after_hand {
-                self.send_moderation_notice_to_user(
-                    s.player_id,
-                    "You timed out and are now sitting out. Tap I'm Back to play the next hand.",
-                    t_ms,
-                );
+            if s.leaving_after_hand {
+                return;
+            }
+            if sat_out_by_timeout && s.sitting_out {
+                let msg = if !s.connected {
+                    "You timed out while disconnected and are now sitting out. Tap I'm Back to play the next hand.".to_owned()
+                } else {
+                    format!(
+                        "You timed out {} times in a row and are now sitting out. Tap I'm Back to play the next hand.",
+                        poker_core::CONSECUTIVE_TIMEOUTS_FOR_SITOUT
+                    )
+                };
+                self.send_moderation_notice_to_user(s.player_id, &msg, t_ms);
+            } else if !s.sitting_out && s.consecutive_timeouts > 0 {
+                let limit = poker_core::CONSECUTIVE_TIMEOUTS_FOR_SITOUT;
+                let msg = match s.consecutive_timeouts {
+                    1 => format!("You timed out (1/{limit}). {limit} consecutive timeouts will sit you out."),
+                    n if n + 1 == limit => format!("You timed out ({n}/{limit}). One more timeout will sit you out."),
+                    n => format!("You timed out ({n}/{limit})."),
+                };
+                self.send_moderation_notice_to_user(s.player_id, &msg, t_ms);
             }
         }
     }
@@ -1609,6 +1660,7 @@ impl TableActor {
     fn schedule_terminate_after_hand(&mut self, t_ms: u64) {
         self.pending_terminate = true;
         self.auto_deal_deadline_ms = None;
+        self.post_hand_cleanup_deadline_ms = None;
         let notice = ServerEnvelope::new(
             self.server_seq,
             t_ms,
@@ -2219,7 +2271,7 @@ impl TableActor {
                     )
                     .await;
                 if self.wal.state().hand.is_none() && self.eligible_non_leaving_count() < 2 {
-                    self.auto_deal_deadline_ms = None;
+                    self.demote_auto_deal_to_cleanup(t_ms);
                 }
                 self.broadcast_snapshots_to_all(t_ms);
             }
@@ -2417,11 +2469,15 @@ impl TableActor {
                         .as_ref()
                         .is_some_and(|l| l.rabbit_hunt_cards.is_some());
                     if !rabbit_hunted {
+                        let faster = t_ms.saturating_add(AUTO_DEAL_AFTER_MUCK_MS);
                         if let Some(dl) = self.auto_deal_deadline_ms {
-                            let faster = t_ms.saturating_add(AUTO_DEAL_AFTER_MUCK_MS);
                             if faster < dl {
                                 self.auto_deal_deadline_ms = Some(faster);
                                 self.broadcast_snapshots_to_all(t_ms);
+                            }
+                        } else if let Some(dl) = self.post_hand_cleanup_deadline_ms {
+                            if faster < dl {
+                                self.post_hand_cleanup_deadline_ms = Some(faster);
                             }
                         }
                     }
@@ -3151,6 +3207,7 @@ impl TableActor {
         };
 
         let is_explicit_sit_out = matches!(cmd, EngineCommand::SetSitOut { .. });
+        let is_tick_cmd = matches!(cmd, EngineCommand::Tick { .. });
         let mut events = self
             .wal
             .apply_command(cmd, timestamp_ms)
@@ -3235,8 +3292,12 @@ impl TableActor {
                     if !*is_auto {
                         self.hand_had_human_action = true;
                         self.record_human_activity(timestamp_ms);
-                    } else if timed_out_sitout_seats.contains(seat) {
-                        self.notify_timeout_sitout_if_applicable(*seat, timestamp_ms);
+                    } else if is_tick_cmd {
+                        self.notify_timeout_if_applicable(
+                            *seat,
+                            timed_out_sitout_seats.contains(seat),
+                            timestamp_ms,
+                        );
                     }
                     let delta = TableDelta {
                         hand_id: runout.hand_id,
@@ -3253,18 +3314,19 @@ impl TableActor {
                     };
                     self.push_and_broadcast_delta(delta, HashMap::new(), timestamp_ms);
                 } else {
-                    self.process_engine_event(ev, &timed_out_sitout_seats, timestamp_ms)
+                    self.process_engine_event(ev, &timed_out_sitout_seats, is_tick_cmd, timestamp_ms)
                         .await;
                 }
             }
             self.pending_runout = Some(runout);
             self.auto_deal_deadline_ms = None;
+            self.post_hand_cleanup_deadline_ms = None;
             self.broadcast_snapshots_to_all(timestamp_ms);
             return Ok(events);
         }
 
         for ev in &events {
-            self.process_engine_event(ev, &timed_out_sitout_seats, timestamp_ms)
+            self.process_engine_event(ev, &timed_out_sitout_seats, is_tick_cmd, timestamp_ms)
                 .await;
         }
         let needs_snapshot = events.iter().any(|ev| {
@@ -3283,6 +3345,7 @@ impl TableActor {
                     | EngineEvent::TimebankActivated { .. }
                     | EngineEvent::StandUpDeferred { .. }
                     | EngineEvent::PreActionCleared { .. }
+                    | EngineEvent::FinishedHandCleared
             )
         });
         if needs_snapshot {
@@ -3324,6 +3387,7 @@ impl TableActor {
     async fn pause_with_notice(&mut self, reason: String, zero_balance: bool, t_ms: u64) {
         self.flush_pending_runout_now(t_ms).await;
         self.auto_deal_deadline_ms = None;
+        self.post_hand_cleanup_deadline_ms = None;
         if zero_balance {
             self.meter.paused_zero_balance = true;
             if let Some(hook) = &self.ports.on_notify {
@@ -3368,6 +3432,7 @@ impl TableActor {
         &mut self,
         ev: &EngineEvent,
         timed_out_sitout_seats: &[u8],
+        is_tick_cmd: bool,
         t_ms: u64,
     ) {
         let state = self.wal.state();
@@ -3418,6 +3483,7 @@ impl TableActor {
                 self.pending_chip_requests
                     .retain(|r| !(r.user_id == *player_id && r.kind == ChipRequestKind::BuyIn));
                 self.record_human_activity(t_ms);
+                self.arm_auto_deal_after_seat_or_topup(t_ms);
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::StackGrantApplied {
@@ -3425,6 +3491,7 @@ impl TableActor {
             } => {
                 *self.session_chips_in.entry(*player_id).or_insert(0) += *amount;
                 self.record_human_activity(t_ms);
+                self.arm_auto_deal_after_seat_or_topup(t_ms);
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::PlayerStoodUp {
@@ -3482,14 +3549,14 @@ impl TableActor {
                 }
                 self.record_human_activity(t_ms);
                 if self.wal.state().hand.is_none() && self.eligible_non_leaving_count() < 2 {
-                    self.auto_deal_deadline_ms = None;
+                    self.demote_auto_deal_to_cleanup(t_ms);
                 }
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::SitOutChanged { sitting_out, .. } => {
                 if self.wal.state().hand.is_none() {
                     if *sitting_out && self.eligible_non_leaving_count() < 2 {
-                        self.auto_deal_deadline_ms = None;
+                        self.demote_auto_deal_to_cleanup(t_ms);
                     } else if !*sitting_out {
                         if self.wal.state().last_hand.is_none()
                             && self.pending_runout.is_none()
@@ -3497,6 +3564,7 @@ impl TableActor {
                             && !self.pending_terminate
                             && self.eligible_non_leaving_count() >= 2
                         {
+                            self.post_hand_cleanup_deadline_ms = None;
                             self.auto_deal_deadline_ms =
                                 Some(t_ms.saturating_add(AUTO_DEAL_AFTER_SIT_BACK_MS));
                         } else {
@@ -3514,6 +3582,7 @@ impl TableActor {
                 ..
             } => {
                 self.auto_deal_deadline_ms = None;
+                self.post_hand_cleanup_deadline_ms = None;
                 self.hand_had_human_action = false;
                 self.meter.first_hand_dealt = true;
                 let mut viewer_cards = HashMap::new();
@@ -3591,8 +3660,12 @@ impl TableActor {
                 if !*is_auto {
                     self.hand_had_human_action = true;
                     self.record_human_activity(t_ms);
-                } else if timed_out_sitout_seats.contains(seat) {
-                    self.notify_timeout_sitout_if_applicable(*seat, t_ms);
+                } else if is_tick_cmd {
+                    self.notify_timeout_if_applicable(
+                        *seat,
+                        timed_out_sitout_seats.contains(seat),
+                        t_ms,
+                    );
                 }
                 let delta = TableDelta {
                     hand_id,
@@ -3821,6 +3894,10 @@ impl TableActor {
                     self.auto_deal_deadline_ms =
                         Some(dl.max(t_ms.saturating_add(AUTO_DEAL_AFTER_RABBIT_HUNT_MS)));
                 }
+                if let Some(dl) = self.post_hand_cleanup_deadline_ms {
+                    self.post_hand_cleanup_deadline_ms =
+                        Some(dl.max(t_ms.saturating_add(AUTO_DEAL_AFTER_RABBIT_HUNT_MS)));
+                }
                 let delta = TableDelta {
                     hand_id,
                     kind: Some(TableDeltaKind::RabbitHunt(RabbitHuntEvent {
@@ -3846,18 +3923,25 @@ impl TableActor {
                 }
                 if self.pending_terminate {
                     self.auto_deal_deadline_ms = None;
+                    self.post_hand_cleanup_deadline_ms = None;
                     self.terminate_deadline_ms =
                         Some(t_ms.saturating_add(TERMINATE_POST_HAND_DELAY_MS));
                 } else if self.consecutive_afk_hands >= MAX_CONSECUTIVE_AFK_HANDS
                     && !self.wal.state().paused
                 {
                     self.auto_deal_deadline_ms = None;
+                    self.post_hand_cleanup_deadline_ms = None;
                     self.meter.pending_pause_after_hand =
                         Some((INACTIVITY_PAUSE_REASON.to_owned(), false));
-                } else {
+                } else if !self.wal.state().paused {
                     let eligible_players = self.eligible_non_leaving_count();
-                    if !self.wal.state().paused && eligible_players >= 2 {
+                    if eligible_players >= 2 {
+                        self.post_hand_cleanup_deadline_ms = None;
                         self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                    } else {
+                        self.auto_deal_deadline_ms = None;
+                        self.post_hand_cleanup_deadline_ms =
+                            Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
                     }
                 }
             }
@@ -3872,11 +3956,16 @@ impl TableActor {
                     self.auto_deal_deadline_ms =
                         Some(dl.max(t_ms.saturating_add(AUTO_DEAL_AFTER_SHOW_MS)));
                 }
+                if let Some(dl) = self.post_hand_cleanup_deadline_ms {
+                    self.post_hand_cleanup_deadline_ms =
+                        Some(dl.max(t_ms.saturating_add(AUTO_DEAL_AFTER_SHOW_MS)));
+                }
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::TablePaused { reason } => {
                 self.cancel_pending_seed_ceremony("TablePaused");
                 self.auto_deal_deadline_ms = None;
+                self.post_hand_cleanup_deadline_ms = None;
                 if !self.meter.suppress_next_pause_notice {
                     let notice = ServerEnvelope::new(
                         self.server_seq,
@@ -3896,6 +3985,7 @@ impl TableActor {
             EngineEvent::TableResumed => {
                 self.meter.paused_zero_balance = false;
                 self.meter.idle_elapsed_ms = 0;
+                self.post_hand_cleanup_deadline_ms = None;
                 self.record_human_activity(t_ms);
                 if !self.pending_terminate && self.wal.state().hand.is_none() {
                     let eligible_players = self.eligible_non_leaving_count();
@@ -3903,6 +3993,9 @@ impl TableActor {
                         self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
                     }
                 }
+            }
+            EngineEvent::FinishedHandCleared => {
+                self.post_hand_cleanup_deadline_ms = None;
             }
             _ => {}
         }
@@ -4209,15 +4302,22 @@ impl TableActor {
         // nor terminating, automatically schedule the next hand.
         if self.pending_runout.is_none()
             && self.pending_seed_ceremony.is_none()
-            && self.auto_deal_deadline_ms.is_none()
-            && self.wal.state().hand_counter > 0
             && self.wal.state().hand.is_none()
             && !self.wal.state().paused
             && !self.pending_terminate
         {
             let eligible_players = self.eligible_non_leaving_count();
             if eligible_players >= 2 {
-                self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                self.post_hand_cleanup_deadline_ms = None;
+                if self.wal.state().hand_counter > 0 && self.auto_deal_deadline_ms.is_none() {
+                    self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                }
+            } else if (self.wal.state().phase == TablePhase::BetweenHands
+                || self.wal.state().last_hand.is_some())
+                && self.post_hand_cleanup_deadline_ms.is_none()
+            {
+                self.post_hand_cleanup_deadline_ms =
+                    Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
             }
         }
         if self.pending_runout.is_none() && self.pending_seed_ceremony.is_none() {
@@ -4233,6 +4333,28 @@ impl TableActor {
                     }
                 }
             }
+            if let Some(deadline) = self.post_hand_cleanup_deadline_ms {
+                if cur_ms >= deadline {
+                    self.post_hand_cleanup_deadline_ms = None;
+                    if !self.wal.state().paused
+                        && !self.pending_terminate
+                        && self.wal.state().hand.is_none()
+                    {
+                        if self.eligible_non_leaving_count() >= 2 {
+                            self.begin_seed_ceremony(false, cur_ms, None).await;
+                        } else if self.wal.state().phase == TablePhase::BetweenHands
+                            || self.wal.state().last_hand.is_some()
+                        {
+                            let _ = self
+                                .apply_and_broadcast(
+                                    EngineCommand::ClearFinishedHand { now_ms: cur_ms },
+                                    cur_ms,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
         }
 
         // Auto-pause if all players at the table have been inactive for the configured duration.
@@ -4243,6 +4365,7 @@ impl TableActor {
                 && cur_ms.saturating_sub(self.last_human_activity_ms) >= self.inactivity_pause_ms
             {
                 self.auto_deal_deadline_ms = None;
+                self.post_hand_cleanup_deadline_ms = None;
                 let _ = self
                     .apply_and_broadcast(
                         EngineCommand::PauseTable {
@@ -4896,7 +5019,7 @@ impl TableActor {
     async fn finalize_pending_runout(&mut self, runout: PendingAllInRunout, cur_ms: u64) {
         self.pending_runout = None;
         for ev in &runout.post_events {
-            self.process_engine_event(ev, &[], cur_ms).await;
+            self.process_engine_event(ev, &[], false, cur_ms).await;
         }
         self.broadcast_snapshots_to_all(cur_ms);
 

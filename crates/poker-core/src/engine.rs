@@ -11,6 +11,7 @@ use crate::types::{
     BetAction, BombPotRule, CompletedHandRecord, EngineCommand, EngineError, EngineEvent,
     HandId, HandParticipantRecord, HandTimelineEntry, PreAction, ShowMask, StraddleKind, Street,
     TableConfig, TablePhase, TimelineEventKind, UserId, Variant,
+    CONSECUTIVE_TIMEOUTS_FOR_SITOUT, OFFLINE_HANDS_FOR_SITOUT,
 };
 
 /// Apply a single [`EngineCommand`] to [`TableState`] deterministically, returning emitted [`EngineEvent`]s.
@@ -51,6 +52,10 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                     ));
                 }
                 s.sitting_out = sitting_out;
+                if !sitting_out {
+                    s.consecutive_timeouts = 0;
+                    s.offline_hands_missed = 0;
+                }
                 events.push(EngineEvent::SitOutChanged {
                     player_id,
                     seat: seat_idx,
@@ -302,6 +307,7 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                     .as_mut()
                     .ok_or(EngineError::SeatEmpty(seat_idx))?;
                 seat.pre_action = Some(pre_action);
+                seat.consecutive_timeouts = 0;
             }
         }
         EngineCommand::RespondRunItTwice {
@@ -310,6 +316,7 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             now_ms,
         } => {
             respond_rit(state, player_id, accept, now_ms, &mut events)?;
+            reset_consecutive_timeouts(state, player_id);
         }
         EngineCommand::ShowCards {
             player_id,
@@ -317,12 +324,14 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             now_ms: _,
         } => {
             show_cards(state, player_id, mask, &mut events)?;
+            reset_consecutive_timeouts(state, player_id);
         }
         EngineCommand::RequestRabbitHunt {
             player_id,
             now_ms: _,
         } => {
             request_rabbit_hunt(state, player_id, &mut events)?;
+            reset_consecutive_timeouts(state, player_id);
         }
         EngineCommand::SetConnectionState {
             player_id,
@@ -361,8 +370,24 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
         } => {
             activate_timebank(state, player_id, hand_id, turn_token, now_ms, &mut events)?;
         }
+        EngineCommand::ClearFinishedHand { now_ms: _ } => {
+            if state.hand.is_none()
+                && (state.phase == TablePhase::BetweenHands || state.last_hand.is_some())
+            {
+                clear_finished_hand_felt(state);
+                events.push(EngineEvent::FinishedHandCleared);
+            }
+        }
     }
     Ok(events)
+}
+
+fn reset_consecutive_timeouts(state: &mut TableState, player_id: UserId) {
+    if let Some(seat_idx) = find_player_seat(state, player_id) {
+        if let Some(s) = state.seats[seat_idx as usize].as_mut() {
+            s.consecutive_timeouts = 0;
+        }
+    }
 }
 
 fn find_player_seat(state: &TableState, player_id: UserId) -> Option<u8> {
@@ -488,6 +513,8 @@ fn seat_player(
         hole_cards: Vec::new(),
         revealed_mask: 0,
         pre_action: None,
+        consecutive_timeouts: 0,
+        offline_hands_missed: 0,
     });
     state.total_in = state
         .total_in
@@ -675,6 +702,7 @@ fn activate_timebank(
         .ok_or(EngineError::SeatEmpty(seat_idx))?;
     seat_mut.timebank_chips -= 1;
     seat_mut.timebank_ms = u64::from(seat_mut.timebank_chips) * state.config.timebank_initial_ms;
+    seat_mut.consecutive_timeouts = 0;
 
     hand.timers.using_timebank = true;
     hand.timers.timebank_started_at_ms = Some(now_ms);
@@ -722,16 +750,22 @@ fn start_hand(
         return Err(EngineError::NotEnoughPlayers);
     }
 
-    // Only auto-sit-out seated players who are still offline when a new hand actually deals.
+    // Skip disconnected players for the first missed deal; auto-sit-out once they miss
+    // `OFFLINE_HANDS_FOR_SITOUT` consecutive deals while offline.
     for (idx, slot) in state.seats.iter_mut().enumerate() {
         if let Some(s) = slot.as_mut() {
             if !s.connected && !s.sitting_out {
-                s.sitting_out = true;
-                events.push(EngineEvent::SitOutChanged {
-                    player_id: s.player_id,
-                    seat: idx as u8,
-                    sitting_out: true,
-                });
+                s.offline_hands_missed = s.offline_hands_missed.saturating_add(1);
+                if s.offline_hands_missed >= OFFLINE_HANDS_FOR_SITOUT {
+                    s.sitting_out = true;
+                    events.push(EngineEvent::SitOutChanged {
+                        player_id: s.player_id,
+                        seat: idx as u8,
+                        sitting_out: true,
+                    });
+                }
+            } else if s.connected {
+                s.offline_hands_missed = 0;
             }
         }
     }
@@ -1685,7 +1719,7 @@ fn player_action(
         let current_bet = hand.current_bet;
         let min_inc = hand.min_raise_increment;
 
-        match action {
+        let outcome = match action {
             BetAction::Fold => {
                 seat.folded = true;
                 seat.acted_this_round = true;
@@ -1852,7 +1886,11 @@ fn player_action(
                     },
                 )
             }
+        };
+        if !is_auto {
+            seat.consecutive_timeouts = 0;
         }
+        outcome
     };
 
     if let Some(hand) = state.hand.as_mut() {
@@ -2480,6 +2518,9 @@ fn set_connection_state(
             return Ok(());
         }
         seat.connected = connected;
+        if connected {
+            seat.offline_hands_missed = 0;
+        }
     }
 
     if state.phase == TablePhase::Betting {
@@ -2717,14 +2758,14 @@ fn tick(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEvent>) -> R
 
         if let Some(gdl) = grace_dl {
             if now_ms >= gdl {
-                execute_auto_check_or_fold(state, seat_idx, turn_token, now_ms, events)?;
+                execute_auto_check_or_fold(state, seat_idx, turn_token, true, now_ms, events)?;
             }
             return Ok(());
         }
 
         if let Some(adl) = action_dl {
             if now_ms >= adl {
-                execute_auto_check_or_fold(state, seat_idx, turn_token, now_ms, events)?;
+                execute_auto_check_or_fold(state, seat_idx, turn_token, false, now_ms, events)?;
             }
         }
     }
@@ -2755,6 +2796,7 @@ fn execute_auto_check_or_fold(
     state: &mut TableState,
     seat_idx: u8,
     turn_token: u64,
+    is_disconnect_grace: bool,
     now_ms: u64,
     events: &mut Vec<EngineEvent>,
 ) -> Result<(), EngineError> {
@@ -2772,13 +2814,26 @@ fn execute_auto_check_or_fold(
     };
     player_action(state, player_id, turn_token, act, now_ms, true, events)?;
     if let Some(s) = state.seats[seat_idx as usize].as_mut() {
-        if !s.sitting_out {
-            s.sitting_out = true;
-            events.push(EngineEvent::SitOutChanged {
-                player_id: s.player_id,
-                seat: seat_idx,
-                sitting_out: true,
-            });
+        if is_disconnect_grace {
+            s.consecutive_timeouts = CONSECUTIVE_TIMEOUTS_FOR_SITOUT;
+            if !s.sitting_out {
+                s.sitting_out = true;
+                events.push(EngineEvent::SitOutChanged {
+                    player_id: s.player_id,
+                    seat: seat_idx,
+                    sitting_out: true,
+                });
+            }
+        } else {
+            s.consecutive_timeouts = s.consecutive_timeouts.saturating_add(1);
+            if s.consecutive_timeouts >= CONSECUTIVE_TIMEOUTS_FOR_SITOUT && !s.sitting_out {
+                s.sitting_out = true;
+                events.push(EngineEvent::SitOutChanged {
+                    player_id: s.player_id,
+                    seat: seat_idx,
+                    sitting_out: true,
+                });
+            }
         }
     }
     Ok(())

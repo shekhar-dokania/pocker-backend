@@ -1186,7 +1186,7 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
     }));
     let _ = c2.recv_envelope();
 
-    // Hand 1: all-in bomb pot completes with zero human actions while keeping >=2 funded active players -> 1/2 AFK hands.
+    // Hand 1: all-in bomb pot completes with zero human actions while keeping >=2 funded active players -> 1/3 AFK hands.
     handle
         .apply_table_command(
             table_id,
@@ -1213,7 +1213,7 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
         "table should not pause after only 1 AFK hand"
     );
 
-    // Hand 2: deal and let the acting player time out again -> 2 consecutive AFK hands -> auto-pause!
+    // Hand 2: deal and let the acting player time out -> 2/3 AFK hands, still NOT paused!
     handle
         .apply_table_command(
             table_id,
@@ -1221,6 +1221,30 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
                 rng_seed: [8u8; 32],
                 force_bomb_pot: false,
                 now_ms: 105_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::Tick {
+                now_ms: 120_000,
+            },
+        )
+        .unwrap();
+    assert!(
+        !handle.project_table_view(table_id, None).unwrap().paused,
+        "table should not pause after only 2 consecutive AFK hands"
+    );
+
+    // Hand 3: deal and let the acting player time out -> 3 consecutive AFK hands -> auto-pause!
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [9u8; 32],
+                force_bomb_pot: false,
+                now_ms: 130_000,
             },
         )
         .unwrap();
@@ -1250,7 +1274,7 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
     ));
     assert!(
         handle.project_table_view(table_id, None).unwrap().paused,
-        "table must auto-pause after 2 consecutive AFK hands"
+        "table must auto-pause after 3 consecutive AFK hands"
     );
 
     // Seated non-host player (c2) CAN resume an inactivity-paused table!
@@ -1827,63 +1851,108 @@ fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
     }));
     let _ = c2.recv_envelope();
 
-    // Start hand 1 -> seat 0 acts first, time out via Tick -> timeout ModerationNotice + SittingOut snapshot + hole_card_count == 0 for folded seat!
-    let t0 = poker_server::now_ms();
-    handle
-        .apply_table_command(
-            table_id,
-            EngineCommand::StartHand {
-                rng_seed: [0x21; 32],
-                force_bomb_pot: false,
-                now_ms: t0,
-            },
-        )
-        .unwrap();
-    c1.pending.clear();
-    c2.pending.clear();
+    // Hand 1 & Hand 2: seat 0 times out -> warning notices (1/3, 2/3) while staying SeatStatus::Active!
+    // Hand 3: 3rd consecutive timeout -> sit-out ModerationNotice + SeatStatus::SittingOut + hole_card_count == 0!
+    let mut t_cur = poker_server::now_ms();
+    let mut c1_seat0 = 0usize;
+    for strike in 1u8..=3 {
+        handle
+            .apply_table_command(
+                table_id,
+                EngineCommand::StartHand {
+                    rng_seed: [0x20 + strike; 32],
+                    force_bomb_pot: false,
+                    now_ms: t_cur,
+                },
+            )
+            .unwrap();
+        let pv = handle.project_table_view(table_id, None).unwrap();
+        let first_actor = pv.acting_seat.unwrap();
+        if first_actor != 0 {
+            let pid = pv.seats[first_actor as usize].as_ref().unwrap().player_id;
+            handle
+                .apply_table_command(
+                    table_id,
+                    EngineCommand::PlayerAction {
+                        player_id: pid,
+                        turn_token: pv.turn_token.unwrap(),
+                        action: BetAction::RaiseTo(40),
+                        now_ms: t_cur + 500,
+                    },
+                )
+                .unwrap();
+        }
+        c1.pending.clear();
+        c2.pending.clear();
+        t_cur += 10_000;
+        handle
+            .apply_table_command(table_id, EngineCommand::Tick { now_ms: t_cur })
+            .unwrap();
 
-    handle
-        .apply_table_command(
-            table_id,
-            EngineCommand::Tick {
-                now_ms: t0 + 10_000,
-            },
-        )
-        .unwrap();
+        let expected_substr = if strike < 3 {
+            format!("({strike}/3)")
+        } else {
+            "3 times in a row".to_owned()
+        };
+        let notice = c1.recv_until(|e| {
+            matches!(
+                e.payload,
+                Some(ServerPayload::Notice(ref n))
+                    if matches!(n.notice, Some(SessionNoticeKind::Moderation(ref m)) if m.message.contains(&expected_substr))
+            )
+        });
+        assert!(matches!(notice.payload, Some(ServerPayload::Notice(_))));
 
-    let notice = c1.recv_until(|e| {
-        matches!(
-            e.payload,
-            Some(ServerPayload::Notice(ref n))
-                if matches!(n.notice, Some(SessionNoticeKind::Moderation(ref m)) if m.message.contains("timed out"))
-        )
-    });
-    assert!(matches!(notice.payload, Some(ServerPayload::Notice(_))));
+        if strike < 3 {
+            // Player stays active after timeouts 1 and 2; finish hand if still active.
+            let mid = handle.project_table_view(table_id, None).unwrap();
+            assert!(!mid.seats[0].as_ref().unwrap().sitting_out);
+            if mid.phase == poker_core::TablePhase::Betting {
+                if let Some(aseat) = mid.acting_seat {
+                    let apid = mid.seats[aseat as usize].as_ref().unwrap().player_id;
+                    handle
+                        .apply_table_command(
+                            table_id,
+                            EngineCommand::PlayerAction {
+                                player_id: apid,
+                                turn_token: mid.turn_token.unwrap(),
+                                action: BetAction::Fold,
+                                now_ms: t_cur + 500,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+        } else {
+            let snap_c1 = c1.recv_until(|e| {
+                matches!(
+                    e.payload,
+                    Some(ServerPayload::Snapshot(ref s))
+                        if s.seats.iter().any(|st| st.user_id == u1.0 && st.status == SeatStatus::SittingOut)
+                )
+            });
+            let ServerPayload::Snapshot(s1) = snap_c1.payload.unwrap() else {
+                unreachable!();
+            };
+            c1_seat0 = s1.seats.iter().position(|st| st.user_id == u1.0).unwrap();
+            assert_eq!(s1.seats[c1_seat0].status, SeatStatus::SittingOut);
 
-    let snap_c1 = c1.recv_until(|e| {
-        matches!(
-            e.payload,
-            Some(ServerPayload::Snapshot(ref s))
-                if s.seats.iter().any(|st| st.user_id == u1.0 && st.status == SeatStatus::SittingOut)
-        )
-    });
-    let ServerPayload::Snapshot(s1) = snap_c1.payload.unwrap() else {
-        unreachable!();
-    };
-    assert_eq!(s1.seats[0].status, SeatStatus::SittingOut);
-
-    // c2's snapshot must show u1's unrevealed folded seat with hole_card_count == 0!
-    let snap_c2 = c2.recv_until(|e| {
-        matches!(
-            e.payload,
-            Some(ServerPayload::Snapshot(ref s))
-                if s.seats.iter().any(|st| st.user_id == u1.0 && st.status == SeatStatus::SittingOut)
-        )
-    });
-    let ServerPayload::Snapshot(s2) = snap_c2.payload.unwrap() else {
-        unreachable!();
-    };
-    assert_eq!(s2.seats[0].hole_card_count, 0);
+            let snap_c2 = c2.recv_until(|e| {
+                matches!(
+                    e.payload,
+                    Some(ServerPayload::Snapshot(ref s))
+                        if s.seats.iter().any(|st| st.user_id == u1.0 && st.status == SeatStatus::SittingOut)
+                )
+            });
+            let ServerPayload::Snapshot(s2) = snap_c2.payload.unwrap() else {
+                unreachable!();
+            };
+            let s2_u1 = s2.seats.iter().find(|st| st.user_id == u1.0).unwrap();
+            assert_eq!(s2_u1.hole_card_count, 0);
+        }
+        t_cur += 5_000;
+    }
+    let _ = c1_seat0;
 
     // Sit u1 back in via HTTP POST /sit-out { sitting_out: false }.
     let (status, _) = http_post_json(
@@ -1961,14 +2030,42 @@ fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
         )
     });
 
-    let t1 = poker_server::now_ms();
+    // Missing 1 hand while offline keeps u2 Active when reconnecting, while missing 2 consecutive deals offline marks SittingOut!
+    let t1 = t_cur + 5_000;
     handle
         .apply_table_command(
             table_id,
             EngineCommand::StartHand {
-                rng_seed: [0x22; 32],
+                rng_seed: [0x24; 32],
                 force_bomb_pot: false,
                 now_ms: t1,
+            },
+        )
+        .unwrap();
+    let v_after_one_offline = handle.project_table_view(table_id, None).unwrap();
+    assert!(!v_after_one_offline.seats[1].as_ref().unwrap().sitting_out);
+    if let Some(aseat) = v_after_one_offline.acting_seat {
+        let apid = v_after_one_offline.seats[aseat as usize].as_ref().unwrap().player_id;
+        handle
+            .apply_table_command(
+                table_id,
+                EngineCommand::PlayerAction {
+                    player_id: apid,
+                    turn_token: v_after_one_offline.turn_token.unwrap(),
+                    action: BetAction::Fold,
+                    now_ms: t1 + 500,
+                },
+            )
+            .unwrap();
+    }
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x25; 32],
+                force_bomb_pot: false,
+                now_ms: t1 + 1_000,
             },
         )
         .unwrap();
@@ -2784,6 +2881,218 @@ fn ws_kicked_player_cannot_clear_sitout_and_midhand_reconnect_stays_active() {
         )
     });
     assert!(matches!(post_snap.payload, Some(ServerPayload::Snapshot(_))));
+
+    handle.shutdown();
+}
+
+#[test]
+fn ws_heads_up_all_in_bust_clears_showdown_and_auto_deals_after_reload() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+15550009401");
+    let (u2, jwt2) = create_verified_user(&auth, &sms, "+15550009402");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 500);
+
+    let mut cfg = default_cfg(Variant::Nlh);
+    cfg.allow_run_it_twice = false;
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+    let (table_id, _) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(u1.0),
+            table_name: "HeadsUp Bust".into(),
+            tier: TableTier::Standard,
+            config: cfg,
+            region: None,
+        })
+        .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u1.0),
+                display_name: "P1".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(u2.0),
+                display_name: "P2".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let mut c1 = TestWsClient::connect(handle.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt1,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_envelope();
+
+    let mut c2 = TestWsClient::connect(handle.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: jwt2,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_envelope();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x44; 32],
+                force_bomb_pot: false,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    // Seat 0 shoves all-in preflop, Seat 1 calls all-in.
+    let v = handle.project_table_view(table_id, None).unwrap();
+    assert_eq!(v.acting_seat, Some(0));
+    c1.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id: v.current_hand_id.unwrap().0,
+        turn_token: v.turn_token.unwrap(),
+        action_kind: ActionKind::RaiseTo,
+        amount: 1_000,
+    }));
+    let _ = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+
+    let v2 = handle.project_table_view(table_id, None).unwrap();
+    assert_eq!(v2.acting_seat, Some(1));
+    c2.send_envelope(ClientPayload::Action(PlayerAction {
+        hand_id: v2.current_hand_id.unwrap().0,
+        turn_token: v2.turn_token.unwrap(),
+        action_kind: ActionKind::Call,
+        amount: 0,
+    }));
+    let _ = c2.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
+
+    // Wait for staged all-in runout (~7.1s) to emit DoubleBoardAward when finalized.
+    let _award = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Delta(ref d))
+                if matches!(d.kind, Some(TableDeltaKind::DoubleBoardAward(_)))
+        )
+    });
+
+    let settled_view = handle.project_table_view(table_id, None).unwrap();
+    assert!(matches!(
+        settled_view.phase,
+        poker_core::TablePhase::BetweenHands
+    ));
+    assert_eq!(settled_view.board_a.len(), 5);
+    let busted_uid = settled_view
+        .seats
+        .iter()
+        .flatten()
+        .find(|s| s.stack == 0)
+        .expect("one player should bust after all-in")
+        .player_id;
+
+    // Wait for the ~5s post-hand window to expire and clear the felt to WaitingForHand.
+    let mut cleared = false;
+    for _ in 0..45 {
+        let view = handle.project_table_view(table_id, None).unwrap();
+        if matches!(view.phase, poker_core::TablePhase::WaitingForHand)
+            && view.current_hand_id.is_none()
+            && view.board_a.is_empty()
+        {
+            cleared = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        cleared,
+        "finished heads-up bust showdown must auto-clear to WaitingForHand"
+    );
+
+    // Both WS clients must have received a clean Street::Waiting snapshot with empty boards and cleared hole cards.
+    let c1_waiting = c1.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.street == poker_proto::Street::Waiting
+                    && s.board_a.is_empty()
+                    && s.board_b.is_empty()
+                    && s.seats.iter().all(|st| st.hole_cards.is_empty() && st.hole_card_count == 0)
+        )
+    });
+    assert!(matches!(c1_waiting.payload, Some(ServerPayload::Snapshot(_))));
+    let c2_waiting = c2.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Snapshot(ref s))
+                if s.street == poker_proto::Street::Waiting
+                    && s.board_a.is_empty()
+                    && s.board_b.is_empty()
+                    && s.seats.iter().all(|st| st.hole_cards.is_empty() && st.hole_card_count == 0)
+        )
+    });
+    assert!(matches!(c2_waiting.payload, Some(ServerPayload::Snapshot(_))));
+
+    // Busted player reloads chips -> next hand auto-deals cleanly!
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::ApplyStackGrant {
+                player_id: busted_uid,
+                amount: 1_000,
+                grant_id: poker_core::GrantId(9_401),
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    let mut dealt_hand_2 = false;
+    for _ in 0..30 {
+        let view = handle.project_table_view(table_id, None).unwrap();
+        if view.current_hand_id == Some(poker_core::HandId(2)) {
+            dealt_hand_2 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(dealt_hand_2, "table should auto-deal hand 2 after busted player reloads");
 
     handle.shutdown();
 }

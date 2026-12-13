@@ -13,6 +13,7 @@ use crate::types::{TransferId, WalEntry, WalError, WalPayload};
 
 const SNAPSHOT_MAGIC_V1: [u8; 4] = *b"PWS1";
 const SNAPSHOT_MAGIC_V2: [u8; 4] = *b"PWS2";
+const SNAPSHOT_MAGIC_V3: [u8; 4] = *b"PWS3";
 const WAL_FRAME_MAGIC_V1: [u8; 4] = *b"PWF1";
 const WAL_FRAME_MAGIC_V2: [u8; 4] = *b"PWF2";
 const MAX_SNAPSHOT_UNCOMPRESSED_LEN: usize = 16 * 1024 * 1024;
@@ -57,7 +58,7 @@ pub fn encode_snapshot(data: &WalSnapshotData) -> Result<Vec<u8>, WalError> {
         ));
     }
     let mut raw = Vec::new();
-    raw.extend_from_slice(&SNAPSHOT_MAGIC_V2);
+    raw.extend_from_slice(&SNAPSHOT_MAGIC_V3);
     write_u64(&mut raw, data.wal_seq);
     write_u64(&mut raw, data.timestamp_ms);
     write_table_state_base(&mut raw, &data.base_state);
@@ -98,7 +99,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
     let raw = decompress_bytes(body)?;
     let mut cur = Cursor::new(&raw);
     let magic = cur.read_fixed::<4>()?;
-    let version = if magic == SNAPSHOT_MAGIC_V2 {
+    let version = if magic == SNAPSHOT_MAGIC_V3 {
+        3
+    } else if magic == SNAPSHOT_MAGIC_V2 {
         2
     } else if magic == SNAPSHOT_MAGIC_V1 {
         1
@@ -1066,6 +1069,10 @@ fn write_engine_command(buf: &mut Vec<u8>, cmd: &EngineCommand) {
             write_u64(buf, *turn_token);
             write_u64(buf, *now_ms);
         }
+        EngineCommand::ClearFinishedHand { now_ms } => {
+            write_u8(buf, 22);
+            write_u64(buf, *now_ms);
+        }
     }
 }
 
@@ -1178,6 +1185,9 @@ fn read_engine_command(cur: &mut Cursor<'_>, version: u8) -> Result<EngineComman
             player_id: UserId(cur.read_u64()?),
             hand_id: cur.read_u64()?,
             turn_token: cur.read_u64()?,
+            now_ms: cur.read_u64()?,
+        }),
+        22 => Ok(EngineCommand::ClearFinishedHand {
             now_ms: cur.read_u64()?,
         }),
         other => Err(WalError::CorruptedPayload(format!(
@@ -1342,6 +1352,8 @@ fn write_seat_state(buf: &mut Vec<u8>, s: &SeatState) {
     write_u8(buf, s.revealed_mask);
     write_opt(buf, s.pre_action.as_ref(), write_pre_action);
     write_u8(buf, s.timebank_chips);
+    write_u8(buf, s.consecutive_timeouts);
+    write_u8(buf, s.offline_hands_missed);
 }
 
 fn read_seat_state(
@@ -1385,6 +1397,11 @@ fn read_seat_state(
     } else {
         0
     };
+    let (consecutive_timeouts, offline_hands_missed) = if version >= 3 {
+        (cur.read_u8()?, cur.read_u8()?)
+    } else {
+        (0, 0)
+    };
 
     Ok(SeatState {
         player_id,
@@ -1408,6 +1425,8 @@ fn read_seat_state(
         hole_cards,
         revealed_mask,
         pre_action,
+        consecutive_timeouts,
+        offline_hands_missed,
     })
 }
 
