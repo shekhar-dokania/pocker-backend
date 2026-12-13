@@ -38,6 +38,12 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
         } => {
             let seat_idx = find_player_seat(state, player_id)
                 .ok_or(EngineError::PlayerNotSeated(player_id))?;
+            let eligible_before = state
+                .seats
+                .iter()
+                .flatten()
+                .filter(|s| s.connected && !s.sitting_out && !s.leaving_after_hand && s.stack > 0)
+                .count();
             if let Some(s) = state.seats[seat_idx as usize].as_mut() {
                 if !sitting_out && s.leaving_after_hand {
                     return Err(EngineError::InvalidAction(
@@ -50,6 +56,15 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                     seat: seat_idx,
                     sitting_out,
                 });
+            }
+            if !sitting_out && state.hand.is_none() {
+                if eligible_before < 2 {
+                    // Table was idle between hands with stale showdown/last_hand on the felt;
+                    // wipe it so sitting back in starts on a clean table instead of re-showing old cards.
+                    clear_finished_hand_felt(state);
+                } else if let Some(s) = state.seats[seat_idx as usize].as_mut() {
+                    clear_seat_hand_state(s);
+                }
             }
         }
         EngineCommand::SetStraddle {
@@ -2574,18 +2589,7 @@ fn resume_table(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEven
         }
     } else {
         // Clean felt on resume of an inactive table (preserve mid-hand pause/resume above).
-        state.last_hand = None;
-        state.phase = TablePhase::WaitingForHand;
-        for s in state.seats.iter_mut().flatten() {
-            s.in_hand = false;
-            s.folded = false;
-            s.all_in = false;
-            s.street_bet = 0;
-            s.total_committed = 0;
-            s.hole_cards.clear();
-            s.revealed_mask = 0;
-            s.pre_action = None;
-        }
+        clear_finished_hand_felt(state);
     }
 
     events.push(EngineEvent::TableResumed);
@@ -2724,6 +2728,25 @@ fn tick(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEvent>) -> R
     }
 
     Ok(())
+}
+
+fn clear_seat_hand_state(s: &mut SeatState) {
+    s.in_hand = false;
+    s.folded = false;
+    s.all_in = false;
+    s.street_bet = 0;
+    s.total_committed = 0;
+    s.hole_cards.clear();
+    s.revealed_mask = 0;
+    s.pre_action = None;
+}
+
+fn clear_finished_hand_felt(state: &mut TableState) {
+    state.last_hand = None;
+    state.phase = TablePhase::WaitingForHand;
+    for s in state.seats.iter_mut().flatten() {
+        clear_seat_hand_state(s);
+    }
 }
 
 fn execute_auto_check_or_fold(

@@ -1950,6 +1950,76 @@ fn auto_sitout_on_turn_timeout_and_sit_back_in() {
 }
 
 #[test]
+fn inactivity_sit_out_then_sit_back_clears_stale_hand_and_show_cards() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.action_clock_ms = Some(10_000);
+    let mut state = TableState::new(TableId(913), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(913),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Seat times out while facing BB/bet -> auto-folds and is marked sitting_out = true, ending the heads-up hand.
+    let (acting_id, acting_seat, deadline_ms) = {
+        let h = state.hand.as_ref().unwrap();
+        let seat = h.acting_seat.unwrap();
+        let pid = state.seats[seat as usize].as_ref().unwrap().player_id;
+        (pid, seat, h.timers.action_deadline_ms.unwrap())
+    };
+    let evs = apply(
+        &mut state,
+        EngineCommand::Tick {
+            now_ms: deadline_ms + 1,
+        },
+    )
+    .unwrap();
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::HandCompleted(_))));
+    assert!(state.hand.is_none());
+    assert!(state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
+    assert!(state.last_hand.is_some());
+
+    // Player clicks "I'm Back" while only 1 active player was left -> stale finished hand & old hole cards must clear!
+    apply(
+        &mut state,
+        EngineCommand::SetSitOut {
+            player_id: acting_id,
+            sitting_out: false,
+            now_ms: deadline_ms + 5_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::WaitingForHand);
+    assert!(state.last_hand.is_none());
+    for s in state.seats.iter().flatten() {
+        assert!(s.hole_cards.is_empty());
+        assert!(!s.in_hand);
+    }
+
+    let pv = project_view(&state, Some(acting_id));
+    assert_eq!(pv.phase, TablePhase::WaitingForHand);
+    assert!(pv.seats.iter().flatten().all(|s| matches!(s.hole_cards, ProjectedHoleCards::NotDealt)));
+
+    // Old ShowCards request from the cleared stale hand must now be rejected.
+    let res = apply(
+        &mut state,
+        EngineCommand::ShowCards {
+            player_id: acting_id,
+            mask: ShowMask::Both,
+            now_ms: deadline_ms + 5_100,
+        },
+    );
+    assert!(matches!(res, Err(EngineError::ShowCardsUnavailable)));
+}
+
+#[test]
 fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
     let mut cfg = base_config(Variant::Nlh);
     cfg.disconnect_grace_ms = 5_000;

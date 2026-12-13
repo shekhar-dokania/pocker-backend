@@ -861,6 +861,7 @@ struct PendingAllInRunout {
 }
 
 const AUTO_DEAL_DELAY_MS: u64 = 5_000;
+const AUTO_DEAL_AFTER_SIT_BACK_MS: u64 = 1_000;
 const AUTO_DEAL_AFTER_MUCK_MS: u64 = 1_500;
 const AUTO_DEAL_AFTER_SHOW_MS: u64 = 3_500;
 const AUTO_DEAL_AFTER_RABBIT_HUNT_MS: u64 = 4_500;
@@ -2951,7 +2952,17 @@ impl TableActor {
                     if *sitting_out && self.eligible_non_leaving_count() < 2 {
                         self.auto_deal_deadline_ms = None;
                     } else if !*sitting_out {
-                        self.maybe_arm_auto_deal(t_ms);
+                        if self.wal.state().last_hand.is_none()
+                            && self.pending_runout.is_none()
+                            && !self.wal.state().paused
+                            && !self.pending_terminate
+                            && self.eligible_non_leaving_count() >= 2
+                        {
+                            self.auto_deal_deadline_ms =
+                                Some(t_ms.saturating_add(AUTO_DEAL_AFTER_SIT_BACK_MS));
+                        } else {
+                            self.maybe_arm_auto_deal(t_ms);
+                        }
                     }
                 }
                 self.broadcast_snapshots_to_all(t_ms);
