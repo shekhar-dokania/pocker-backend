@@ -714,6 +714,12 @@ pub(crate) struct CompletedHandDto {
     pub timeline_debug: Vec<String>,
     #[serde(default)]
     pub timeline: Vec<HandTimelineEntryDto>,
+    #[serde(default)]
+    pub fairness_hash: Option<String>,
+    #[serde(default)]
+    pub fairness_runout: Vec<u8>,
+    #[serde(default)]
+    pub fairness_salt: Option<String>,
 }
 
 impl From<&CompletedHandRecord> for CompletedHandDto {
@@ -764,6 +770,9 @@ impl From<&CompletedHandRecord> for CompletedHandDto {
                 .collect(),
             timeline_debug: r.timeline.iter().map(|e| format!("{e:?}")).collect(),
             timeline: r.timeline.iter().map(HandTimelineEntryDto::from).collect(),
+            fairness_hash: r.fairness_hash.clone(),
+            fairness_runout: r.fairness_runout.iter().map(|c| c.0).collect(),
+            fairness_salt: r.fairness_salt.clone(),
         }
     }
 }
@@ -821,6 +830,9 @@ impl CompletedHandDto {
                 .into_iter()
                 .map(HandTimelineEntry::from)
                 .collect(),
+            fairness_hash: self.fairness_hash,
+            fairness_runout: self.fairness_runout.into_iter().map(Card).collect(),
+            fairness_salt: self.fairness_salt,
         }
     }
 }
@@ -861,6 +873,12 @@ pub(crate) struct RedactedReplayDto {
     pub participants: Vec<RedactedParticipantDto>,
     pub anonymized: bool,
     pub text_summary: String,
+    #[serde(default)]
+    pub fairness_hash: Option<String>,
+    #[serde(default)]
+    pub fairness_runout: Vec<u8>,
+    #[serde(default)]
+    pub fairness_salt: Option<String>,
 }
 
 impl From<&RedactedHandReplay> for RedactedReplayDto {
@@ -913,6 +931,9 @@ impl From<&RedactedHandReplay> for RedactedReplayDto {
                 .collect(),
             anonymized: r.anonymized,
             text_summary: r.text_summary.clone(),
+            fairness_hash: r.fairness_hash.clone(),
+            fairness_runout: r.fairness_runout.iter().map(|c| c.0).collect(),
+            fairness_salt: r.fairness_salt.clone(),
         }
     }
 }
@@ -971,6 +992,9 @@ impl RedactedReplayDto {
             timeline: Vec::new(),
             text_summary: self.text_summary,
             anonymized: self.anonymized,
+            fairness_hash: self.fairness_hash,
+            fairness_runout: self.fairness_runout.into_iter().map(Card).collect(),
+            fairness_salt: self.fairness_salt,
         }
     }
 }
@@ -1051,6 +1075,9 @@ mod tests {
                     },
                 },
             ],
+            fairness_hash: None,
+            fairness_runout: Vec::new(),
+            fairness_salt: None,
         };
 
         let dto = CompletedHandDto::from(&record);

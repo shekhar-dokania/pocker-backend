@@ -3602,3 +3602,101 @@ fn pre_action_short_stack_all_in_and_disconnect_and_uncontested_clear() {
     assert_eq!(state2.seats[0].as_ref().unwrap().pre_action, None);
     assert!(state2.is_chip_conserved());
 }
+
+#[test]
+fn commit_reveal_fairness_publishes_hash_live_and_verifies_boards_without_leaking_hole_cards() {
+    fn assert_strictly_increasing_subsequence(haystack: &[poker_eval::Card], needle: &[poker_eval::Card]) {
+        let mut cursor = 0usize;
+        for card in needle {
+            let rel = haystack[cursor..]
+                .iter()
+                .position(|c| c == card)
+                .expect("dealt card missing or out of order in committed fairness_runout");
+            cursor += rel + 1;
+        }
+    }
+
+    // 1. Normal NLH hand reaching showdown + Double-Board Bomb Pot.
+    for is_bomb_pot in [false, true] {
+        let mut cfg = base_config(Variant::Nlh);
+        if is_bomb_pot {
+            cfg.bomb_pot_rule = Some(BombPotRule::Manual {
+                ante: 20,
+                double_board: true,
+            });
+        }
+        let mut state = TableState::new(TableId(77), None, cfg).unwrap();
+        seat_players(&mut state, 4, 1_000);
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: seed(if is_bomb_pot { 444 } else { 333 }),
+                force_bomb_pot: is_bomb_pot,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+        let live_view = state.project_view(Some(UserId(1)));
+        let live_hash = live_view
+            .fairness_hash
+            .clone()
+            .expect("live view must expose pre-deal fairness_hash");
+        assert_eq!(live_hash.len(), 64);
+
+        // Play all players to check/call to showdown.
+        let mut ts = 1_100u64;
+        while let Some(hand) = state.hand.as_ref() {
+            let cur_bet = hand.current_bet;
+            let (pid, tok, seat_idx) = acting_info(&state);
+            let s_bet = state.seats[seat_idx as usize].as_ref().unwrap().street_bet;
+            let act = if s_bet < cur_bet {
+                BetAction::Call
+            } else {
+                BetAction::Check
+            };
+            apply(
+                &mut state,
+                EngineCommand::PlayerAction {
+                    player_id: pid,
+                    turn_token: tok,
+                    action: act,
+                    now_ms: ts,
+                },
+            )
+            .unwrap();
+            ts += 50;
+        }
+
+        let after_view = state.project_view(Some(UserId(1)));
+        assert_eq!(after_view.fairness_hash, None);
+
+        let record = &state.last_hand.as_ref().expect("completed hand").record;
+        let rec_hash = record
+            .fairness_hash
+            .as_deref()
+            .expect("completed hand must carry fairness_hash");
+        let rec_salt = record
+            .fairness_salt
+            .as_deref()
+            .expect("completed hand must reveal fairness_salt");
+        assert_eq!(rec_hash, live_hash);
+        assert!(record.fairness_runout.len() <= poker_eval::MAX_COMMITTED_RUNOUT_CARDS);
+        assert!(poker_eval::verify_hand_fairness(
+            &record.fairness_runout,
+            rec_salt,
+            rec_hash
+        ));
+        assert_strictly_increasing_subsequence(&record.fairness_runout, &record.board_a);
+        if let Some(board_b) = &record.board_b {
+            assert_strictly_increasing_subsequence(&record.fairness_runout, board_b);
+        }
+
+        // Confidentiality: committed runout contains NONE of the dealt player hole cards.
+        for p in &record.participants {
+            for hole in &p.dealt_hole_cards {
+                assert!(!record.fairness_runout.contains(hole));
+            }
+        }
+    }
+}

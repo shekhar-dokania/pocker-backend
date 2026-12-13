@@ -857,6 +857,7 @@ struct PendingAllInRunout {
     stages: VecDeque<RunoutStage>,
     post_events: Vec<EngineEvent>,
     next_step_at_ms: u64,
+    fairness_hash: String,
 }
 
 const AUTO_DEAL_DELAY_MS: u64 = 5_000;
@@ -905,20 +906,16 @@ fn configured_inactivity_pause_ms() -> u64 {
         .saturating_mul(1_000)
 }
 
-fn generate_auto_deal_seed(table_id: u64, t_ms: u64) -> [u8; 32] {
+fn read_os_seed_from_path(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
     let mut seed = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if f.read_exact(&mut seed).is_ok() {
-            return seed;
-        }
-    }
-    let mix = table_id.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(t_ms);
-    for (i, chunk) in seed.chunks_exact_mut(8).enumerate() {
-        let v = mix.rotate_left((i as u32) * 17) ^ (t_ms.wrapping_add(i as u64));
-        chunk.copy_from_slice(&v.to_le_bytes());
-    }
-    seed
+    let mut f = std::fs::File::open(path)?;
+    f.read_exact(&mut seed)?;
+    Ok(seed)
+}
+
+fn generate_auto_deal_seed() -> std::io::Result<[u8; 32]> {
+    read_os_seed_from_path(std::path::Path::new("/dev/urandom"))
 }
 
 impl TableActor {
@@ -3006,6 +3003,13 @@ impl TableActor {
                         is_bomb_pot: *is_bomb_pot,
                         is_double_board: *is_double_board,
                         pot_total,
+                        fairness_hash: self
+                            .wal
+                            .state()
+                            .hand
+                            .as_ref()
+                            .map(|h| h.fairness_hash.clone())
+                            .unwrap_or_default(),
                     })),
                 };
                 self.push_and_broadcast_delta(delta, viewer_cards, t_ms);
@@ -3086,6 +3090,17 @@ impl TableActor {
                                 .as_ref()
                                 .is_some_and(|h| h.is_double_board || h.is_run_it_twice),
                             pot_total,
+                            fairness_hash: state
+                                .hand
+                                .as_ref()
+                                .map(|h| h.fairness_hash.clone())
+                                .or_else(|| {
+                                    state
+                                        .last_hand
+                                        .as_ref()
+                                        .and_then(|lh| lh.record.fairness_hash.clone())
+                                })
+                                .unwrap_or_default(),
                         })),
                     };
                     self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
@@ -3602,6 +3617,11 @@ impl TableActor {
             timebank_chip_ms: pv.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
             viewer_pre_action,
             viewer_pre_action_amount,
+            fairness_hash: if clear_finished_hand {
+                String::new()
+            } else {
+                pv.fairness_hash.unwrap_or_default()
+            },
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -3655,17 +3675,29 @@ impl TableActor {
                         && self.wal.state().hand.is_none()
                         && eligible_players >= 2
                     {
-                        let seed = generate_auto_deal_seed(self.metadata.table_id.0, cur_ms);
-                        let _ = self
-                            .apply_and_broadcast(
-                                EngineCommand::StartHand {
-                                    rng_seed: seed,
-                                    force_bomb_pot: false,
-                                    now_ms: cur_ms,
-                                },
-                                cur_ms,
-                            )
-                            .await;
+                        match generate_auto_deal_seed() {
+                            Ok(seed) => {
+                                let _ = self
+                                    .apply_and_broadcast(
+                                        EngineCommand::StartHand {
+                                            rng_seed: seed,
+                                            force_bomb_pot: false,
+                                            now_ms: cur_ms,
+                                        },
+                                        cur_ms,
+                                    )
+                                    .await;
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    table_id = self.metadata.table_id.0,
+                                    error = %err,
+                                    "CSPRNG /dev/urandom unavailable; aborting auto-deal"
+                                );
+                                self.auto_deal_deadline_ms =
+                                    Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                            }
+                        }
                     }
                 }
             }
@@ -4108,6 +4140,7 @@ impl TableActor {
             stages,
             post_events,
             next_step_at_ms: timestamp_ms.saturating_add(initial_delay_ms),
+            fairness_hash: record.fairness_hash.clone().unwrap_or_default(),
         })
     }
 
@@ -4239,6 +4272,7 @@ impl TableActor {
             timebank_chip_ms: state.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
             viewer_pre_action: PreActionKind::PreActionNone,
             viewer_pre_action_amount: 0,
+            fairness_hash: runout.fairness_hash.clone(),
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -4313,6 +4347,7 @@ impl TableActor {
                         is_bomb_pot: runout.is_bomb_pot,
                         is_double_board: runout.is_double_board || is_rit_second_board,
                         pot_total,
+                        fairness_hash: runout.fairness_hash.clone(),
                     })),
                 };
                 self.push_and_broadcast_delta(delta, HashMap::new(), cur_ms);
@@ -4406,6 +4441,7 @@ impl TableActor {
                         is_bomb_pot: runout.is_bomb_pot,
                         is_double_board: runout.is_double_board || is_rit_second_board,
                         pot_total,
+                        fairness_hash: runout.fairness_hash.clone(),
                     })),
                 };
                 self.push_and_broadcast_delta(delta, HashMap::new(), cur_ms);
@@ -4543,3 +4579,24 @@ const fn to_proto_street(s: CoreStreet) -> ProtoStreet {
 /// Helper to create a [`WalSnapshotRecord`] alias re-export check.
 #[allow(dead_code)]
 fn _assert_wal_types(_: WalSnapshotRecord) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{generate_auto_deal_seed, read_os_seed_from_path};
+
+    #[test]
+    fn auto_deal_seed_reads_os_csprng_and_fails_closed_on_missing_or_short_source() {
+        let seed = generate_auto_deal_seed().expect("/dev/urandom should supply 32 bytes");
+        assert_ne!(seed, [0u8; 32]);
+
+        let err = read_os_seed_from_path(std::path::Path::new(
+            "/nonexistent_csprng_device_path_for_test",
+        ))
+        .expect_err("missing entropy source must fail closed instead of falling back");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let err_short = read_os_seed_from_path(std::path::Path::new("/dev/null"))
+            .expect_err("truncated entropy source must fail closed");
+        assert_eq!(err_short.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+}

@@ -161,6 +161,12 @@ pub struct RedactedHandReplay {
     pub text_summary: String,
     /// Whether participant identities were anonymized.
     pub anonymized: bool,
+    /// Pre-deal SHA-256 commitment hash of the hand's upcoming runout + salt.
+    pub fairness_hash: Option<String>,
+    /// Committed top undealt cards (`<= 10`) revealed after the hand.
+    pub fairness_runout: Vec<Card>,
+    /// Independent 256-bit hex salt revealed after the hand.
+    pub fairness_salt: Option<String>,
 }
 
 /// Compact summary row for session drawers and filtered hand lists.

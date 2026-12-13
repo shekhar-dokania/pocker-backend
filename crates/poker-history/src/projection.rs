@@ -81,6 +81,9 @@ pub fn project_hand(
         timeline: record.timeline.clone(),
         text_summary: String::new(),
         anonymized: false,
+        fairness_hash: record.fairness_hash.clone(),
+        fairness_runout: record.fairness_runout.clone(),
+        fairness_salt: record.fairness_salt.clone(),
     };
 
     replay.text_summary = render_text_summary(&replay);

@@ -2,10 +2,13 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 pub mod card;
 pub mod deck;
 pub mod equity;
 pub mod eval;
+pub mod fairness;
 pub mod rng;
 
 pub use card::{Card, EvalError, Rank, Suit};
@@ -14,5 +17,9 @@ pub use equity::{compute_all_in_equity_bps, EquityVariant, MAX_EQUITY_PLAYERS};
 pub use eval::{
     eval_5, eval_nlh_7, eval_plo4, plo_max_street_bet, EvaluatedHand, HandCategory,
     HandDescription, HandRank,
+};
+pub use fairness::{
+    compute_hand_fairness, derive_fairness_salt, format_fairness_preimage, hex_encode, sha256,
+    sha256_hex, verify_hand_fairness, HandFairnessCommitment, MAX_COMMITTED_RUNOUT_CARDS,
 };
 pub use rng::ChaCha20Rng;

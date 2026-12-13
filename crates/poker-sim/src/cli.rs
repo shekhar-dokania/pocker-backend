@@ -498,6 +498,7 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         timebank_chip_ms: state.config.timebank_initial_ms.min(u32::MAX as u64) as u32,
         viewer_pre_action,
         viewer_pre_action_amount,
+        fairness_hash: view.fairness_hash.unwrap_or_default(),
     }
 }
 

@@ -4633,23 +4633,16 @@ async fn sit_out_handler(
     .into_response())
 }
 
-fn generate_hand_seed(table_id: u64) -> [u8; 32] {
+fn read_os_seed_from_path(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
     let mut seed = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if f.read_exact(&mut seed).is_ok() {
-            return seed;
-        }
-    }
-    let t = now_ms();
-    let mix = table_id
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(t);
-    for (i, chunk) in seed.chunks_exact_mut(8).enumerate() {
-        let v = mix.rotate_left((i as u32) * 17) ^ (t.wrapping_add(i as u64));
-        chunk.copy_from_slice(&v.to_le_bytes());
-    }
-    seed
+    let mut f = std::fs::File::open(path)?;
+    f.read_exact(&mut seed)?;
+    Ok(seed)
+}
+
+fn generate_hand_seed() -> std::io::Result<[u8; 32]> {
+    read_os_seed_from_path(std::path::Path::new("/dev/urandom"))
 }
 
 async fn start_hand_handler(
@@ -4672,12 +4665,24 @@ async fn start_hand_handler(
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
     ensure_club_table_member(&state, tid, claims.sub).await?;
+    let rng_seed = generate_hand_seed().map_err(|err| {
+        tracing::error!(
+            table_id = tid.0,
+            error = %err,
+            "CSPRNG /dev/urandom unavailable; refusing to start hand"
+        );
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rng_unavailable",
+            "cryptographic randomness unavailable",
+        )
+    })?;
     let events = state
         .handle
         .apply_table_command_async(
             tid,
             EngineCommand::StartHand {
-                rng_seed: generate_hand_seed(tid.0),
+                rng_seed,
                 force_bomb_pot: false,
                 now_ms: now_ms(),
             },
@@ -5093,6 +5098,26 @@ fn build_hand_replay_json(
             .unwrap_or_else(|| "Showdown".to_owned())
     });
 
+    let fairness_json = match (&replay.fairness_hash, &replay.fairness_salt) {
+        (Some(hash), Some(salt)) if !hash.is_empty() && !salt.is_empty() => {
+            let runout_strs: Vec<String> = replay
+                .fairness_runout
+                .iter()
+                .map(|c| c.to_string())
+                .collect();
+            let runout_cards: Vec<u8> = replay.fairness_runout.iter().map(|c| c.0).collect();
+            let preimage = poker_eval::format_fairness_preimage(&replay.fairness_runout, salt);
+            serde_json::json!({
+                "hash": hash,
+                "runout": runout_strs,
+                "runout_cards": runout_cards,
+                "salt": salt,
+                "preimage": preimage,
+            })
+        }
+        _ => serde_json::Value::Null,
+    };
+
     serde_json::json!({
         "hand_id": replay.hand_id.0,
         "table_id": replay.table_id.0,
@@ -5115,6 +5140,7 @@ fn build_hand_replay_json(
         "timeline": timeline_json,
         "anonymized": replay.anonymized,
         "text_summary": replay.text_summary,
+        "fairness": fairness_json,
     })
 }
 
@@ -6022,4 +6048,21 @@ async fn unregister_push_token_handler(
 #[allow(dead_code)]
 fn _unused_auth_uid(_: AuthUserId, _: TableActorHandle, _: fn() -> u64) -> u64 {
     now_ms()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generate_hand_seed, read_os_seed_from_path};
+
+    #[test]
+    fn hand_seed_reads_os_csprng_and_fails_closed_on_missing_source() {
+        let seed = generate_hand_seed().expect("/dev/urandom should supply 32 bytes");
+        assert_ne!(seed, [0u8; 32]);
+
+        let err = read_os_seed_from_path(std::path::Path::new(
+            "/nonexistent_csprng_device_path_for_test",
+        ))
+        .expect_err("missing entropy source must fail closed instead of falling back");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 }

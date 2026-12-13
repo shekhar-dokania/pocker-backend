@@ -155,6 +155,12 @@ pub struct HandState {
     pub timers: TurnTimerState,
     /// Ordered timeline of hand events for `CompletedHandRecord`.
     pub timeline: Vec<HandTimelineEntry>,
+    /// Live SHA-256 commitment hash over upcoming community cards + secret salt.
+    pub fairness_hash: String,
+    /// Committed top undealt cards (<= 10) revealed only in `CompletedHandRecord`.
+    pub fairness_runout: Vec<Card>,
+    /// Secret 256-bit salt (64 hex chars) revealed only after hand completion.
+    pub fairness_salt: String,
 }
 
 /// Queued manual bomb pot parameters for the next hand.
@@ -504,5 +510,6 @@ pub fn project_view(state: &TableState, viewer: Option<UserId>) -> PlayerView {
             .and_then(|ctx| ctx.rabbit_hunt_cards.clone()),
         waitlist: state.waitlist.iter().map(|w| w.player_id).collect(),
         seats,
+        fairness_hash: state.hand.as_ref().map(|h| h.fairness_hash.clone()),
     }
 }

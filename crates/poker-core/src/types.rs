@@ -1064,6 +1064,12 @@ pub struct CompletedHandRecord {
     pub participants: Vec<HandParticipantRecord>,
     /// Ordered timeline of hand events.
     pub timeline: Vec<HandTimelineEntry>,
+    /// Pre-deal SHA-256 commitment hash of the upcoming runout + salt.
+    pub fairness_hash: Option<String>,
+    /// Committed top undealt cards (`<= 10`) revealed after the hand.
+    pub fairness_runout: Vec<Card>,
+    /// Independent 256-bit hex salt revealed after the hand.
+    pub fairness_salt: Option<String>,
 }
 
 /// Redacted view of a participant's hole cards in [`PlayerView`].
@@ -1173,4 +1179,6 @@ pub struct PlayerView {
     pub waitlist: Vec<UserId>,
     /// Occupied seat views (`None` for empty seats).
     pub seats: Vec<Option<SeatView>>,
+    /// Pre-deal SHA-256 commitment hash for the active hand's upcoming board (`None` between hands).
+    pub fairness_hash: Option<String>,
 }

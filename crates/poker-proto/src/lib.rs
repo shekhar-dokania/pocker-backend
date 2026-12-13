@@ -368,6 +368,7 @@ mod tests {
             timebank_chip_ms: 30_000,
             viewer_pre_action: PreActionKind::PreActionCall,
             viewer_pre_action_amount: 2_400,
+            fairness_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
         };
 
         let cases = vec![
@@ -406,6 +407,7 @@ mod tests {
                         is_bomb_pot: true,
                         is_double_board: true,
                         pot_total: 1_200,
+                        fairness_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
                     })),
                 }),
             ),

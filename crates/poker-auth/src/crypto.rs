@@ -1,12 +1,8 @@
 //! Pure-Rust cryptographic primitives: SHA-256, HMAC-SHA256, Base64url, constant-time equality,
 //! and safe OS-seeded randomness with zero external dependencies and zero `unsafe`.
 
-use std::collections::hash_map::RandomState;
 use std::fs::File;
-use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// SHA-256 initial hash values (first 32 bits of fractional parts of square roots of first 8 primes).
 const H_INIT: [u32; 8] = [
@@ -252,33 +248,13 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 /// Fills `buf` with cryptographically strong random bytes from `/dev/urandom`,
-/// mixing with a SHA-256 entropy fallback if the device file is unavailable.
+/// aborting (fail-closed) if OS randomness is unavailable.
 pub fn fill_random_bytes(buf: &mut [u8]) {
-    if let Ok(mut file) = File::open("/dev/urandom") {
-        if file.read_exact(buf).is_ok() {
-            return;
-        }
-    }
-
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let mut seed = Vec::with_capacity(32);
-        let rs = RandomState::new();
-        let mut hasher = rs.build_hasher();
-        hasher.write_u64(FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed));
-        seed.extend_from_slice(&hasher.finish().to_le_bytes());
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
-        seed.extend_from_slice(&nanos.to_le_bytes());
-        let digest = sha256(&seed);
-        let take = (buf.len() - offset).min(32);
-        buf[offset..offset + take].copy_from_slice(&digest[..take]);
-        offset += take;
-    }
+    let mut file = File::open("/dev/urandom")
+        .expect("CSPRNG /dev/urandom unavailable; refusing to generate weak token");
+    file.read_exact(buf)
+        .expect("CSPRNG /dev/urandom short read; refusing to generate weak token");
 }
 
 /// Generates a URL-safe opaque random token of `num_bytes` bytes of entropy.
@@ -377,5 +353,12 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"short"));
+    }
+
+    #[test]
+    fn fill_random_bytes_reads_non_trivial_entropy() {
+        let mut buf = [0u8; 32];
+        fill_random_bytes(&mut buf);
+        assert_ne!(buf, [0u8; 32]);
     }
 }

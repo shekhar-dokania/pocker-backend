@@ -1498,6 +1498,8 @@ pub struct TableSnapshot {
     pub viewer_pre_action: PreActionKind,
     /// Expected street bet associated with `viewer_pre_action` when `PreActionCall`, else `0`.
     pub viewer_pre_action_amount: u64,
+    /// Pre-deal SHA-256 commitment hash of the active hand's upcoming runout + salt (`""` between hands).
+    pub fairness_hash: String,
 }
 
 impl ProtoMessage for TableSnapshot {
@@ -1544,6 +1546,7 @@ impl ProtoMessage for TableSnapshot {
         encode_u32_field(buf, 36, self.timebank_chip_ms);
         encode_enum_field(buf, 37, self.viewer_pre_action as i32);
         encode_u64_field(buf, 38, self.viewer_pre_action_amount);
+        encode_string_field(buf, 39, &self.fairness_hash);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1734,6 +1737,11 @@ impl ProtoMessage for TableSnapshot {
             38 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.viewer_pre_action_amount = r.read_varint()?;
+                Ok(true)
+            }
+            39 => {
+                expect_wire_type(wt, WireType::LengthDelimited)?;
+                self.fairness_hash = r.read_string()?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -2114,6 +2122,8 @@ pub struct DealEvent {
     pub is_double_board: bool,
     /// Current total pot after forced blinds/antes.
     pub pot_total: u64,
+    /// Pre-deal SHA-256 commitment hash of the hand's upcoming runout + salt.
+    pub fairness_hash: String,
 }
 
 impl ProtoMessage for DealEvent {
@@ -2129,6 +2139,7 @@ impl ProtoMessage for DealEvent {
         encode_bool_field(buf, 9, self.is_bomb_pot);
         encode_bool_field(buf, 10, self.is_double_board);
         encode_u64_field(buf, 11, self.pot_total);
+        encode_string_field(buf, 12, &self.fairness_hash);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -2185,6 +2196,11 @@ impl ProtoMessage for DealEvent {
             11 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.pot_total = r.read_varint()?;
+                Ok(true)
+            }
+            12 => {
+                expect_wire_type(wt, WireType::LengthDelimited)?;
+                self.fairness_hash = r.read_string()?;
                 Ok(true)
             }
             _ => Ok(false),
