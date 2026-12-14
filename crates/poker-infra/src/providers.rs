@@ -1567,7 +1567,10 @@ impl ProductionReceiptVerifier {
     }
 
     fn is_apple_env_allowed(&self, env: &str) -> bool {
-        self.cfg.apple_allowed_environments.iter().any(|e| e == env)
+        self.cfg
+            .apple_allowed_environments
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(env))
     }
 
     async fn get_google_oauth_token(&self) -> Result<String, String> {
@@ -1842,16 +1845,27 @@ impl ProductionReceiptVerifier {
             )));
         }
 
-        let signed_tx_info = data
+        let Some(signed_tx_info) = data
             .get("signedTransactionInfo")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                WebhookVerifyError::Unauthorized(
-                    "missing data.signedTransactionInfo in Apple payload".to_owned(),
-                )
-            })?;
+        else {
+            if notification_type == "TEST" {
+                return Ok(VerifiedAppleNotification {
+                    notification_type,
+                    notification_uuid,
+                    bundle_id,
+                    environment,
+                    transaction_id: String::new(),
+                    original_transaction_id: None,
+                    product_id: String::new(),
+                });
+            }
+            return Err(WebhookVerifyError::Unauthorized(
+                "missing data.signedTransactionInfo in Apple payload".to_owned(),
+            ));
+        };
 
         let tx_claims = verify_apple_jws(signed_tx_info, &anchors, now)
             .map_err(WebhookVerifyError::Unauthorized)?;
@@ -2348,7 +2362,7 @@ impl ProductionReceiptVerifier {
                     })?
             } else {
                 let payload_claims_sandbox = peek_jws_environment(&raw.payload_token)
-                    .is_some_and(|env| env == "Sandbox")
+                    .is_some_and(|env| env.eq_ignore_ascii_case("Sandbox"))
                     && self.is_apple_env_allowed("Sandbox");
                 let primary_base = if payload_claims_sandbox {
                     APPLE_SANDBOX_API_BASE_URL
@@ -2368,7 +2382,10 @@ impl ProductionReceiptVerifier {
                     })?;
 
                 if !payload_claims_sandbox
-                    && res.status() == reqwest::StatusCode::NOT_FOUND
+                    && matches!(
+                        res.status(),
+                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNAUTHORIZED
+                    )
                     && self.is_apple_env_allowed("Sandbox")
                 {
                     let sandbox_url =
@@ -2507,7 +2524,15 @@ impl ProductionReceiptVerifier {
                 ),
             });
         }
-        let tx_id = claims["transactionId"].as_str().unwrap_or_default();
+        let tx_id_owned;
+        let tx_id = if let Some(s) = claims["transactionId"].as_str() {
+            s
+        } else if let Some(n) = claims["transactionId"].as_u64() {
+            tx_id_owned = n.to_string();
+            tx_id_owned.as_str()
+        } else {
+            ""
+        };
         if tx_id != raw.external_tx_id {
             return Err(BillingError::InvalidReceipt {
                 provider: raw.provider,

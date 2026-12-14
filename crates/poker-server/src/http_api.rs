@@ -376,9 +376,11 @@ impl From<BillingError> for ApiError {
     fn from(err: BillingError) -> Self {
         match err {
             BillingError::ReceiptConflict { .. } => {
+                tracing::warn!(error = %err, "billing receipt rejected");
                 Self::new(StatusCode::CONFLICT, "receipt_conflict", err.to_string())
             }
             BillingError::InvalidReceipt { .. } => {
+                tracing::warn!(error = %err, "billing receipt rejected");
                 Self::new(StatusCode::BAD_REQUEST, "invalid_receipt", err.to_string())
             }
             BillingError::InvalidInput { .. } => {
