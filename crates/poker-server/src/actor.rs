@@ -1081,7 +1081,7 @@ impl TableActor {
             clients: HashMap::new(),
             user_conns: HashMap::new(),
             meter,
-            last_wal_session_id: 1,
+            last_wal_session_id: (init_ms.max(1).saturating_mul(1_000)) & 0x0000_FFFF_FFFF_FFFF,
             session_started_ms: HashMap::new(),
             player_display_names,
             closed_table_sessions: Vec::new(),
