@@ -10,6 +10,9 @@ pub const DEFAULT_RIT_OFFER_MS: u64 = 8_000;
 /// Default waitlist seat claim window in milliseconds (`45s`).
 pub const DEFAULT_WAITLIST_CLAIM_MS: u64 = 45_000;
 
+/// Default anti-rathole ("going south") cooldown window in milliseconds (`60 minutes`).
+pub const DEFAULT_RATHOLE_COOLDOWN_MS: u64 = 60 * 60 * 1_000;
+
 /// Number of consecutive regular action-clock timeouts before auto-sit-out triggers.
 pub const CONSECUTIVE_TIMEOUTS_FOR_SITOUT: u8 = 3;
 
@@ -566,6 +569,12 @@ pub enum EngineEvent {
         seat: u8,
         /// Chips cashed out (`stack + pending_topup`).
         cashout: u64,
+        /// Authoritative total chips brought into this sit-down session (buy-in + top-ups + positive adjustments).
+        session_chips_in: u64,
+        /// Cumulative chips removed earlier in this session via negative floor adjustments.
+        session_chips_out_offset: u64,
+        /// Authoritative number of hands dealt to this player during this sit-down session.
+        hands_played: u32,
     },
     /// Player marked to stand up once the active hand finishes.
     StandUpDeferred {
@@ -847,6 +856,13 @@ pub enum EngineError {
         /// Maximum allowed buy-in.
         max: u64,
     },
+    /// Player stood up with more than `min_buyin` and tried to rebuy for less before cooldown expired.
+    RatholeCooldown {
+        /// Minimum buy-in required during cooldown (player's previous exiting stack).
+        required_min_buyin: u64,
+        /// Remaining cooldown duration in seconds.
+        remaining_secs: u64,
+    },
     /// Invalid chip amount or stack underflow.
     InvalidAmount(&'static str),
     /// Table is currently paused.
@@ -873,7 +889,27 @@ pub enum EngineError {
 
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::RatholeCooldown {
+                required_min_buyin,
+                remaining_secs,
+            } => {
+                let mins = remaining_secs / 60;
+                let secs = remaining_secs % 60;
+                if mins > 0 {
+                    write!(
+                        f,
+                        "Anti-rathole cooldown active: buy in for at least {required_min_buyin} chips or wait {mins}m {secs}s."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Anti-rathole cooldown active: buy in for at least {required_min_buyin} chips or wait {secs}s."
+                    )
+                }
+            }
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 
@@ -1234,4 +1270,8 @@ pub struct PlayerView {
     pub seats: Vec<Option<SeatView>>,
     /// Pre-deal SHA-256 commitment hash for the active hand's upcoming board (`None` between hands).
     pub fairness_hash: Option<String>,
+    /// Viewer's required minimum buy-in due to an active anti-rathole cooldown (`None` if no cooldown).
+    pub viewer_rathole_min_buyin: Option<u64>,
+    /// Unix epoch timestamp (`ms`) when the viewer's anti-rathole cooldown expires (`None` if no cooldown).
+    pub viewer_rathole_expires_at_ms: Option<u64>,
 }

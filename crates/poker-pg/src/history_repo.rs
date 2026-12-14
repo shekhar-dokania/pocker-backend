@@ -211,6 +211,7 @@ impl HistoryQueryPort for PgHistoryRepo {
 
                 out.push(HandSummary {
                     hand_id: HandId(row_hand_id),
+                    hand_number: record.hand_id.0,
                     timestamp_ms: record.timestamp_ms,
                     table_id: record.table_id,
                     club_id: record.club_id,

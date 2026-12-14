@@ -384,6 +384,9 @@ mod tests {
             viewer_pre_action: PreActionKind::PreActionCall,
             viewer_pre_action_amount: 2_400,
             fairness_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            viewer_rathole_min_buyin: 2_500,
+            viewer_rathole_expires_at_ms: 1_780_003_600_000,
+            table_created_at_ms: 1_780_000_000_000,
         };
 
         let cases = vec![

@@ -1,13 +1,14 @@
 //! Internal and public table state structures, conservation checks, and redacted view projection.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use poker_eval::{Card, Deck};
 
 use crate::types::{
     BetAction, ClubId, CompletedHandRecord, GrantId, HandId, HandTimelineEntry, PlayerView, Pot,
     PreAction, ProjectedHoleCards, SeatView, StraddleKind, Street, TableConfig, TableId,
-    TablePhase, UserId, Variant, DEFAULT_RIT_OFFER_MS, DEFAULT_WAITLIST_CLAIM_MS,
+    TablePhase, UserId, Variant, DEFAULT_RATHOLE_COOLDOWN_MS, DEFAULT_RIT_OFFER_MS,
+    DEFAULT_WAITLIST_CLAIM_MS,
 };
 
 /// State of an individual occupied seat at the table.
@@ -59,6 +60,21 @@ pub struct SeatState {
     pub consecutive_timeouts: u8,
     /// Consecutive dealt hands skipped because the player was disconnected.
     pub offline_hands_missed: u8,
+    /// Total chips brought into this sit-down session (initial buy-in + top-ups + positive floor adjustments).
+    pub session_chips_in: u64,
+    /// Cumulative chips removed mid-session via negative floor adjustments (already counted in `TableState::total_out`).
+    pub session_chips_out_offset: u64,
+    /// Total hands dealt to this player during the current sit-down session.
+    pub session_hands_played: u32,
+}
+
+impl SeatState {
+    /// Total chips accounted out for this seat's current session (`stack + pending_topup + session_chips_out_offset`).
+    pub fn ledger_chips_out(&self) -> u64 {
+        self.stack
+            .saturating_add(self.pending_topup)
+            .saturating_add(self.session_chips_out_offset)
+    }
 }
 
 /// Waitlist queue entry.
@@ -198,6 +214,15 @@ pub struct LastHandContext {
     pub rabbit_hunt_cards: Option<Vec<Card>>,
 }
 
+/// Active anti-rathole ("going south") cooldown record for a player who stood up with chips.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct RatholeRecord {
+    /// Minimum buy-in required if the player returns before `expires_at_ms` (full exiting stack).
+    pub required_min_buyin: u64,
+    /// Cooldown expiration timestamp in milliseconds.
+    pub expires_at_ms: u64,
+}
+
 /// Complete deterministic state of a poker table FSM.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableState {
@@ -245,6 +270,12 @@ pub struct TableState {
     pub rit_offer_timeout_ms: u64,
     /// Configurable waitlist claim timeout in milliseconds (defaults to `DEFAULT_WAITLIST_CLAIM_MS`).
     pub waitlist_claim_timeout_ms: u64,
+    /// Configurable anti-rathole cooldown duration in milliseconds (defaults to `DEFAULT_RATHOLE_COOLDOWN_MS`, 60m).
+    pub rathole_cooldown_ms: u64,
+    /// Active anti-rathole records keyed by `UserId` (`BTreeMap` for deterministic iteration).
+    pub rathole_records: BTreeMap<UserId, RatholeRecord>,
+    /// Cumulative realized net profit/loss (`chips_out - chips_in`) per player across closed sessions at this table.
+    pub table_player_net: BTreeMap<UserId, i64>,
 }
 
 impl TableState {
@@ -284,6 +315,9 @@ impl TableState {
             total_out: 0,
             rit_offer_timeout_ms: DEFAULT_RIT_OFFER_MS,
             waitlist_claim_timeout_ms: DEFAULT_WAITLIST_CLAIM_MS,
+            rathole_cooldown_ms: DEFAULT_RATHOLE_COOLDOWN_MS,
+            rathole_records: BTreeMap::new(),
+            table_player_net: BTreeMap::new(),
         })
     }
 
@@ -581,5 +615,11 @@ pub fn project_view(state: &TableState, viewer: Option<UserId>) -> PlayerView {
         waitlist: state.waitlist.iter().map(|w| w.player_id).collect(),
         seats,
         fairness_hash: state.hand.as_ref().and_then(|h| h.fairness_hash.clone()),
+        viewer_rathole_min_buyin: viewer
+            .and_then(|uid| state.rathole_records.get(&uid))
+            .map(|rec| rec.required_min_buyin),
+        viewer_rathole_expires_at_ms: viewer
+            .and_then(|uid| state.rathole_records.get(&uid))
+            .map(|rec| rec.expires_at_ms),
     }
 }

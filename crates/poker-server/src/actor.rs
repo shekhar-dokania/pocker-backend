@@ -858,10 +858,7 @@ struct TableActor {
     user_conns: HashMap<UserId, ConnId>,
     meter: SessionMeter,
     last_wal_session_id: u64,
-    /// Tracks players' cumulative buy-ins in this table session for `SessionChipRecord`.
-    session_chips_in: HashMap<UserId, u64>,
     session_started_ms: HashMap<UserId, u64>,
-    session_hands_played: HashMap<UserId, u32>,
     player_display_names: HashMap<UserId, String>,
     closed_table_sessions: Vec<TableLedgerSessionEntry>,
     /// Post-hand auto-deal deadline (`cur_ms` threshold) after Show/Muck window.
@@ -1068,10 +1065,8 @@ impl TableActor {
         }
         let init_ms = now_ms();
         meter.last_meter_ms = init_ms;
-        let mut session_chips_in = HashMap::new();
         let mut player_display_names = HashMap::new();
         for seat in wal.state().seats.iter().flatten() {
-            session_chips_in.insert(seat.player_id, seat.stack);
             if !seat.display_name.is_empty() {
                 player_display_names.insert(seat.player_id, seat.display_name.clone());
             }
@@ -1087,9 +1082,7 @@ impl TableActor {
             user_conns: HashMap::new(),
             meter,
             last_wal_session_id: 1,
-            session_chips_in,
             session_started_ms: HashMap::new(),
-            session_hands_played: HashMap::new(),
             player_display_names,
             closed_table_sessions: Vec::new(),
             auto_deal_deadline_ms: None,
@@ -1650,17 +1643,9 @@ impl TableActor {
     fn build_ledger_snapshot(&self) -> TableLedgerSnapshot {
         let mut entries = self.closed_table_sessions.clone();
         for seat in self.wal.state().seats.iter().flatten() {
-            let chips_in = self
-                .session_chips_in
-                .get(&seat.player_id)
-                .copied()
-                .unwrap_or(seat.stack);
-            let chips_out = seat.stack;
-            let hands_played = self
-                .session_hands_played
-                .get(&seat.player_id)
-                .copied()
-                .unwrap_or(0);
+            let chips_in = seat.session_chips_in;
+            let chips_out = seat.ledger_chips_out();
+            let hands_played = seat.session_hands_played;
             let display_name = self
                 .player_display_names
                 .get(&seat.player_id)
@@ -1717,19 +1702,25 @@ impl TableActor {
 
     async fn finalize_and_close_clients(&mut self, t_ms: u64) {
         let mut flushed = Vec::new();
-        let seated: Vec<(UserId, String, u64)> = self
+        let seated: Vec<(UserId, String, u64, u64, u32)> = self
             .wal
             .state()
             .seats
             .iter()
             .flatten()
-            .map(|s| (s.player_id, s.display_name.clone(), s.stack))
+            .map(|s| {
+                (
+                    s.player_id,
+                    s.display_name.clone(),
+                    s.session_chips_in,
+                    s.ledger_chips_out(),
+                    s.session_hands_played,
+                )
+            })
             .collect();
 
-        for (player_id, seat_name, stack) in seated {
-            let chips_in = self.session_chips_in.remove(&player_id).unwrap_or(stack);
+        for (player_id, seat_name, chips_in, chips_out, hands_played) in seated {
             self.session_started_ms.remove(&player_id);
-            let hands_played = self.session_hands_played.remove(&player_id).unwrap_or(0);
             let display_name = self
                 .player_display_names
                 .get(&player_id)
@@ -1746,8 +1737,8 @@ impl TableActor {
                 user_id: player_id,
                 display_name,
                 chips_in,
-                chips_out: stack,
-                net_delta: stack as i64 - chips_in as i64,
+                chips_out,
+                net_delta: chips_out as i64 - chips_in as i64,
                 hands_played,
                 is_seated: false,
                 closed_at_ms: Some(t_ms),
@@ -1768,7 +1759,7 @@ impl TableActor {
                         table_id: poker_ledger::TableId(self.metadata.table_id.0),
                         user_id: poker_ledger::UserId(player_id.0),
                         chips_in: Some(chips_in),
-                        chips_out: stack,
+                        chips_out,
                         hands_played,
                         closed_at: t_ms,
                     })
@@ -3511,11 +3502,9 @@ impl TableActor {
             EngineEvent::PlayerSeated {
                 player_id,
                 seat,
-                buyin,
+                ..
             } => {
-                *self.session_chips_in.entry(*player_id).or_insert(0) += *buyin;
                 self.session_started_ms.entry(*player_id).or_insert(t_ms);
-                self.session_hands_played.entry(*player_id).or_insert(0);
                 if let Some(seat_state) = self
                     .wal
                     .state()
@@ -3534,22 +3523,25 @@ impl TableActor {
                 self.arm_auto_deal_after_seat_or_topup(t_ms);
                 self.broadcast_snapshots_to_all(t_ms);
             }
-            EngineEvent::StackGrantApplied {
-                player_id, amount, ..
-            } => {
-                *self.session_chips_in.entry(*player_id).or_insert(0) += *amount;
+            EngineEvent::StackGrantApplied { .. } => {
                 self.record_human_activity(t_ms);
                 self.arm_auto_deal_after_seat_or_topup(t_ms);
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::PlayerStoodUp {
-                player_id, cashout, ..
+                player_id,
+                cashout,
+                session_chips_in,
+                session_chips_out_offset,
+                hands_played,
+                ..
             } => {
                 self.pending_chip_requests
                     .retain(|r| !(r.user_id == *player_id && r.kind == ChipRequestKind::Reload));
-                let chips_in = self.session_chips_in.remove(player_id).unwrap_or(*cashout);
+                let chips_in = *session_chips_in;
+                let chips_out = cashout.saturating_add(*session_chips_out_offset);
+                let hands_played = *hands_played;
                 self.session_started_ms.remove(player_id);
-                let hands_played = self.session_hands_played.remove(player_id).unwrap_or(0);
                 let display_name = self
                     .player_display_names
                     .get(player_id)
@@ -3559,8 +3551,8 @@ impl TableActor {
                     user_id: *player_id,
                     display_name,
                     chips_in,
-                    chips_out: *cashout,
-                    net_delta: *cashout as i64 - chips_in as i64,
+                    chips_out,
+                    net_delta: chips_out as i64 - chips_in as i64,
                     hands_played,
                     is_seated: false,
                     closed_at_ms: Some(t_ms),
@@ -3585,7 +3577,7 @@ impl TableActor {
                             table_id: poker_ledger::TableId(self.metadata.table_id.0),
                             user_id: poker_ledger::UserId(player_id.0),
                             chips_in: Some(chips_in),
-                            chips_out: *cashout,
+                            chips_out,
                             hands_played,
                             closed_at: t_ms,
                         })
@@ -3960,9 +3952,6 @@ impl TableActor {
             }
             EngineEvent::HandCompleted(record) => {
                 self.active_seed_proofs.remove(&record.hand_id);
-                for p in &record.participants {
-                    *self.session_hands_played.entry(p.player_id).or_insert(0) += 1;
-                }
                 self.ports.history_sink.enqueue_hand_record(record.clone());
                 if !self.hand_had_human_action {
                     self.consecutive_afk_hands = self.consecutive_afk_hands.saturating_add(1);
@@ -4044,6 +4033,21 @@ impl TableActor {
             }
             EngineEvent::FinishedHandCleared => {
                 self.post_hand_cleanup_deadline_ms = None;
+            }
+            EngineEvent::RulesUpdated { .. } => {
+                let notice = ServerEnvelope::new(
+                    self.server_seq,
+                    t_ms,
+                    ServerPayload::Notice(SessionNotice {
+                        notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
+                            message: "Table game settings updated.".to_owned(),
+                        })),
+                    }),
+                );
+                for c in self.clients.values() {
+                    c.outbound.push_envelope(&notice);
+                }
+                self.broadcast_snapshots_to_all(t_ms);
             }
             _ => {}
         }
@@ -4315,6 +4319,18 @@ impl TableActor {
             } else {
                 pv.fairness_hash.unwrap_or_default()
             },
+            viewer_rathole_min_buyin: match (
+                pv.viewer_rathole_min_buyin,
+                pv.viewer_rathole_expires_at_ms,
+            ) {
+                (Some(min_b), Some(exp)) if exp > t_ms => min_b,
+                _ => 0,
+            },
+            viewer_rathole_expires_at_ms: pv
+                .viewer_rathole_expires_at_ms
+                .filter(|&exp| exp > t_ms)
+                .unwrap_or(0),
+            table_created_at_ms: self.metadata.created_at_ms,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -5024,6 +5040,15 @@ impl TableActor {
             viewer_pre_action: PreActionKind::PreActionNone,
             viewer_pre_action_amount: 0,
             fairness_hash: runout.fairness_hash.clone(),
+            viewer_rathole_min_buyin: viewer
+                .and_then(|uid| state.rathole_records.get(&uid))
+                .filter(|rec| rec.expires_at_ms > t_ms)
+                .map_or(0, |rec| rec.required_min_buyin),
+            viewer_rathole_expires_at_ms: viewer
+                .and_then(|uid| state.rathole_records.get(&uid))
+                .filter(|rec| rec.expires_at_ms > t_ms)
+                .map_or(0, |rec| rec.expires_at_ms),
+            table_created_at_ms: self.metadata.created_at_ms,
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))

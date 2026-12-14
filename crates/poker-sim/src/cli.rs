@@ -499,6 +499,9 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         viewer_pre_action,
         viewer_pre_action_amount,
         fairness_hash: view.fairness_hash.unwrap_or_default(),
+        viewer_rathole_min_buyin: view.viewer_rathole_min_buyin.unwrap_or(0),
+        viewer_rathole_expires_at_ms: view.viewer_rathole_expires_at_ms.unwrap_or(0),
+        table_created_at_ms: 0,
     }
 }
 

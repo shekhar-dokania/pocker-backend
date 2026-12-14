@@ -1576,6 +1576,12 @@ pub struct TableSnapshot {
     pub viewer_pre_action_amount: u64,
     /// Pre-deal SHA-256 commitment hash of the active hand's upcoming runout + salt (`""` between hands).
     pub fairness_hash: String,
+    /// Viewer's required minimum buy-in due to an active anti-rathole cooldown (`0` when no cooldown).
+    pub viewer_rathole_min_buyin: u64,
+    /// Unix epoch timestamp (`ms`) when the viewer's anti-rathole cooldown expires (`0` when no cooldown).
+    pub viewer_rathole_expires_at_ms: u64,
+    /// Unix epoch timestamp (`ms`) when this table was created (`0` when unknown).
+    pub table_created_at_ms: u64,
 }
 
 impl ProtoMessage for TableSnapshot {
@@ -1623,6 +1629,9 @@ impl ProtoMessage for TableSnapshot {
         encode_enum_field(buf, 37, self.viewer_pre_action as i32);
         encode_u64_field(buf, 38, self.viewer_pre_action_amount);
         encode_string_field(buf, 39, &self.fairness_hash);
+        encode_u64_field(buf, 40, self.viewer_rathole_min_buyin);
+        encode_u64_field(buf, 41, self.viewer_rathole_expires_at_ms);
+        encode_u64_field(buf, 42, self.table_created_at_ms);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1818,6 +1827,21 @@ impl ProtoMessage for TableSnapshot {
             39 => {
                 expect_wire_type(wt, WireType::LengthDelimited)?;
                 self.fairness_hash = r.read_string()?;
+                Ok(true)
+            }
+            40 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.viewer_rathole_min_buyin = r.read_varint()?;
+                Ok(true)
+            }
+            41 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.viewer_rathole_expires_at_ms = r.read_varint()?;
+                Ok(true)
+            }
+            42 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.table_created_at_ms = r.read_varint()?;
                 Ok(true)
             }
             _ => Ok(false),

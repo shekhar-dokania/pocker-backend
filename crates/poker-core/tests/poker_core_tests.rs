@@ -2514,6 +2514,9 @@ fn manager_kick_between_hands_mid_hand_and_rejoin() {
             player_id: UserId(2),
             seat: 1,
             cashout: 1_000,
+            session_chips_in: 1_000,
+            session_chips_out_offset: 0,
+            hands_played: 0,
         }
     )));
     assert!(state.seats[1].is_none());

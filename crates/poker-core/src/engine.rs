@@ -4,7 +4,7 @@ use poker_eval::{plo_max_street_bet, Card, Deck};
 
 use crate::pots::{rebuild_pots, return_uncalled_bet, settle_showdown, settle_uncontested};
 use crate::state::{
-    HandState, LastHandContext, QueuedBombPot, RitOfferState, SeatState, TableState,
+    HandState, LastHandContext, QueuedBombPot, RatholeRecord, RitOfferState, SeatState, TableState,
     TurnTimerState, WaitlistEntry,
 };
 use crate::types::{
@@ -179,6 +179,10 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                     .checked_add(amount)
                     .ok_or(EngineError::InvalidAmount("stack overflow"))?;
             }
+            seat.session_chips_in = seat
+                .session_chips_in
+                .checked_add(amount)
+                .ok_or(EngineError::InvalidAmount("session_chips_in overflow"))?;
             state.total_in = state
                 .total_in
                 .checked_add(amount)
@@ -213,6 +217,10 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                     .stack
                     .checked_add(inc)
                     .ok_or(EngineError::InvalidAmount("stack overflow"))?;
+                s.session_chips_in = s
+                    .session_chips_in
+                    .checked_add(inc)
+                    .ok_or(EngineError::InvalidAmount("session_chips_in overflow"))?;
                 state.total_in = state
                     .total_in
                     .checked_add(inc)
@@ -225,6 +233,10 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                     ));
                 }
                 s.stack -= dec;
+                s.session_chips_out_offset = s
+                    .session_chips_out_offset
+                    .checked_add(dec)
+                    .ok_or(EngineError::InvalidAmount("session_chips_out_offset overflow"))?;
                 state.total_out = state
                     .total_out
                     .checked_add(dec)
@@ -453,6 +465,28 @@ fn offer_waitlist_seats(state: &mut TableState, now_ms: u64, events: &mut Vec<En
     }
 }
 
+fn record_rathole_exit(state: &mut TableState, player_id: UserId, cashout: u64, now_ms: u64) {
+    state
+        .rathole_records
+        .retain(|_, rec| rec.expires_at_ms > now_ms);
+    if state.rathole_cooldown_ms == 0 || cashout <= state.config.min_buyin {
+        return;
+    }
+    let expires_at_ms = now_ms.saturating_add(state.rathole_cooldown_ms);
+    let required_min_buyin = state
+        .rathole_records
+        .get(&player_id)
+        .filter(|rec| rec.expires_at_ms > now_ms)
+        .map_or(cashout, |rec| rec.required_min_buyin.max(cashout));
+    state.rathole_records.insert(
+        player_id,
+        RatholeRecord {
+            required_min_buyin,
+            expires_at_ms,
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seat_player(
     state: &mut TableState,
@@ -461,7 +495,7 @@ fn seat_player(
     seat: u8,
     buyin: u64,
     from_waitlist: bool,
-    _now_ms: u64,
+    now_ms: u64,
     events: &mut Vec<EngineEvent>,
 ) -> Result<(), EngineError> {
     if (seat as usize) >= state.seats.len() {
@@ -473,16 +507,38 @@ fn seat_player(
     if state.seats[seat as usize].is_some() {
         return Err(EngineError::SeatOccupied(seat));
     }
-    if buyin < state.config.min_buyin || buyin > state.config.max_buyin {
+    state
+        .rathole_records
+        .retain(|_, rec| rec.expires_at_ms > now_ms);
+    let active_rathole = state.rathole_records.get(&player_id).copied();
+    let effective_min = active_rathole.map_or(state.config.min_buyin, |rec| {
+        state.config.min_buyin.max(rec.required_min_buyin)
+    });
+    let effective_max = active_rathole.map_or(state.config.max_buyin, |rec| {
+        state.config.max_buyin.max(rec.required_min_buyin)
+    });
+    if let Some(rec) = active_rathole {
+        if buyin < effective_min {
+            let remaining_ms = rec.expires_at_ms.saturating_sub(now_ms);
+            let remaining_secs = remaining_ms.div_ceil(1_000).max(1);
+            return Err(EngineError::RatholeCooldown {
+                required_min_buyin: effective_min,
+                remaining_secs,
+            });
+        }
+    }
+    if buyin < effective_min || buyin > effective_max {
         return Err(EngineError::InvalidBuyin {
             buyin,
-            min: state.config.min_buyin,
-            max: state.config.max_buyin,
+            min: effective_min,
+            max: effective_max,
         });
     }
     if !from_waitlist && !state.waitlist.is_empty() {
         return Err(EngineError::WaitlistPriority);
     }
+
+    state.rathole_records.remove(&player_id);
 
     let tb_chips = if state.config.timebank_initial_ms > 0 {
         state.config.timebank_max_chips
@@ -515,6 +571,9 @@ fn seat_player(
         pre_action: None,
         consecutive_timeouts: 0,
         offline_hands_missed: 0,
+        session_chips_in: buyin,
+        session_chips_out_offset: 0,
+        session_hands_played: 0,
     });
     state.total_in = state
         .total_in
@@ -555,10 +614,23 @@ fn stand_up(
     if let Some(removed) = state.seats[seat_idx as usize].take() {
         let cashout = removed.stack + removed.pending_topup;
         state.total_out += cashout;
+        let session_net = cashout.saturating_add(removed.session_chips_out_offset) as i64
+            - removed.session_chips_in as i64;
+        let cumulative_net = {
+            let entry = state.table_player_net.entry(player_id).or_insert(0);
+            *entry = entry.saturating_add(session_net);
+            *entry
+        };
+        if cumulative_net > 0 {
+            record_rathole_exit(state, player_id, cashout, now_ms);
+        }
         events.push(EngineEvent::PlayerStoodUp {
             player_id,
             seat: seat_idx,
             cashout,
+            session_chips_in: removed.session_chips_in,
+            session_chips_out_offset: removed.session_chips_out_offset,
+            hands_played: removed.session_hands_played,
         });
         offer_waitlist_seats(state, now_ms, events);
     }
@@ -863,6 +935,7 @@ fn start_hand(
         if let Some(s) = state.seats[seat_idx as usize].as_mut() {
             s.in_hand = true;
             s.hand_starting_stack = s.stack;
+            s.session_hands_played = s.session_hands_played.saturating_add(1);
             match active_var {
                 Variant::Nlh | Variant::Roe => {
                     let cards = deck
@@ -1257,10 +1330,23 @@ fn flush_between_hands(state: &mut TableState, now_ms: u64, events: &mut Vec<Eng
             if let Some(removed) = state.seats[seat_idx].take() {
                 let cashout = removed.stack + removed.pending_topup;
                 state.total_out += cashout;
+                let session_net = cashout.saturating_add(removed.session_chips_out_offset) as i64
+                    - removed.session_chips_in as i64;
+                let cumulative_net = {
+                    let entry = state.table_player_net.entry(removed.player_id).or_insert(0);
+                    *entry = entry.saturating_add(session_net);
+                    *entry
+                };
+                if cumulative_net > 0 {
+                    record_rathole_exit(state, removed.player_id, cashout, now_ms);
+                }
                 events.push(EngineEvent::PlayerStoodUp {
                     player_id: removed.player_id,
                     seat: seat_idx as u8,
                     cashout,
+                    session_chips_in: removed.session_chips_in,
+                    session_chips_out_offset: removed.session_chips_out_offset,
+                    hands_played: removed.session_hands_played,
                 });
                 stood_up = true;
             }
@@ -2837,4 +2923,377 @@ fn execute_auto_check_or_fold(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rathole_tests {
+    use super::*;
+    use crate::types::{GrantId, TableId, DEFAULT_RATHOLE_COOLDOWN_MS};
+
+    fn test_config() -> TableConfig {
+        TableConfig {
+            variant: Variant::Nlh,
+            max_seats: 6,
+            small_blind: 10,
+            big_blind: 20,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 400,
+            max_buyin: 2_000,
+            action_clock_ms: Some(15_000),
+            timebank_initial_ms: 0,
+            timebank_max_chips: 0,
+            timebank_replenish_hands: 0,
+            disconnect_grace_ms: 15_000,
+            allow_utg_straddle: false,
+            allow_mississippi_straddle: false,
+            allow_run_it_twice: false,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: false,
+            require_buyin_approval: false,
+        }
+    }
+
+    #[test]
+    fn rathole_blocks_winning_player_smaller_rebuy_and_allows_losing_or_breakeven() {
+        let mut state = TableState::new(TableId(1), None, test_config()).expect("table");
+        assert_eq!(state.rathole_cooldown_ms, 60 * 60 * 1_000);
+        let p1 = UserId(10);
+        let p2 = UserId(11);
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p1,
+                display_name: "Alice".into(),
+                seat: 0,
+                buyin: 2_000,
+                now_ms: 1_000,
+            },
+        )
+        .expect("seat p1");
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p2,
+                display_name: "Bob".into(),
+                seat: 1,
+                buyin: 1_500,
+                now_ms: 1_001,
+            },
+        )
+        .expect("seat p2");
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [3u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .expect("start hand");
+        let acting_seat = state.hand.as_ref().unwrap().acting_seat.unwrap();
+        let loser_uid = state.seats[acting_seat as usize].as_ref().unwrap().player_id;
+        let winner_uid = if loser_uid == p1 { p2 } else { p1 };
+        let winner_seat = if winner_uid == p1 { 0 } else { 1 };
+        let turn_token = state.hand.as_ref().unwrap().turn_token;
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: loser_uid,
+                turn_token,
+                action: BetAction::Fold,
+                now_ms: 2_500,
+            },
+        )
+        .expect("fold");
+
+        let winner_stack = state.seats[winner_seat].as_ref().unwrap().stack;
+        apply(
+            &mut state,
+            EngineCommand::StandUp {
+                player_id: loser_uid,
+                now_ms: 10_000,
+            },
+        )
+        .expect("loser stand");
+        apply(
+            &mut state,
+            EngineCommand::StandUp {
+                player_id: winner_uid,
+                now_ms: 10_000,
+            },
+        )
+        .expect("winner stand");
+
+        // Losing player has NO rathole cooldown even though exiting stack > min_buyin.
+        assert!(!state.rathole_records.contains_key(&loser_uid));
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: loser_uid,
+                display_name: "Loser".into(),
+                seat: 1,
+                buyin: 400,
+                now_ms: 11_000,
+            },
+        )
+        .expect("losing player can rebuy for min_buyin immediately");
+
+        // Winning player trying to sit back with less than exiting stack within 60m is rejected.
+        let err = apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: winner_uid,
+                display_name: "Winner".into(),
+                seat: 0,
+                buyin: winner_stack - 10,
+                now_ms: 10_000 + 5 * 60 * 1_000,
+            },
+        )
+        .expect_err("must reject winning player rathole");
+        assert!(matches!(
+            err,
+            EngineError::RatholeCooldown {
+                required_min_buyin,
+                ..
+            } if required_min_buyin == winner_stack
+        ));
+
+        // Sitting back with full exiting stack succeeds (even if > max_buyin) and clears cooldown.
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: winner_uid,
+                display_name: "Winner".into(),
+                seat: 0,
+                buyin: winner_stack,
+                now_ms: 10_000 + 6 * 60 * 1_000,
+            },
+        )
+        .expect("full stack rebuy succeeds");
+        assert!(!state.rathole_records.contains_key(&winner_uid));
+    }
+
+    #[test]
+    fn rathole_expires_after_60_minutes_and_skips_breakeven_exit() {
+        let mut state = TableState::new(TableId(2), None, test_config()).expect("table");
+        let p1 = UserId(11);
+        let p2 = UserId(12);
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p1,
+                display_name: "Bob".into(),
+                seat: 0,
+                buyin: 1_200,
+                now_ms: 1_000,
+            },
+        )
+        .expect("seat");
+        apply(
+            &mut state,
+            EngineCommand::StandUp {
+                player_id: p1,
+                now_ms: 2_000,
+            },
+        )
+        .expect("stand breakeven");
+        assert!(!state.rathole_records.contains_key(&p1));
+
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p1,
+                display_name: "Bob".into(),
+                seat: 0,
+                buyin: 1_200,
+                now_ms: 3_000,
+            },
+        )
+        .expect("re-seat p1");
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p2,
+                display_name: "Carol".into(),
+                seat: 1,
+                buyin: 1_200,
+                now_ms: 3_001,
+            },
+        )
+        .expect("seat p2");
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [4u8; 32],
+                force_bomb_pot: false,
+                now_ms: 4_000,
+            },
+        )
+        .expect("start hand");
+        let acting_seat = state.hand.as_ref().unwrap().acting_seat.unwrap();
+        let loser_uid = state.seats[acting_seat as usize].as_ref().unwrap().player_id;
+        let winner_uid = if loser_uid == p1 { p2 } else { p1 };
+        let turn_token = state.hand.as_ref().unwrap().turn_token;
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: loser_uid,
+                turn_token,
+                action: BetAction::Fold,
+                now_ms: 4_500,
+            },
+        )
+        .expect("fold");
+        apply(
+            &mut state,
+            EngineCommand::StandUp {
+                player_id: winner_uid,
+                now_ms: 10_000,
+            },
+        )
+        .expect("winner stand");
+        assert!(state.rathole_records.contains_key(&winner_uid));
+
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: winner_uid,
+                display_name: "Winner".into(),
+                seat: 2,
+                buyin: 400,
+                now_ms: 10_000 + DEFAULT_RATHOLE_COOLDOWN_MS,
+            },
+        )
+        .expect("rebuy after cooldown");
+        assert!(!state.rathole_records.contains_key(&winner_uid));
+    }
+
+    #[test]
+    fn ledger_session_conservation_across_topups_adjustments_and_standup() {
+        let mut state = TableState::new(TableId(3), None, test_config()).expect("table");
+        let p1 = UserId(21);
+        let p2 = UserId(22);
+
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p1,
+                display_name: "Alice".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .expect("seat p1");
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p2,
+                display_name: "Bob".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_001,
+            },
+        )
+        .expect("seat p2");
+
+        // Deal a hand and let acting player fold so chips transfer between seats.
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [7u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .expect("start hand");
+
+        // Queue a mid-hand pending_topup for p1.
+        apply(
+            &mut state,
+            EngineCommand::ApplyStackGrant {
+                player_id: p1,
+                amount: 500,
+                grant_id: GrantId(1),
+                now_ms: 2_100,
+            },
+        )
+        .expect("pending topup");
+
+        // Fold the acting seat to finish the hand.
+        let acting_seat = state.hand.as_ref().unwrap().acting_seat.unwrap();
+        let acting_uid = state.seats[acting_seat as usize].as_ref().unwrap().player_id;
+        let turn_token = state.hand.as_ref().unwrap().turn_token;
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: acting_uid,
+                turn_token,
+                action: BetAction::Fold,
+                now_ms: 2_500,
+            },
+        )
+        .expect("fold");
+        assert!(state.hand.is_none());
+
+        // Apply a positive floor adjustment to p1 (+300) and a negative adjustment to p2 (-200).
+        apply(
+            &mut state,
+            EngineCommand::AdjustStack {
+                seat: 0,
+                delta: 300,
+                reason: "host credit".into(),
+                now_ms: 2_600,
+            },
+        )
+        .expect("adjust +300");
+        apply(
+            &mut state,
+            EngineCommand::AdjustStack {
+                seat: 1,
+                delta: -200,
+                reason: "host debit".into(),
+                now_ms: 2_700,
+            },
+        )
+        .expect("adjust -200");
+
+        // p2 stands up; collect closed session from PlayerStoodUp.
+        let evs = apply(
+            &mut state,
+            EngineCommand::StandUp {
+                player_id: p2,
+                now_ms: 3_000,
+            },
+        )
+        .expect("p2 stand");
+        let (p2_in, p2_out, p2_hands) = evs
+            .iter()
+            .find_map(|e| match e {
+                EngineEvent::PlayerStoodUp {
+                    player_id,
+                    cashout,
+                    session_chips_in,
+                    session_chips_out_offset,
+                    hands_played,
+                    ..
+                } if *player_id == p2 => {
+                    Some((*session_chips_in, *cashout + *session_chips_out_offset, *hands_played))
+                }
+                _ => None,
+            })
+            .expect("PlayerStoodUp for p2");
+
+        let p1_seat = state.seats[0].as_ref().expect("p1 seated");
+        let total_buy_in = p1_seat.session_chips_in + p2_in;
+        let total_out = p1_seat.ledger_chips_out() + p2_out;
+
+        assert_eq!(p1_seat.session_hands_played, 1);
+        assert_eq!(p2_hands, 1);
+        assert_eq!(p1_seat.session_chips_in, 1_800);
+        assert_eq!(p2_in, 1_000);
+        assert_eq!(total_buy_in, total_out, "Total Buy-In must equal Total Out");
+        assert!(state.is_chip_conserved());
+    }
 }

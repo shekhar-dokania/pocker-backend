@@ -176,6 +176,8 @@ pub struct RedactedHandReplay {
 pub struct HandSummary {
     /// Hand identifier.
     pub hand_id: HandId,
+    /// Per-table sequential hand number (`1`-based).
+    pub hand_number: u64,
     /// Completion timestamp in milliseconds.
     pub timestamp_ms: u64,
     /// Table identifier.

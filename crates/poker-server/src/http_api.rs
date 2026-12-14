@@ -575,6 +575,10 @@ pub fn build_router(
             "/v1/tables/{id_or_code}/ledger",
             get(get_table_ledger_handler),
         )
+        .route(
+            "/v1/tables/{id_or_code}/rules",
+            post(update_table_rules_handler),
+        )
         .route("/v1/tables/{id_or_code}/seat", post(seat_player_handler))
         .route("/v1/tables/{id_or_code}/stand", post(stand_up_handler))
         .route("/v1/tables/{id_or_code}/topup", post(topup_player_handler))
@@ -3984,6 +3988,141 @@ async fn can_terminate_table(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateTableRulesRequest {
+    variant: Option<String>,
+    small_blind: Option<u64>,
+    big_blind: Option<u64>,
+    ante: Option<u64>,
+    big_blind_ante: Option<bool>,
+    min_buyin: Option<u64>,
+    max_buyin: Option<u64>,
+    action_clock_secs: Option<u64>,
+    allow_utg_straddle: Option<bool>,
+    allow_mississippi_straddle: Option<bool>,
+    allow_run_it_twice: Option<bool>,
+    allow_rabbit_hunt: Option<bool>,
+    require_buyin_approval: Option<bool>,
+}
+
+async fn update_table_rules_handler(
+    headers: HeaderMap,
+    Path(id_or_code): Path<String>,
+    State(state): State<ApiState>,
+    Json(req): Json<UpdateTableRulesRequest>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if let Some(replay_resp) = maybe_fly_replay(&state, &headers, &id_or_code).await? {
+        return Ok(replay_resp);
+    }
+    let tid = state
+        .handle
+        .resolve_table_id(&id_or_code)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    let meta = state
+        .handle
+        .table_metadata(tid)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+
+    if !can_terminate_table(&state, &meta, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the table host, club admin, or club manager can update game settings",
+        ));
+    }
+
+    let view = state
+        .handle
+        .project_table_view_async(tid, None)
+        .await?;
+    let mut next_config = view.config;
+
+    if let Some(v) = req.variant {
+        next_config.variant = match v.trim().to_ascii_lowercase().as_str() {
+            "nlh" => poker_core::Variant::Nlh,
+            "plo4" | "plo" => poker_core::Variant::Plo4,
+            "roe" => poker_core::Variant::Roe,
+            _ => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_variant",
+                    "variant must be nlh, plo4, or roe",
+                ));
+            }
+        };
+    }
+    if let Some(sb) = req.small_blind {
+        next_config.small_blind = sb;
+    }
+    if let Some(bb) = req.big_blind {
+        next_config.big_blind = bb;
+    }
+    if let Some(ante) = req.ante {
+        next_config.ante = ante;
+    }
+    if let Some(bba) = req.big_blind_ante {
+        next_config.big_blind_ante = bba;
+    }
+    if let Some(min_b) = req.min_buyin {
+        next_config.min_buyin = min_b;
+    }
+    if let Some(max_b) = req.max_buyin {
+        next_config.max_buyin = max_b;
+    }
+    if let Some(secs) = req.action_clock_secs {
+        next_config.action_clock_ms = if secs == 0 {
+            None
+        } else {
+            Some(secs.clamp(5, 120) * 1_000)
+        };
+    }
+    if let Some(v) = req.allow_utg_straddle {
+        next_config.allow_utg_straddle = v;
+    }
+    if let Some(v) = req.allow_mississippi_straddle {
+        next_config.allow_mississippi_straddle = v;
+    }
+    if let Some(v) = req.allow_run_it_twice {
+        next_config.allow_run_it_twice = v;
+    }
+    if let Some(v) = req.allow_rabbit_hunt {
+        next_config.allow_rabbit_hunt = v;
+    }
+    if let Some(v) = req.require_buyin_approval {
+        next_config.require_buyin_approval = v;
+    }
+
+    next_config.validate().map_err(|e| {
+        ApiError::new(StatusCode::BAD_REQUEST, "invalid_config", e.to_string())
+    })?;
+
+    let events = state
+        .handle
+        .apply_table_command_async(
+            tid,
+            poker_core::EngineCommand::UpdateRules {
+                next_config,
+                now_ms: now_ms(),
+            },
+        )
+        .await?;
+    let applied_immediately = events
+        .iter()
+        .any(|e| matches!(e, poker_core::EngineEvent::RulesUpdated { .. }));
+    let message = if applied_immediately {
+        "Game settings updated."
+    } else {
+        "Game settings saved — will apply on the next hand."
+    };
+    Ok(Json(serde_json::json!({
+        "table_id": tid.0,
+        "applied_immediately": applied_immediately,
+        "message": message,
+    }))
+    .into_response())
+}
+
 async fn terminate_table_handler(
     headers: HeaderMap,
     Path(id_or_code): Path<String>,
@@ -4666,6 +4805,27 @@ async fn seat_player_handler(
         None => false,
     };
     if view.config.require_buyin_approval && !floor_authorized {
+        let now_ms_val = now_ms();
+        if let (Some(req_min), Some(exp_ms)) = (
+            view.viewer_rathole_min_buyin,
+            view.viewer_rathole_expires_at_ms,
+        ) {
+            if exp_ms > now_ms_val && body.buyin < req_min {
+                let rem_secs = exp_ms.saturating_sub(now_ms_val).div_ceil(1_000).max(1);
+                let mins = rem_secs / 60;
+                let secs = rem_secs % 60;
+                let msg = if mins > 0 {
+                    format!("Anti-rathole cooldown active: buy in for at least {req_min} chips or wait {mins}m {secs}s.")
+                } else {
+                    format!("Anti-rathole cooldown active: buy in for at least {req_min} chips or wait {secs}s.")
+                };
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "rathole_cooldown",
+                    msg,
+                ));
+            }
+        }
         let req = state
             .handle
             .submit_chip_request_async(
@@ -5140,6 +5300,7 @@ async fn list_table_hands_handler(
         .map(|h| {
             serde_json::json!({
                 "hand_id": h.hand_id.0,
+                "hand_number": h.hand_number,
                 "timestamp_ms": h.timestamp_ms,
                 "total_pot": h.total_pot,
                 "viewer_net_delta": h.viewer_net_delta,
@@ -5149,7 +5310,26 @@ async fn list_table_hands_handler(
             })
         })
         .collect();
-    Ok(Json(serde_json::json!({ "hands": json_list })).into_response())
+    let (table_created_at_ms, table_terminated_at_ms) =
+        if let Some(meta) = state.handle.table_metadata(tid) {
+            (Some(meta.created_at_ms), None)
+        } else if let Some(pg_tables) = &state.pg_tables {
+            if let Ok(Some(rec)) = pg_tables.get_table_record(tid).await {
+                (Some(rec.created_at_ms), rec.terminated_at_ms)
+            } else {
+                (None, None)
+            }
+        } else if let Some(rec) = state.handle.get_terminated_table_in_memory(tid) {
+            (Some(rec.meta.created_at_ms), Some(rec.terminated_at_ms))
+        } else {
+            (None, None)
+        };
+    Ok(Json(serde_json::json!({
+        "hands": json_list,
+        "table_created_at_ms": table_created_at_ms,
+        "table_terminated_at_ms": table_terminated_at_ms,
+    }))
+    .into_response())
 }
 
 async fn get_hand_replay_handler(

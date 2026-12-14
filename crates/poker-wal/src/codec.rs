@@ -14,6 +14,7 @@ use crate::types::{TransferId, WalEntry, WalError, WalPayload};
 const SNAPSHOT_MAGIC_V1: [u8; 4] = *b"PWS1";
 const SNAPSHOT_MAGIC_V2: [u8; 4] = *b"PWS2";
 const SNAPSHOT_MAGIC_V3: [u8; 4] = *b"PWS3";
+const SNAPSHOT_MAGIC_V4: [u8; 4] = *b"PWS4";
 const WAL_FRAME_MAGIC_V1: [u8; 4] = *b"PWF1";
 const WAL_FRAME_MAGIC_V2: [u8; 4] = *b"PWF2";
 const MAX_SNAPSHOT_UNCOMPRESSED_LEN: usize = 16 * 1024 * 1024;
@@ -58,7 +59,7 @@ pub fn encode_snapshot(data: &WalSnapshotData) -> Result<Vec<u8>, WalError> {
         ));
     }
     let mut raw = Vec::new();
-    raw.extend_from_slice(&SNAPSHOT_MAGIC_V3);
+    raw.extend_from_slice(&SNAPSHOT_MAGIC_V4);
     write_u64(&mut raw, data.wal_seq);
     write_u64(&mut raw, data.timestamp_ms);
     write_table_state_base(&mut raw, &data.base_state);
@@ -99,7 +100,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
     let raw = decompress_bytes(body)?;
     let mut cur = Cursor::new(&raw);
     let magic = cur.read_fixed::<4>()?;
-    let version = if magic == SNAPSHOT_MAGIC_V3 {
+    let version = if magic == SNAPSHOT_MAGIC_V4 {
+        4
+    } else if magic == SNAPSHOT_MAGIC_V3 {
         3
     } else if magic == SNAPSHOT_MAGIC_V2 {
         2
@@ -1241,6 +1244,18 @@ fn write_table_state_base(buf: &mut Vec<u8>, state: &TableState) {
     write_opt(buf, state.roe_orbit_anchor_seat.as_ref(), |b, s| {
         write_u8(b, *s)
     });
+    write_u64(buf, state.rathole_cooldown_ms);
+    write_u32(buf, state.rathole_records.len() as u32);
+    for (&uid, rec) in &state.rathole_records {
+        write_u64(buf, uid.0);
+        write_u64(buf, rec.required_min_buyin);
+        write_u64(buf, rec.expires_at_ms);
+    }
+    write_u32(buf, state.table_player_net.len() as u32);
+    for (&uid, &net) in &state.table_player_net {
+        write_u64(buf, uid.0);
+        write_i64(buf, net);
+    }
 }
 
 fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState, WalError> {
@@ -1301,6 +1316,38 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         )
     };
 
+    let (rathole_cooldown_ms, rathole_records, table_player_net) = if version >= 4 {
+        let cooldown = cur.read_u64()?;
+        let rec_len = cur.read_len()?;
+        let mut records = std::collections::BTreeMap::new();
+        for _ in 0..rec_len {
+            let uid = UserId(cur.read_u64()?);
+            let required_min_buyin = cur.read_u64()?;
+            let expires_at_ms = cur.read_u64()?;
+            records.insert(
+                uid,
+                poker_core::state::RatholeRecord {
+                    required_min_buyin,
+                    expires_at_ms,
+                },
+            );
+        }
+        let net_len = cur.read_len()?;
+        let mut net_map = std::collections::BTreeMap::new();
+        for _ in 0..net_len {
+            let uid = UserId(cur.read_u64()?);
+            let net = cur.read_i64()?;
+            net_map.insert(uid, net);
+        }
+        (cooldown, records, net_map)
+    } else {
+        (
+            poker_core::types::DEFAULT_RATHOLE_COOLDOWN_MS,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        )
+    };
+
     Ok(TableState {
         table_id,
         club_id,
@@ -1324,6 +1371,9 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         total_out,
         rit_offer_timeout_ms,
         waitlist_claim_timeout_ms,
+        rathole_cooldown_ms,
+        rathole_records,
+        table_player_net,
     })
 }
 
@@ -1354,6 +1404,9 @@ fn write_seat_state(buf: &mut Vec<u8>, s: &SeatState) {
     write_u8(buf, s.timebank_chips);
     write_u8(buf, s.consecutive_timeouts);
     write_u8(buf, s.offline_hands_missed);
+    write_u64(buf, s.session_chips_in);
+    write_u64(buf, s.session_chips_out_offset);
+    write_u32(buf, s.session_hands_played);
 }
 
 fn read_seat_state(
@@ -1402,6 +1455,11 @@ fn read_seat_state(
     } else {
         (0, 0)
     };
+    let (session_chips_in, session_chips_out_offset, session_hands_played) = if version >= 4 {
+        (cur.read_u64()?, cur.read_u64()?, cur.read_u32()?)
+    } else {
+        (stack.saturating_add(pending_topup), 0, 0)
+    };
 
     Ok(SeatState {
         player_id,
@@ -1427,6 +1485,9 @@ fn read_seat_state(
         pre_action,
         consecutive_timeouts,
         offline_hands_missed,
+        session_chips_in,
+        session_chips_out_offset,
+        session_hands_played,
     })
 }
 
@@ -1446,4 +1507,121 @@ fn read_waitlist_entry(cur: &mut Cursor<'_>) -> Result<WaitlistEntry, WalError> 
         offered_at_ms: read_opt(cur, Cursor::read_u64)?,
         claim_deadline_ms: read_opt(cur, Cursor::read_u64)?,
     })
+}
+
+#[cfg(test)]
+mod v4_ledger_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn v4_snapshot_preserves_session_ledger_and_rathole_state() {
+        let cfg = TableConfig {
+            variant: Variant::Nlh,
+            max_seats: 6,
+            small_blind: 10,
+            big_blind: 20,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 400,
+            max_buyin: 2_000,
+            action_clock_ms: Some(15_000),
+            timebank_initial_ms: 15_000,
+            timebank_max_chips: 4,
+            timebank_replenish_hands: 10,
+            disconnect_grace_ms: 30_000,
+            allow_utg_straddle: false,
+            allow_mississippi_straddle: false,
+            allow_run_it_twice: true,
+            allow_rabbit_hunt: true,
+            bomb_pot_rule: None,
+            require_buyin_approval: false,
+        };
+        let mut state = TableState::new(TableId(99), None, cfg).expect("table");
+        let p1 = UserId(1);
+        let p2 = UserId(2);
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p1,
+                display_name: "Winner".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .expect("seat p1");
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: p2,
+                display_name: "Loser".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_001,
+            },
+        )
+        .expect("seat p2");
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [9u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .expect("start hand");
+        let acting_seat = state.hand.as_ref().unwrap().acting_seat.unwrap();
+        let acting_uid = state.seats[acting_seat as usize].as_ref().unwrap().player_id;
+        let turn_token = state.hand.as_ref().unwrap().turn_token;
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: acting_uid,
+                turn_token,
+                action: BetAction::Fold,
+                now_ms: 2_500,
+            },
+        )
+        .expect("fold");
+        apply(
+            &mut state,
+            EngineCommand::StandUp {
+                player_id: p2,
+                now_ms: 3_000,
+            },
+        )
+        .expect("p2 stand");
+        // Snapshot base_state must have hand = None, last_hand = None.
+        state.last_hand = None;
+
+        let seat0_before = state.seats[0].as_ref().unwrap().clone();
+        let snap = WalSnapshotData {
+            wal_seq: 10,
+            timestamp_ms: 3_500,
+            base_state: state.clone(),
+            hand_commands: Vec::new(),
+            applied_billing_ticks: BTreeSet::new(),
+            applied_ledger_grants: BTreeSet::new(),
+            seed_proofs: std::collections::BTreeMap::new(),
+        };
+        let encoded = encode_snapshot(&snap).expect("encode");
+        let decoded = decode_snapshot(&encoded).expect("decode");
+        let seat0_after = decoded.base_state.seats[0].as_ref().unwrap();
+
+        assert_eq!(seat0_after.session_chips_in, seat0_before.session_chips_in);
+        assert_eq!(
+            seat0_after.session_chips_out_offset,
+            seat0_before.session_chips_out_offset
+        );
+        assert_eq!(
+            seat0_after.session_hands_played,
+            seat0_before.session_hands_played
+        );
+        assert_eq!(seat0_after.stack, seat0_before.stack);
+        assert_ne!(
+            seat0_after.stack, seat0_after.session_chips_in,
+            "stack should differ from original buy-in after winning/losing blinds"
+        );
+        assert_eq!(decoded.base_state.rathole_records, state.rathole_records);
+    }
 }

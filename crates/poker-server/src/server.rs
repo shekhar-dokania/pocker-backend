@@ -986,7 +986,7 @@ impl ServerHandle {
                         .await;
                     if let Some(pg) = pg_tables {
                         for entry in newly_flushed {
-                            let _ = pg
+                            if let Err(err) = pg
                                 .record_table_session(&poker_pg::TableLedgerSessionRecord {
                                     table_id: tid,
                                     club_id: meta.club_id,
@@ -998,9 +998,20 @@ impl ServerHandle {
                                     hands_played: entry.hands_played,
                                     closed_at_ms: entry.closed_at_ms.unwrap_or(terminated_at_ms),
                                 })
-                                .await;
+                                .await
+                            {
+                                eprintln!(
+                                    "[poker-server] failed to persist terminated table session table={} user={}: {}",
+                                    tid.0, entry.user_id.0, err
+                                );
+                            }
                         }
-                        let _ = pg.mark_table_terminated(tid, terminated_at_ms).await;
+                        if let Err(err) = pg.mark_table_terminated(tid, terminated_at_ms).await {
+                            eprintln!(
+                                "[poker-server] failed to mark table {} terminated in PG: {}",
+                                tid.0, err
+                            );
+                        }
                     }
                 })
             },
@@ -1367,7 +1378,7 @@ impl ServerHandle {
                 let hook: TableSessionClosedHook = Arc::new(move |tid, club_id, entry| {
                     let pg = Arc::clone(&pg);
                     Box::pin(async move {
-                        let _ = pg
+                        if let Err(err) = pg
                             .record_table_session(&poker_pg::TableLedgerSessionRecord {
                                 table_id: tid,
                                 club_id,
@@ -1379,7 +1390,13 @@ impl ServerHandle {
                                 hands_played: entry.hands_played,
                                 closed_at_ms: entry.closed_at_ms.unwrap_or_else(now_ms),
                             })
-                            .await;
+                            .await
+                        {
+                            eprintln!(
+                                "[poker-server] failed to persist closed table session table={} user={}: {}",
+                                tid.0, entry.user_id.0, err
+                            );
+                        }
                     })
                 });
                 hook
