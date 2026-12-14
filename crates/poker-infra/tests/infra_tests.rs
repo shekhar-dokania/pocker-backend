@@ -878,6 +878,58 @@ fn apple_app_store_api_v2_and_jws_x5c_verification() {
 }
 
 #[test]
+fn apple_iap_reverse_dns_product_id_normalizes_to_canonical_sku() {
+    block_on(async {
+        let chain = create_test_apple_chain();
+        let prefixed_jws = sign_apple_jws(
+            &serde_json::json!({
+                "transactionId": "200000088888",
+                "originalTransactionId": "200000088888",
+                "bundleId": "com.shekhardokania.clubpoker",
+                "productId": "com.shekhardokania.clubpoker.pack_starter_10",
+                "environment": "Sandbox",
+            }),
+            &chain.leaf_pkcs8,
+            &chain.x5c,
+        );
+
+        let verifier = ProductionReceiptVerifier::new(ReceiptVerifierConfig {
+            apple_bundle_id: Some("com.shekhardokania.clubpoker".to_owned()),
+            apple_root_ca_pem: Some(chain.root_pem),
+            apple_allowed_environments: vec!["Production".to_owned(), "Sandbox".to_owned()],
+            ..ReceiptVerifierConfig::default()
+        });
+
+        let ok = verifier
+            .verify_receipt(RawReceipt {
+                provider: ReceiptProvider::AppleIap,
+                external_tx_id: "200000088888".to_owned(),
+                owner_id: BillingUserId::new("u1"),
+                product_sku: "pack_starter_10".to_owned(),
+                payload_token: prefixed_jws.clone(),
+                issued_at_secs: 1_700_000_004,
+            })
+            .await
+            .expect("reverse-DNS Apple productId should normalize to canonical SKU");
+        assert_eq!(ok.centi_credits, 1_000);
+        assert_eq!(ok.product_sku.as_deref(), Some("pack_starter_10"));
+
+        let mismatch_err = verifier
+            .verify_receipt(RawReceipt {
+                provider: ReceiptProvider::AppleIap,
+                external_tx_id: "200000088888".to_owned(),
+                owner_id: BillingUserId::new("u1"),
+                product_sku: "pack_club_125".to_owned(),
+                payload_token: prefixed_jws,
+                issued_at_secs: 1_700_000_005,
+            })
+            .await
+            .unwrap_err();
+        assert!(format!("{mismatch_err}").contains("productId mismatch"));
+    });
+}
+
+#[test]
 fn apple_notification_v2_and_google_pubsub_rtdn_webhook_verification() {
     block_on(async {
         let chain = create_test_apple_chain();

@@ -1516,11 +1516,32 @@ impl ProductionReceiptVerifier {
         }
     }
 
-    fn resolve_sku_credits(sku: &str) -> Option<u64> {
+    fn resolve_exact_sku_credits(sku: &str) -> Option<u64> {
         CreditPack::mvp_catalog()
             .into_iter()
             .find(|p| p.sku == sku)
             .map(|p| p.centi_credits)
+    }
+
+    fn canonicalize_sku<'a>(sku: &'a str, apple_bundle_id: Option<&str>) -> &'a str {
+        if let Some(bid) = apple_bundle_id.and_then(|s| non_empty_opt(Some(s))) {
+            if let Some(rest) = sku.strip_prefix(bid).and_then(|r| r.strip_prefix('.')) {
+                if Self::resolve_exact_sku_credits(rest).is_some() {
+                    return rest;
+                }
+            }
+        }
+        if let Some(rest) = sku.strip_prefix("com.shekhardokania.clubpoker.") {
+            if Self::resolve_exact_sku_credits(rest).is_some() {
+                return rest;
+            }
+        }
+        sku
+    }
+
+    fn resolve_sku_credits(sku: &str) -> Option<u64> {
+        let canonical = Self::canonicalize_sku(sku, None);
+        Self::resolve_exact_sku_credits(canonical)
     }
 
     fn now_secs() -> u64 {
@@ -2473,7 +2494,11 @@ impl ProductionReceiptVerifier {
             });
         }
         let product_id = claims["productId"].as_str().unwrap_or_default();
-        if product_id != raw.product_sku {
+        let expected_canonical =
+            Self::canonicalize_sku(&raw.product_sku, Some(expected_bundle_id));
+        let claimed_canonical =
+            Self::canonicalize_sku(product_id, Some(expected_bundle_id));
+        if product_id.is_empty() || claimed_canonical != expected_canonical {
             return Err(BillingError::InvalidReceipt {
                 provider: raw.provider,
                 reason: format!(
@@ -2562,12 +2587,15 @@ impl ReceiptVerifier for ProductionReceiptVerifier {
                 ReceiptProvider::GooglePlay => self.verify_google_play_receipt(&raw).await?,
             };
 
+            let canonical_sku =
+                Self::canonicalize_sku(&raw.product_sku, self.cfg.apple_bundle_id.as_deref())
+                    .to_owned();
             Ok(VerifiedReceipt {
                 provider: raw.provider,
                 external_tx_id: canonical_tx_id,
                 owner_id: raw.owner_id,
                 centi_credits,
-                product_sku: Some(raw.product_sku),
+                product_sku: Some(canonical_sku),
                 verified_at_secs: raw.issued_at_secs,
             })
         })
