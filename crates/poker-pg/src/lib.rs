@@ -27,7 +27,10 @@ pub use club_repo::{
     UpdateClubSettingsPatch, UserClubSummary,
 };
 pub use history_repo::PgHistoryRepo;
-pub use ledger_repo::{ClubCycleTableEntry, ClubLedgerCycleSummary, PgLedgerRepo};
+pub use ledger_repo::{
+    ClubCycleTableEntry, ClubLeaderboardRow, ClubLeaderboardSummary, ClubLedgerCycleSummary,
+    LeaderboardWindow, PgLedgerRepo,
+};
 pub use notification_repo::{
     DeviceTokenRecord, NewNotification, NotificationPreferences, NotificationRecord,
     PgNotificationRepo,

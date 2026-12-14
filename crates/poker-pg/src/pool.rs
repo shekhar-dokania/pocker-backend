@@ -160,6 +160,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "notifications",
                     include_str!("../../../migrations/0015_notifications.sql"),
                 ),
+                (
+                    17,
+                    "leaderboard_index",
+                    include_str!("../../../migrations/0017_leaderboard_index.sql"),
+                ),
             ];
             Ok(files
                 .iter()

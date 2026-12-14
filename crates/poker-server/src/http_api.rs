@@ -485,6 +485,10 @@ pub fn build_router(
             "/v1/clubs/{club_id}/ledger/tables",
             get(list_club_cycle_tables_handler),
         )
+        .route(
+            "/v1/clubs/{club_id}/leaderboard",
+            get(get_club_leaderboard_handler),
+        )
         .route("/v1/auth/providers", get(auth_providers_handler))
         .route("/v1/auth/google", post(google_auth_handler))
         .route("/v1/auth/google/callback", get(google_callback_get_handler))
@@ -1686,6 +1690,89 @@ async fn list_club_cycle_tables_handler(
         "club_id": club_id,
         "period_id": q.period_id,
         "tables": rows,
+    })))
+}
+
+#[derive(Deserialize)]
+struct LeaderboardQuery {
+    window: Option<String>,
+}
+
+async fn get_club_leaderboard_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    Query(q): Query<LeaderboardQuery>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .clubs
+        .verify_table_join_eligible(AuthClubId(club_id), claims.sub)
+        .await?;
+
+    let window = poker_pg::LeaderboardWindow::from_query(q.window.as_deref()).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_window",
+            "window must be one of 24h, 7d, 30d, cycle, all_time",
+        )
+    })?;
+
+    let summary = if let Some(pg_ledger) = &state.pg_ledger {
+        pg_ledger
+            .get_club_leaderboard(poker_ledger::ClubId(club_id), window, now_ms())
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ledger_error", format!("{e:?}")))?
+    } else {
+        poker_pg::ClubLeaderboardSummary {
+            club_id,
+            window,
+            window_start_ms: window.bounds_ms(now_ms()).0,
+            window_end_ms: now_ms(),
+            total_hands: 0,
+            entries: Vec::new(),
+        }
+    };
+
+    let entries: Vec<serde_json::Value> = summary
+        .entries
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let display_name =
+                poker_auth::normalize_player_name_or_random(&row.raw_display_name, row.user_id);
+            serde_json::json!({
+                "rank": idx + 1,
+                "user_id": row.user_id,
+                "display_name": display_name,
+                "avatar_id": row.avatar_id,
+                "role": row.role,
+                "net_delta": row.net_delta,
+                "chips_in": row.chips_in,
+                "chips_out": row.chips_out,
+                "hands_played": row.hands_played,
+                "sessions_count": row.sessions_count,
+                "best_session_delta": row.best_session_delta,
+            })
+        })
+        .collect();
+
+    let hero_entry = entries
+        .iter()
+        .find(|e| e.get("user_id").and_then(|v| v.as_u64()) == Some(claims.sub.0))
+        .cloned();
+
+    Ok(Json(serde_json::json!({
+        "club_id": summary.club_id,
+        "window": summary.window.as_str(),
+        "window_start_ms": summary.window_start_ms,
+        "window_end_ms": summary.window_end_ms,
+        "total_players": entries.len(),
+        "total_hands": summary.total_hands,
+        "hero_entry": hero_entry,
+        "entries": entries,
     })))
 }
 
@@ -4776,19 +4863,22 @@ async fn list_active_tables_handler(
             .map(|s| s.terminating)
             .unwrap_or(false);
         if let Ok(view) = state.handle.project_table_view_async(m.table_id, None).await {
+            let hero_seat = view
+                .seats
+                .iter()
+                .flatten()
+                .find(|s| s.player_id.0 == claims.sub.0)
+                .map(|s| s.seat);
+            let is_hero_seated = hero_seat.is_some();
+            let is_hero_turn = hero_seat.is_some() && view.acting_seat == hero_seat;
             if m.club_id.is_none() {
                 let is_owner_or_launcher =
                     m.owner_id.0 == claims.sub.0 || m.launched_by.0 == claims.sub.0;
-                let is_seated = view
-                    .seats
-                    .iter()
-                    .flatten()
-                    .any(|s| s.player_id.0 == claims.sub.0);
                 let participated = ledger_snap
                     .as_ref()
                     .map(|s| s.entries.iter().any(|p| p.user_id.0 == claims.sub.0))
                     .unwrap_or(false);
-                if !is_owner_or_launcher && !is_seated && !participated {
+                if !is_owner_or_launcher && !is_hero_seated && !participated {
                     continue;
                 }
             }
@@ -4841,6 +4931,8 @@ async fn list_active_tables_handler(
                 "max_buyin": view.config.max_buyin,
                 "max_seats": view.config.max_seats,
                 "seated_players": view.seats.iter().flatten().count(),
+                "is_hero_seated": is_hero_seated,
+                "is_hero_turn": is_hero_turn,
                 "can_terminate": can_terminate,
                 "terminating": terminating,
             }));

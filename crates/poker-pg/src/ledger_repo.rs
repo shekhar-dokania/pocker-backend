@@ -47,6 +47,100 @@ pub struct ClubCycleTableEntry {
     pub last_activity_ms: u64,
 }
 
+/// Selectable time window for a club leaderboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaderboardWindow {
+    /// Rolling last 24 hours.
+    Day,
+    /// Rolling last 7 days.
+    Week,
+    /// Rolling last 30 days.
+    Month,
+    /// Current active settlement cycle.
+    Cycle,
+    /// All settled sessions recorded in the club.
+    AllTime,
+}
+
+impl LeaderboardWindow {
+    /// Parse a query-string window identifier (`"24h"`, `"7d"`, `"30d"`, `"cycle"`, `"all_time"`).
+    pub fn from_query(raw: Option<&str>) -> Option<Self> {
+        match raw.unwrap_or("7d").trim().to_ascii_lowercase().as_str() {
+            "24h" | "1d" | "day" => Some(Self::Day),
+            "7d" | "week" => Some(Self::Week),
+            "30d" | "month" => Some(Self::Month),
+            "cycle" | "current_cycle" => Some(Self::Cycle),
+            "all" | "all_time" | "alltime" => Some(Self::AllTime),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "24h",
+            Self::Week => "7d",
+            Self::Month => "30d",
+            Self::Cycle => "cycle",
+            Self::AllTime => "all_time",
+        }
+    }
+
+    /// Compute `(window_start_ms, window_end_ms)` for rolling time windows.
+    pub fn bounds_ms(self, now_ms: u64) -> (Option<u64>, u64) {
+        const DAY_MS: u64 = 86_400_000;
+        let start = match self {
+            Self::Day => Some(now_ms.saturating_sub(DAY_MS)),
+            Self::Week => Some(now_ms.saturating_sub(7 * DAY_MS)),
+            Self::Month => Some(now_ms.saturating_sub(30 * DAY_MS)),
+            Self::Cycle | Self::AllTime => None,
+        };
+        (start, now_ms)
+    }
+}
+
+/// Aggregated leaderboard row for a single player in a club window.
+#[derive(Clone, Debug)]
+pub struct ClubLeaderboardRow {
+    /// Player user ID.
+    pub user_id: u64,
+    /// Raw display name from `club_memberships.club_nickname` or `users.display_name`.
+    pub raw_display_name: String,
+    /// Avatar ID if set on `users`.
+    pub avatar_id: Option<String>,
+    /// Club role (`"Owner"`, `"Manager"`, `"Member"`, or `"Former Member"`).
+    pub role: String,
+    /// Net chip profit/loss across settled sessions in this window.
+    pub net_delta: i64,
+    /// Total chips bought in across settled sessions in this window.
+    pub chips_in: u64,
+    /// Total chips cashed out across settled sessions in this window.
+    pub chips_out: u64,
+    /// Total hands played across settled sessions in this window.
+    pub hands_played: u64,
+    /// Number of settled sessions in this window.
+    pub sessions_count: u64,
+    /// Largest single-session net profit/loss in this window.
+    pub best_session_delta: i64,
+}
+
+/// Complete club leaderboard payload for a selected window.
+#[derive(Clone, Debug)]
+pub struct ClubLeaderboardSummary {
+    /// Club ID.
+    pub club_id: u64,
+    /// Selected window.
+    pub window: LeaderboardWindow,
+    /// Window start timestamp in ms (if applicable).
+    pub window_start_ms: Option<u64>,
+    /// Window end timestamp in ms.
+    pub window_end_ms: u64,
+    /// Total hands across all ranked players in this window.
+    pub total_hands: u64,
+    /// Ranked leaderboard rows ordered by `net_delta DESC, hands_played DESC, user_id ASC`.
+    pub entries: Vec<ClubLeaderboardRow>,
+}
+
 /// PostgreSQL-backed zero-fiat Club & Session virtual chip ledger repository.
 pub struct PgLedgerRepo {
     pool: PgPool,
@@ -56,6 +150,155 @@ impl PgLedgerRepo {
     /// Construct a new [`PgLedgerRepo`].
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Query aggregated club leaderboard rankings for the requested [`LeaderboardWindow`].
+    pub async fn get_club_leaderboard(
+        &self,
+        club_id: ClubId,
+        window: LeaderboardWindow,
+        now_ms: u64,
+    ) -> Result<ClubLeaderboardSummary, LedgerError> {
+        let (mut window_start_ms, window_end_ms) = window.bounds_ms(now_ms);
+        let rows = match window {
+            LeaderboardWindow::Cycle => {
+                let active_period = sqlx::query(
+                    "SELECT period_id, opened_at_ms FROM ledger_periods WHERE club_id = $1 AND status = 'Active'",
+                )
+                .bind(club_id.0 as i64)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| LedgerError::NotFound)?;
+
+                let Some(period_row) = active_period else {
+                    return Ok(ClubLeaderboardSummary {
+                        club_id: club_id.0,
+                        window,
+                        window_start_ms: None,
+                        window_end_ms,
+                        total_hands: 0,
+                        entries: Vec::new(),
+                    });
+                };
+
+                let pid = period_row.try_get::<i64, _>("period_id").map_err(|_| LedgerError::NotFound)?;
+                window_start_ms = period_row
+                    .try_get::<i64, _>("opened_at_ms")
+                    .ok()
+                    .map(|v| v.max(0) as u64);
+
+                sqlx::query(
+                    "SELECT s.user_id,
+                            COALESCE(NULLIF(TRIM(cm.club_nickname), ''), NULLIF(TRIM(u.display_name), ''), '') AS raw_name,
+                            u.avatar_id AS avatar_id,
+                            COALESCE(cm.role, 'Former Member') AS role,
+                            SUM(s.net_delta)::BIGINT AS net_delta,
+                            SUM(s.chips_in)::BIGINT AS chips_in,
+                            SUM(s.chips_out)::BIGINT AS chips_out,
+                            SUM(s.hands_played)::BIGINT AS hands_played,
+                            COUNT(*)::BIGINT AS sessions_count,
+                            MAX(s.net_delta)::BIGINT AS best_session_delta
+                     FROM session_chip_records s
+                     LEFT JOIN users u ON u.user_id = s.user_id
+                     LEFT JOIN club_memberships cm ON cm.club_id = s.club_id AND cm.user_id = s.user_id
+                     WHERE s.club_id = $1 AND s.period_id = $2
+                     GROUP BY s.user_id, cm.club_nickname, u.display_name, u.avatar_id, cm.role
+                     ORDER BY net_delta DESC, hands_played DESC, s.user_id ASC",
+                )
+                .bind(club_id.0 as i64)
+                .bind(pid)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|_| LedgerError::NotFound)?
+            }
+            LeaderboardWindow::Day | LeaderboardWindow::Week | LeaderboardWindow::Month => {
+                let start_ms = window_start_ms.unwrap_or(0) as i64;
+                sqlx::query(
+                    "SELECT s.user_id,
+                            COALESCE(NULLIF(TRIM(cm.club_nickname), ''), NULLIF(TRIM(u.display_name), ''), '') AS raw_name,
+                            u.avatar_id AS avatar_id,
+                            COALESCE(cm.role, 'Former Member') AS role,
+                            SUM(s.net_delta)::BIGINT AS net_delta,
+                            SUM(s.chips_in)::BIGINT AS chips_in,
+                            SUM(s.chips_out)::BIGINT AS chips_out,
+                            SUM(s.hands_played)::BIGINT AS hands_played,
+                            COUNT(*)::BIGINT AS sessions_count,
+                            MAX(s.net_delta)::BIGINT AS best_session_delta
+                     FROM session_chip_records s
+                     LEFT JOIN users u ON u.user_id = s.user_id
+                     LEFT JOIN club_memberships cm ON cm.club_id = s.club_id AND cm.user_id = s.user_id
+                     WHERE s.club_id = $1 AND s.closed_at_ms >= $2
+                     GROUP BY s.user_id, cm.club_nickname, u.display_name, u.avatar_id, cm.role
+                     ORDER BY net_delta DESC, hands_played DESC, s.user_id ASC",
+                )
+                .bind(club_id.0 as i64)
+                .bind(start_ms)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|_| LedgerError::NotFound)?
+            }
+            LeaderboardWindow::AllTime => {
+                sqlx::query(
+                    "SELECT s.user_id,
+                            COALESCE(NULLIF(TRIM(cm.club_nickname), ''), NULLIF(TRIM(u.display_name), ''), '') AS raw_name,
+                            u.avatar_id AS avatar_id,
+                            COALESCE(cm.role, 'Former Member') AS role,
+                            SUM(s.net_delta)::BIGINT AS net_delta,
+                            SUM(s.chips_in)::BIGINT AS chips_in,
+                            SUM(s.chips_out)::BIGINT AS chips_out,
+                            SUM(s.hands_played)::BIGINT AS hands_played,
+                            COUNT(*)::BIGINT AS sessions_count,
+                            MAX(s.net_delta)::BIGINT AS best_session_delta
+                     FROM session_chip_records s
+                     LEFT JOIN users u ON u.user_id = s.user_id
+                     LEFT JOIN club_memberships cm ON cm.club_id = s.club_id AND cm.user_id = s.user_id
+                     WHERE s.club_id = $1
+                     GROUP BY s.user_id, cm.club_nickname, u.display_name, u.avatar_id, cm.role
+                     ORDER BY net_delta DESC, hands_played DESC, s.user_id ASC",
+                )
+                .bind(club_id.0 as i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|_| LedgerError::NotFound)?
+            }
+        };
+
+        let mut total_hands = 0u64;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let user_id = row.try_get::<i64, _>("user_id").unwrap_or(0).max(0) as u64;
+            let raw_display_name: String = row.try_get("raw_name").unwrap_or_default();
+            let avatar_id: Option<String> = row.try_get("avatar_id").ok().flatten();
+            let role: String = row.try_get("role").unwrap_or_else(|_| "Member".to_owned());
+            let net_delta: i64 = row.try_get("net_delta").unwrap_or(0);
+            let chips_in = row.try_get::<i64, _>("chips_in").unwrap_or(0).max(0) as u64;
+            let chips_out = row.try_get::<i64, _>("chips_out").unwrap_or(0).max(0) as u64;
+            let hands_played = row.try_get::<i64, _>("hands_played").unwrap_or(0).max(0) as u64;
+            let sessions_count = row.try_get::<i64, _>("sessions_count").unwrap_or(0).max(0) as u64;
+            let best_session_delta: i64 = row.try_get("best_session_delta").unwrap_or(0);
+            total_hands = total_hands.saturating_add(hands_played);
+            entries.push(ClubLeaderboardRow {
+                user_id,
+                raw_display_name,
+                avatar_id,
+                role,
+                net_delta,
+                chips_in,
+                chips_out,
+                hands_played,
+                sessions_count,
+                best_session_delta,
+            });
+        }
+
+        Ok(ClubLeaderboardSummary {
+            club_id: club_id.0,
+            window,
+            window_start_ms,
+            window_end_ms,
+            total_hands,
+            entries,
+        })
     }
 
     async fn ensure_active_period(
@@ -820,5 +1063,52 @@ impl LedgerPort for PgLedgerRepo {
             tx.commit().await.map_err(|_| LedgerError::NotFound)?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LeaderboardWindow;
+
+    #[test]
+    fn leaderboard_window_parsing_and_bounds() {
+        assert_eq!(LeaderboardWindow::from_query(None), Some(LeaderboardWindow::Week));
+        assert_eq!(
+            LeaderboardWindow::from_query(Some("24h")),
+            Some(LeaderboardWindow::Day)
+        );
+        assert_eq!(
+            LeaderboardWindow::from_query(Some("7D")),
+            Some(LeaderboardWindow::Week)
+        );
+        assert_eq!(
+            LeaderboardWindow::from_query(Some("30d")),
+            Some(LeaderboardWindow::Month)
+        );
+        assert_eq!(
+            LeaderboardWindow::from_query(Some("cycle")),
+            Some(LeaderboardWindow::Cycle)
+        );
+        assert_eq!(
+            LeaderboardWindow::from_query(Some("all_time")),
+            Some(LeaderboardWindow::AllTime)
+        );
+        assert_eq!(LeaderboardWindow::from_query(Some("invalid")), None);
+
+        let now = 10_000_000_000u64;
+        assert_eq!(
+            LeaderboardWindow::Day.bounds_ms(now),
+            (Some(now - 86_400_000), now)
+        );
+        assert_eq!(
+            LeaderboardWindow::Week.bounds_ms(now),
+            (Some(now - 7 * 86_400_000), now)
+        );
+        assert_eq!(
+            LeaderboardWindow::Month.bounds_ms(now),
+            (Some(now - 30 * 86_400_000), now)
+        );
+        assert_eq!(LeaderboardWindow::Cycle.bounds_ms(now), (None, now));
+        assert_eq!(LeaderboardWindow::AllTime.bounds_ms(now), (None, now));
     }
 }
