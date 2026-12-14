@@ -1858,6 +1858,17 @@ async fn complete_login_session(
     }))
 }
 
+fn format_display_name_for_read(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Player".to_owned();
+    }
+    if trimmed == "Deleted User" || trimmed.starts_with("Player #") || trimmed.starts_with("Seat ") {
+        return trimmed.to_owned();
+    }
+    poker_auth::normalize_player_name(trimmed).unwrap_or_else(|| "Player".to_owned())
+}
+
 fn resolve_display_name(
     candidates: &[Option<&str>],
     email: Option<&str>,
@@ -3457,7 +3468,7 @@ async fn list_club_members_handler(
         let avatar_id = avatar_map.get(&UserId(m.user_id.0)).cloned();
         let obj = serde_json::json!({
             "user_id": m.user_id.0,
-            "nickname": m.nickname,
+            "nickname": format_display_name_for_read(&m.nickname),
             "role": m.role,
             "status": m.status,
             "joined_at_secs": m.joined_at_secs,
@@ -4499,7 +4510,7 @@ fn aggregate_table_ledger_rows(
         .map(|r| {
             serde_json::json!({
                 "user_id": r.user_id,
-                "display_name": if r.display_name.is_empty() { "Player".to_string() } else { r.display_name },
+                "display_name": format_display_name_for_read(&r.display_name),
                 "chips_in": r.chips_in,
                 "chips_out": r.chips_out,
                 "net_delta": r.net_delta,
@@ -4909,19 +4920,19 @@ async fn seat_player_handler(
     let resolved_name = match body
         .display_name
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(poker_auth::normalize_player_name)
     {
-        Some(n) => n.to_owned(),
+        Some(n) => n,
         None => {
-            if let Some(nick) = club_nickname {
+            if let Some(nick) = club_nickname.as_deref().and_then(poker_auth::normalize_player_name) {
                 nick
             } else if let Some(pg_auth) = &state.pg_auth {
                 pg_auth
                     .get_user_profile(claims.sub)
                     .await
-                    .map(|(n, _)| n)
-                    .unwrap_or_else(|_| format!("Player {}", claims.sub.0))
+                    .ok()
+                    .and_then(|(n, _)| poker_auth::normalize_player_name(&n))
+                    .unwrap_or_else(|| poker_auth::random_poker_alias(claims.sub.0 ^ now_secs()))
             } else {
                 format!("Player {}", claims.sub.0)
             }
@@ -5199,7 +5210,7 @@ async fn list_buyin_requests_handler(
                 "request_id": r.request_id,
                 "kind": r.kind.as_str(),
                 "user_id": r.user_id.0,
-                "display_name": r.display_name,
+                "display_name": format_display_name_for_read(&r.display_name),
                 "seat": r.seat,
                 "amount": r.amount,
                 "created_at_ms": r.created_at_ms,
@@ -5511,7 +5522,7 @@ fn build_hand_replay_json(
             serde_json::json!({
                 "seat": p.seat,
                 "user_id": p.user_id.map(|u| u.0),
-                "display_name": p.display_name,
+                "display_name": format_display_name_for_read(&p.display_name),
                 "avatar_id": avatar_id,
                 "starting_stack": p.starting_stack,
                 "ending_stack": p.ending_stack,
@@ -5671,7 +5682,7 @@ fn build_hand_replay_json(
                     .participants
                     .iter()
                     .find(|p| p.seat == *ws)
-                    .map(|p| p.display_name.clone())
+                    .map(|p| format_display_name_for_read(&p.display_name))
             })
             .collect()
     };
