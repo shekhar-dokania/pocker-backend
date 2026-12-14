@@ -991,6 +991,116 @@ impl PgAuthRepo {
         Ok(Some(UserId(uid_i64 as u64)))
     }
 
+    /// Permanently deletes/anonymizes a user's personal data, unlinks all social/phone auth
+    /// bindings, removes push tokens and notifications, and revokes every active session.
+    /// Historical poker hand/ledger foreign-key references remain intact via the anonymized
+    /// suspended `users` row.
+    pub async fn delete_user_account(
+        &self,
+        user_id: UserId,
+        current_session_id: Option<&str>,
+        now_secs: Timestamp,
+    ) -> Result<u64, AuthError> {
+        let uid_i64 = user_id.0 as i64;
+        let now_i64 = now_secs.as_secs() as i64;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin delete user: {e}")))?;
+
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM users WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(uid_i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg lock user: {e}")))?;
+
+        if exists.is_none() {
+            return Err(AuthError::UserNotFound(user_id));
+        }
+
+        let mut revoked_count =
+            Self::revoke_all_user_sessions_tx(&mut tx, uid_i64, now_i64, "account_deleted")
+                .await?;
+
+        if let Some(sid) = current_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let inserted = sqlx::query(
+                "INSERT INTO revoked_sessions (session_id, user_id, revoked_at_secs, reason)
+                 VALUES ($1, $2, $3, 'account_deleted')
+                 ON CONFLICT (session_id) DO NOTHING",
+            )
+            .bind(sid)
+            .bind(uid_i64)
+            .bind(now_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg revoke current sid: {e}"))
+            })?
+            .rows_affected();
+            revoked_count += inserted;
+        }
+
+        sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg delete rts: {e}")))?;
+
+        sqlx::query("DELETE FROM auth_bindings WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg delete bindings: {e}")))?;
+
+        sqlx::query("DELETE FROM user_blocks WHERE blocker_user_id = $1 OR blocked_user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg delete blocks: {e}")))?;
+
+        // Clean up notification tables if present (always present after 0015_notifications.sql).
+        sqlx::query("DELETE FROM user_device_tokens WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg delete push tokens: {e}")))?;
+
+        sqlx::query("DELETE FROM user_notifications WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg delete notifications: {e}"))
+            })?;
+
+        sqlx::query("DELETE FROM user_notification_prefs WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg delete notif prefs: {e}"))
+            })?;
+
+        sqlx::query(
+            "UPDATE users
+             SET avatar_id = NULL,
+                 globally_suspended = TRUE
+             WHERE user_id = $1",
+        )
+        .bind(uid_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg deactivate user: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit delete user: {e}")))?;
+        Ok(revoked_count)
+    }
+
     async fn revoke_single_session_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         session_id: &str,

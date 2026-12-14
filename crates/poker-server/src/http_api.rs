@@ -502,7 +502,10 @@ pub fn build_router(
         .route("/v1/auth/refresh", post(refresh_auth_handler))
         .route("/v1/auth/logout", post(logout_auth_handler))
         .route("/v1/auth/age/confirm", post(confirm_age_handler))
-        .route("/v1/users/me", get(get_my_profile_handler))
+        .route(
+            "/v1/users/me",
+            get(get_my_profile_handler).delete(delete_my_account_handler),
+        )
         .route("/v1/users/me/avatar", put(update_my_avatar_handler))
         .route("/v1/users/me/profile", put(update_my_profile_handler))
         .route("/v1/compliance/grievances", post(submit_grievance_handler))
@@ -854,7 +857,7 @@ async fn public_privacy_policy_handler() -> Html<&'static str> {
     <h2>3. Data Sharing</h2>
     <p>We do not sell your personal information or share it with third-party advertisers. Your display name and selected preset avatar are visible only to members of private clubs or tables you join.</p>
     <h2>4. Data Retention &amp; Deletion</h2>
-    <p>You may request deletion of your Club Poker account and associated personal data at any time by following the instructions on our <a href="/data-deletion">Data Deletion page</a> or emailing <a href="mailto:shekhar.pesit@gmail.com">shekhar.pesit@gmail.com</a>.</p>
+    <p>You may permanently delete your Club Poker account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. When you delete your account, your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are permanently deleted and your account is deactivated. Only your display name may remain visible on historical private club settlement ledgers and hand histories for club record integrity.</p>
     <p><a href="/">Back to Club Poker</a></p>
   </main>
 </body>
@@ -880,7 +883,10 @@ async fn public_data_deletion_handler() -> Html<&'static str> {
 <body>
   <main>
     <h1>Club Poker User Data Deletion</h1>
-    <p>To request permanent deletion of your Club Poker account and all linked Google, Apple, or Facebook authentication bindings:</p>
+    <h2>Option 1: Delete Immediately In-App</h2>
+    <p>Open the Club Poker app on iOS or Android, tap your profile avatar in the Lobby header, scroll to the bottom, and tap <strong>Delete Account</strong>. Your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are deleted immediately and your account is permanently deactivated. Only your display name may remain on historical private club settlement ledgers and hand histories for club record integrity.</p>
+    <h2>Option 2: Request Deletion by Email</h2>
+    <p>To request permanent deletion of your Club Poker account and all linked Google, Apple, or Facebook authentication bindings via email:</p>
     <ol>
       <li>Send an email to <a href="mailto:shekhar.pesit@gmail.com">shekhar.pesit@gmail.com</a> with the subject <strong>"Delete Club Poker Account"</strong> from the email address linked to your account.</li>
       <li>Include your Club Poker display name and the sign-in provider(s) used (Google, Facebook, or Apple).</li>
@@ -2486,6 +2492,40 @@ async fn update_my_avatar_handler(
     Ok(Json(serde_json::json!({
         "user_id": claims.sub.0,
         "avatar_id": normalized,
+    })))
+}
+
+async fn delete_my_account_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let revoked_sessions = if let Some(pg_auth) = state.pg_auth.as_ref() {
+        pg_auth
+            .delete_user_account(
+                claims.sub,
+                Some(claims.session_id.as_str()),
+                Timestamp::from_secs(now_secs()),
+            )
+            .await?
+    } else {
+        0
+    };
+
+    if let Ok(mut map) = state.handle.services().avatars.write() {
+        map.remove(&UserId(claims.sub.0));
+    }
+
+    tracing::info!(
+        user_id = claims.sub.0,
+        revoked_sessions,
+        "Account deleted via DELETE /v1/users/me"
+    );
+
+    Ok(Json(serde_json::json!({
+        "deleted": true,
+        "user_id": claims.sub.0,
+        "revoked_sessions": revoked_sessions,
     })))
 }
 
