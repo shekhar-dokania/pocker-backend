@@ -526,6 +526,11 @@ pub fn build_router(
         .route("/v1/clubs/join-by-code", post(join_club_by_code_handler))
         .route("/v1/clubs/{club_id}", delete(delete_club_handler))
         .route("/v1/clubs/{club_id}/join", post(join_club_handler))
+        .route("/v1/clubs/{club_id}/leave", post(leave_club_handler))
+        .route(
+            "/v1/clubs/{club_id}/settings",
+            get(get_club_settings_handler).put(update_club_settings_handler),
+        )
         .route(
             "/v1/clubs/{club_id}/invites",
             post(create_club_invite_handler),
@@ -1450,16 +1455,7 @@ async fn v1_club_ledger_csv_handler(
         .auth
         .require_gameplay_eligible(claims.sub)
         .await?;
-    state
-        .handle
-        .services()
-        .clubs
-        .authorize_floor_action(
-            AuthClubId(club_id),
-            claims.sub,
-            FloorPermission::ViewFullLedger,
-        )
-        .await?;
+    authorize_view_club_ledger(&state, club_id, claims.sub).await?;
     let exporter = state
         .handle
         .services()
@@ -1497,16 +1493,7 @@ async fn v1_club_ledger_png_handler(
         .auth
         .require_gameplay_eligible(claims.sub)
         .await?;
-    state
-        .handle
-        .services()
-        .clubs
-        .authorize_floor_action(
-            AuthClubId(club_id),
-            claims.sub,
-            FloorPermission::ViewFullLedger,
-        )
-        .await?;
+    authorize_view_club_ledger(&state, club_id, claims.sub).await?;
     let exporter = state
         .handle
         .services()
@@ -1537,16 +1524,7 @@ async fn list_club_ledger_cycles_handler(
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    state
-        .handle
-        .services()
-        .clubs
-        .authorize_floor_action(
-            AuthClubId(club_id),
-            claims.sub,
-            FloorPermission::ViewFullLedger,
-        )
-        .await?;
+    authorize_view_club_ledger(&state, club_id, claims.sub).await?;
 
     let can_close = state
         .handle
@@ -1676,16 +1654,7 @@ async fn list_club_cycle_tables_handler(
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    state
-        .handle
-        .services()
-        .clubs
-        .authorize_floor_action(
-            AuthClubId(club_id),
-            claims.sub,
-            FloorPermission::ViewFullLedger,
-        )
-        .await?;
+    authorize_view_club_ledger(&state, club_id, claims.sub).await?;
 
     let period = q.period_id.map(poker_ledger::PeriodId::new);
     let tables = if let Some(pg_ledger) = &state.pg_ledger {
@@ -3008,6 +2977,8 @@ async fn list_clubs_handler(
                 "role": c.role,
                 "nickname": c.nickname,
                 "status": c.status,
+                "allow_members_to_host": c.allow_members_to_host,
+                "show_ledger_to_all": c.show_ledger_to_all,
             })
         })
         .collect();
@@ -3099,8 +3070,132 @@ async fn join_club_handler(
             "role": summary.role,
             "nickname": summary.nickname,
             "status": summary.status,
+            "allow_members_to_host": summary.allow_members_to_host,
+            "show_ledger_to_all": summary.show_ledger_to_all,
         })),
     ))
+}
+
+async fn authorize_view_club_ledger(
+    state: &ApiState,
+    club_id: u64,
+    user_id: AuthUserId,
+) -> Result<(), ApiError> {
+    if let Some(pg_club) = &state.pg_club {
+        pg_club
+            .authorize_view_club_ledger(AuthClubId(club_id), user_id)
+            .await?;
+        Ok(())
+    } else {
+        state
+            .handle
+            .services()
+            .clubs
+            .authorize_floor_action(
+                AuthClubId(club_id),
+                user_id,
+                FloorPermission::ViewFullLedger,
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+async fn leave_club_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let pg_club = state.pg_club.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL club repository not configured",
+        )
+    })?;
+    pg_club.leave_club(AuthClubId(club_id), claims.sub).await?;
+    state
+        .handle
+        .kick_user_from_club_tables(ClubId(club_id), UserId(claims.sub.0))
+        .await;
+    Ok(Json(serde_json::json!({ "left": true, "club_id": club_id })))
+}
+
+async fn get_club_settings_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let pg_club = state.pg_club.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL club repository not configured",
+        )
+    })?;
+    let settings = pg_club
+        .get_club_settings(AuthClubId(club_id), claims.sub)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "club_id": settings.club_id.0,
+        "allow_members_to_host": settings.allow_members_to_host,
+        "show_ledger_to_all": settings.show_ledger_to_all,
+        "allow_straddles": settings.allow_straddles,
+        "allow_run_it_twice": settings.allow_run_it_twice,
+        "allow_rabbit_hunt": settings.allow_rabbit_hunt,
+        "allow_bomb_pots": settings.allow_bomb_pots,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateClubSettingsPayload {
+    allow_members_to_host: Option<bool>,
+    show_ledger_to_all: Option<bool>,
+    allow_straddles: Option<bool>,
+    allow_run_it_twice: Option<bool>,
+    allow_rabbit_hunt: Option<bool>,
+    allow_bomb_pots: Option<bool>,
+}
+
+async fn update_club_settings_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    State(state): State<ApiState>,
+    Json(body): Json<UpdateClubSettingsPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let pg_club = state.pg_club.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL club repository not configured",
+        )
+    })?;
+    let settings = pg_club
+        .update_club_settings(
+            AuthClubId(club_id),
+            claims.sub,
+            poker_pg::UpdateClubSettingsPatch {
+                allow_members_to_host: body.allow_members_to_host,
+                show_ledger_to_all: body.show_ledger_to_all,
+                allow_straddles: body.allow_straddles,
+                allow_run_it_twice: body.allow_run_it_twice,
+                allow_rabbit_hunt: body.allow_rabbit_hunt,
+                allow_bomb_pots: body.allow_bomb_pots,
+            },
+        )
+        .await?;
+    Ok(Json(serde_json::json!({
+        "club_id": settings.club_id.0,
+        "allow_members_to_host": settings.allow_members_to_host,
+        "show_ledger_to_all": settings.show_ledger_to_all,
+        "allow_straddles": settings.allow_straddles,
+        "allow_run_it_twice": settings.allow_run_it_twice,
+        "allow_rabbit_hunt": settings.allow_rabbit_hunt,
+        "allow_bomb_pots": settings.allow_bomb_pots,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -3189,6 +3284,8 @@ async fn join_club_by_code_handler(
             "role": summary.role,
             "nickname": summary.nickname,
             "status": summary.status,
+            "allow_members_to_host": summary.allow_members_to_host,
+            "show_ledger_to_all": summary.show_ledger_to_all,
         })),
     ))
 }
@@ -3972,6 +4069,9 @@ async fn can_terminate_table(
     user_id: AuthUserId,
 ) -> bool {
     if let Some(cid) = meta.club_id {
+        if meta.launched_by.0 == user_id.0 {
+            return true;
+        }
         state
             .handle
             .services()
@@ -4724,6 +4824,9 @@ async fn is_table_floor_authorized(
     user_id: AuthUserId,
 ) -> bool {
     if let Some(cid) = meta.club_id {
+        if meta.launched_by.0 == user_id.0 {
+            return true;
+        }
         state
             .handle
             .services()

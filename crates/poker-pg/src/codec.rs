@@ -160,6 +160,10 @@ pub(crate) struct ClubGuardrailsDto {
     pub allow_bomb_pots: bool,
     pub allow_run_it_twice: bool,
     pub allow_rabbit_hunt: bool,
+    #[serde(default)]
+    pub allow_members_to_host: bool,
+    #[serde(default)]
+    pub show_ledger_to_all: bool,
 }
 
 impl From<&ClubGuardrails> for ClubGuardrailsDto {
@@ -189,6 +193,8 @@ impl From<&ClubGuardrails> for ClubGuardrailsDto {
             allow_bomb_pots: g.allow_bomb_pots,
             allow_run_it_twice: g.allow_run_it_twice,
             allow_rabbit_hunt: g.allow_rabbit_hunt,
+            allow_members_to_host: g.allow_members_to_host,
+            show_ledger_to_all: g.show_ledger_to_all,
         }
     }
 }
@@ -224,6 +230,8 @@ impl From<ClubGuardrailsDto> for ClubGuardrails {
             allow_bomb_pots: d.allow_bomb_pots,
             allow_run_it_twice: d.allow_run_it_twice,
             allow_rabbit_hunt: d.allow_rabbit_hunt,
+            allow_members_to_host: d.allow_members_to_host,
+            show_ledger_to_all: d.show_ledger_to_all,
         }
     }
 }

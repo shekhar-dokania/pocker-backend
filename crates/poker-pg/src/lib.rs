@@ -23,7 +23,8 @@ pub mod wal_repo;
 pub use auth_repo::PgAuthRepo;
 pub use billing_repo::PgBillingRepo;
 pub use club_repo::{
-    ClubInvitePreview, ClubInviteSummary, ClubMemberEntry, PgClubRepo, UserClubSummary,
+    ClubInvitePreview, ClubInviteSummary, ClubMemberEntry, ClubSettingsView, PgClubRepo,
+    UpdateClubSettingsPatch, UserClubSummary,
 };
 pub use history_repo::PgHistoryRepo;
 pub use ledger_repo::{ClubCycleTableEntry, ClubLedgerCycleSummary, PgLedgerRepo};

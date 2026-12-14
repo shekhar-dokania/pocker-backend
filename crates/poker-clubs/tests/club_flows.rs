@@ -449,6 +449,7 @@ fn guardrails_templates_and_concurrent_table_limits() {
                 allow_bomb_pots: false,
                 allow_run_it_twice: false,
                 allow_rabbit_hunt: false,
+                ..ClubGuardrails::default()
             },
         )
         .expect("update guardrails");

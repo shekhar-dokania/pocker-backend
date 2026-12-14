@@ -42,6 +42,10 @@ pub struct ClubGuardrails {
     pub allow_run_it_twice: bool,
     /// Whether Rabbit Hunting is permitted.
     pub allow_rabbit_hunt: bool,
+    /// Whether any active club member (not just Owner/Managers) may host tables in this club.
+    pub allow_members_to_host: bool,
+    /// Whether all active club members may view the Club Ledger & table breakdowns.
+    pub show_ledger_to_all: bool,
 }
 
 impl Default for ClubGuardrails {
@@ -63,6 +67,8 @@ impl Default for ClubGuardrails {
             allow_bomb_pots: true,
             allow_run_it_twice: true,
             allow_rabbit_hunt: true,
+            allow_members_to_host: false,
+            show_ledger_to_all: false,
         }
     }
 }
