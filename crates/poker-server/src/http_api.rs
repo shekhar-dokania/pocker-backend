@@ -510,6 +510,15 @@ pub fn build_router(
         .route("/v1/users/me/profile", put(update_my_profile_handler))
         .route("/v1/compliance/grievances", post(submit_grievance_handler))
         .route(
+            "/v1/moderation/blocks",
+            get(list_blocked_users_handler).post(block_user_handler),
+        )
+        .route(
+            "/v1/moderation/blocks/{target_user_id}",
+            delete(unblock_user_handler),
+        )
+        .route("/v1/moderation/reports", post(submit_abuse_report_handler))
+        .route(
             "/v1/clubs",
             post(create_club_handler).get(list_clubs_handler),
         )
@@ -2684,6 +2693,136 @@ struct GrievancePayload {
     description: String,
 }
 
+#[derive(Deserialize)]
+struct BlockUserPayload {
+    target_user_id: u64,
+}
+
+#[derive(Deserialize)]
+struct SubmitAbuseReportPayload {
+    target_user_id: u64,
+    table_id: Option<u64>,
+    #[serde(default = "default_report_category")]
+    category: String,
+    #[serde(default)]
+    details: String,
+}
+
+fn default_report_category() -> String {
+    "abusive_chat".to_owned()
+}
+
+async fn list_blocked_users_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let blocked_user_ids = if let Some(pg_auth) = state.pg_auth.as_ref() {
+        pg_auth.list_blocked_users(claims.sub).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Json(serde_json::json!({
+        "blocked_user_ids": blocked_user_ids,
+    })))
+}
+
+async fn block_user_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<BlockUserPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if body.target_user_id == claims.sub.0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_moderation_action",
+            "You cannot block yourself.",
+        ));
+    }
+    if let Some(pg_auth) = state.pg_auth.as_ref() {
+        pg_auth
+            .block_user(
+                claims.sub,
+                poker_auth::UserId(body.target_user_id),
+                Timestamp::from_secs(now_secs()),
+            )
+            .await?;
+    }
+    Ok(Json(serde_json::json!({
+        "blocked": true,
+        "blocked_user_id": body.target_user_id,
+    })))
+}
+
+async fn unblock_user_handler(
+    headers: HeaderMap,
+    Path(target_user_id): Path<u64>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if let Some(pg_auth) = state.pg_auth.as_ref() {
+        pg_auth
+            .unblock_user(claims.sub, poker_auth::UserId(target_user_id))
+            .await?;
+    }
+    Ok(Json(serde_json::json!({
+        "unblocked": true,
+        "blocked_user_id": target_user_id,
+    })))
+}
+
+async fn submit_abuse_report_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<SubmitAbuseReportPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if body.target_user_id == claims.sub.0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_moderation_action",
+            "You cannot report yourself.",
+        ));
+    }
+    let category = body.category.trim();
+    let clean_category = if category.is_empty() {
+        "abusive_chat"
+    } else {
+        category
+    };
+    let clean_details = body.details.trim().chars().take(500).collect::<String>();
+    let report_id = if let Some(pg_auth) = state.pg_auth.as_ref() {
+        pg_auth
+            .submit_abuse_report(
+                claims.sub,
+                poker_auth::UserId(body.target_user_id),
+                body.table_id,
+                clean_category,
+                &clean_details,
+                Timestamp::from_secs(now_secs()),
+            )
+            .await?
+    } else {
+        0
+    };
+    tracing::info!(
+        reporter = claims.sub.0,
+        target = body.target_user_id,
+        table_id = ?body.table_id,
+        category = clean_category,
+        report_id,
+        "Abuse report submitted"
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "report_id": report_id,
+            "status": "Open",
+        })),
+    ))
+}
+
 async fn submit_grievance_handler(
     headers: HeaderMap,
     State(state): State<ApiState>,
@@ -2766,6 +2905,19 @@ async fn create_club_handler(
         )
     })?;
     let trimmed_name = body.name.trim();
+    if state.handle.services().moderation.contains_profanity(trimmed_name)
+        || state
+            .handle
+            .services()
+            .moderation
+            .contains_profanity(&body.owner_nickname)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "moderation_rejected",
+            "Club name or nickname contains disallowed words.",
+        ));
+    }
     pg_club
         .create_club(
             AuthClubId(body.club_id),
@@ -3522,6 +3674,18 @@ async fn launch_club_table_handler(
         config.big_blind,
         now_secs(),
     );
+    if state
+        .handle
+        .services()
+        .moderation
+        .contains_profanity(&resolved_table_name)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "moderation_rejected",
+            "Table name contains disallowed words.",
+        ));
+    }
     let notify_table_name = resolved_table_name.clone();
     let notify_variant = format_variant_wire(config.variant);
     let (notify_sb, notify_bb) = (config.small_blind, config.big_blind);
@@ -3625,6 +3789,18 @@ async fn launch_standalone_table_handler(
         config.big_blind,
         now_secs(),
     );
+    if state
+        .handle
+        .services()
+        .moderation
+        .contains_profanity(&resolved_table_name)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "moderation_rejected",
+            "Table name contains disallowed words.",
+        ));
+    }
     let req = LaunchStandaloneTableRequest {
         host_id: UserId(claims.sub.0),
         table_name: resolved_table_name,

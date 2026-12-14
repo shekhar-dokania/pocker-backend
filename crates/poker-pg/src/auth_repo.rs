@@ -1101,6 +1101,96 @@ impl PgAuthRepo {
         Ok(revoked_count)
     }
 
+    /// Persist a user block (`blocker_user_id` blocks `blocked_user_id`).
+    pub async fn block_user(
+        &self,
+        blocker_user_id: UserId,
+        blocked_user_id: UserId,
+        now_secs: Timestamp,
+    ) -> Result<(), AuthError> {
+        if blocker_user_id == blocked_user_id {
+            return Err(AuthError::InvalidModerationAction(
+                "cannot block yourself".to_owned(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO user_blocks (blocker_user_id, blocked_user_id, created_at_secs)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (blocker_user_id, blocked_user_id) DO NOTHING",
+        )
+        .bind(blocker_user_id.0 as i64)
+        .bind(blocked_user_id.0 as i64)
+        .bind(now_secs.as_secs() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg block user: {e}")))?;
+        Ok(())
+    }
+
+    /// Remove an existing user block.
+    pub async fn unblock_user(
+        &self,
+        blocker_user_id: UserId,
+        blocked_user_id: UserId,
+    ) -> Result<(), AuthError> {
+        sqlx::query(
+            "DELETE FROM user_blocks
+             WHERE blocker_user_id = $1 AND blocked_user_id = $2",
+        )
+        .bind(blocker_user_id.0 as i64)
+        .bind(blocked_user_id.0 as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg unblock user: {e}")))?;
+        Ok(())
+    }
+
+    /// List all user IDs blocked by `blocker_user_id`.
+    pub async fn list_blocked_users(&self, blocker_user_id: UserId) -> Result<Vec<u64>, AuthError> {
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT blocked_user_id FROM user_blocks
+             WHERE blocker_user_id = $1
+             ORDER BY created_at_secs DESC",
+        )
+        .bind(blocker_user_id.0 as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg list blocks: {e}")))?;
+        Ok(rows.into_iter().filter_map(|id| u64::try_from(id).ok()).collect())
+    }
+
+    /// Record a UGC/player abuse report in `abuse_reports` and return its `report_id`.
+    pub async fn submit_abuse_report(
+        &self,
+        reporter_user_id: UserId,
+        target_user_id: UserId,
+        table_id: Option<u64>,
+        category: &str,
+        details: &str,
+        now_secs: Timestamp,
+    ) -> Result<i64, AuthError> {
+        if reporter_user_id == target_user_id {
+            return Err(AuthError::InvalidModerationAction(
+                "cannot report yourself".to_owned(),
+            ));
+        }
+        let report_id: i64 = sqlx::query_scalar(
+            "INSERT INTO abuse_reports (reporter_user_id, target_user_id, table_id, category, details, status, created_at_secs)
+             VALUES ($1, $2, $3, $4, $5, 'Open', $6)
+             RETURNING report_id",
+        )
+        .bind(reporter_user_id.0 as i64)
+        .bind(target_user_id.0 as i64)
+        .bind(table_id.map(|t| t as i64))
+        .bind(category)
+        .bind(details)
+        .bind(now_secs.as_secs() as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert abuse report: {e}")))?;
+        Ok(report_id)
+    }
+
     async fn revoke_single_session_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         session_id: &str,
