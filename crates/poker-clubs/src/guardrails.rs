@@ -46,6 +46,10 @@ pub struct ClubGuardrails {
     pub allow_members_to_host: bool,
     /// Whether all active club members may view the Club Ledger & table breakdowns.
     pub show_ledger_to_all: bool,
+    /// Whether all active club members may view the Club Members roster.
+    pub show_members_to_all: bool,
+    /// Whether join requests (direct or via invite code) are automatically approved.
+    pub auto_approve_join_requests: bool,
 }
 
 impl Default for ClubGuardrails {
@@ -69,6 +73,8 @@ impl Default for ClubGuardrails {
             allow_rabbit_hunt: true,
             allow_members_to_host: false,
             show_ledger_to_all: false,
+            show_members_to_all: false,
+            auto_approve_join_requests: false,
         }
     }
 }

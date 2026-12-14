@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod deep_link;
 pub mod jwt;
 pub mod moderation;
+pub mod names;
 pub mod otp;
 pub mod providers;
 pub mod service;
@@ -35,6 +36,7 @@ pub use moderation::{
     AbuseCategory, AbuseReport, AbuseReportStatus, ModerationContext, ModerationFilter,
     ModerationStore, ReportAbuseRequest,
 };
+pub use names::{normalize_player_name, normalize_player_name_or_random, random_poker_alias};
 pub use otp::{OtpChallenge, OtpConfig, OtpDispatchInfo, SlidingWindowOtpRateLimiter};
 pub use providers::{
     MockOidcVerifier, MockSmsProvider, OAuthCodeExchangeRequest, OidcClaims, OidcProvider,

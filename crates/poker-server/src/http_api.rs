@@ -1863,18 +1863,20 @@ fn resolve_display_name(
     email: Option<&str>,
 ) -> String {
     for c in candidates {
-        if let Some(trimmed) = c.map(str::trim).filter(|s| !s.is_empty()) {
-            return trimmed.chars().take(32).collect();
+        if let Some(normalized) = c.and_then(poker_auth::normalize_player_name) {
+            return normalized;
         }
     }
-    if let Some(prefix) = email
+    if let Some(normalized) = email
         .and_then(|e| e.split('@').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(poker_auth::normalize_player_name)
     {
-        return prefix.chars().take(32).collect();
+        return normalized;
     }
-    "Player".to_owned()
+    let email_hash = email.unwrap_or("").bytes().fold(0u64, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u64::from(b))
+    });
+    poker_auth::random_poker_alias(now_secs() ^ email_hash)
 }
 
 #[derive(Deserialize)]
@@ -2575,25 +2577,28 @@ async fn update_my_profile_handler(
 
     let validated_name = match body.display_name.as_deref() {
         Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.chars().count() > 32
-                || trimmed.chars().any(char::is_control)
-            {
+            if raw.chars().any(char::is_control) {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "invalid_display_name",
-                    "Display name must be 1 to 32 characters.",
+                    "Display name contains invalid control characters.",
                 ));
             }
-            if state.handle.services().moderation.contains_profanity(trimmed) {
+            let Some(normalized) = poker_auth::normalize_player_name(raw) else {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_display_name",
+                    "Display name must be 1 to 32 letters or numbers.",
+                ));
+            };
+            if state.handle.services().moderation.contains_profanity(&normalized) {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "invalid_display_name",
                     "Display name contains disallowed words.",
                 ));
             }
-            Some(trimmed.to_owned())
+            Some(normalized)
         }
         None => None,
     };
@@ -2904,6 +2909,14 @@ struct CreateClubPayload {
     club_id: u64,
     name: String,
     owner_nickname: String,
+    #[serde(default)]
+    allow_members_to_host: Option<bool>,
+    #[serde(default)]
+    show_ledger_to_all: Option<bool>,
+    #[serde(default)]
+    show_members_to_all: Option<bool>,
+    #[serde(default)]
+    auto_approve_join_requests: Option<bool>,
 }
 
 async fn create_club_handler(
@@ -2946,6 +2959,13 @@ async fn create_club_handler(
             trimmed_name,
             &body.owner_nickname,
             Timestamp::from_secs(now_secs()),
+            Some(poker_pg::UpdateClubSettingsPatch {
+                allow_members_to_host: body.allow_members_to_host,
+                show_ledger_to_all: body.show_ledger_to_all,
+                show_members_to_all: body.show_members_to_all,
+                auto_approve_join_requests: body.auto_approve_join_requests,
+                ..Default::default()
+            }),
         )
         .await?;
     Ok((
@@ -3142,6 +3162,8 @@ async fn get_club_settings_handler(
         "club_id": settings.club_id.0,
         "allow_members_to_host": settings.allow_members_to_host,
         "show_ledger_to_all": settings.show_ledger_to_all,
+        "show_members_to_all": settings.show_members_to_all,
+        "auto_approve_join_requests": settings.auto_approve_join_requests,
         "allow_straddles": settings.allow_straddles,
         "allow_run_it_twice": settings.allow_run_it_twice,
         "allow_rabbit_hunt": settings.allow_rabbit_hunt,
@@ -3153,6 +3175,8 @@ async fn get_club_settings_handler(
 struct UpdateClubSettingsPayload {
     allow_members_to_host: Option<bool>,
     show_ledger_to_all: Option<bool>,
+    show_members_to_all: Option<bool>,
+    auto_approve_join_requests: Option<bool>,
     allow_straddles: Option<bool>,
     allow_run_it_twice: Option<bool>,
     allow_rabbit_hunt: Option<bool>,
@@ -3180,6 +3204,8 @@ async fn update_club_settings_handler(
             poker_pg::UpdateClubSettingsPatch {
                 allow_members_to_host: body.allow_members_to_host,
                 show_ledger_to_all: body.show_ledger_to_all,
+                show_members_to_all: body.show_members_to_all,
+                auto_approve_join_requests: body.auto_approve_join_requests,
                 allow_straddles: body.allow_straddles,
                 allow_run_it_twice: body.allow_run_it_twice,
                 allow_rabbit_hunt: body.allow_rabbit_hunt,
@@ -3191,6 +3217,8 @@ async fn update_club_settings_handler(
         "club_id": settings.club_id.0,
         "allow_members_to_host": settings.allow_members_to_host,
         "show_ledger_to_all": settings.show_ledger_to_all,
+        "show_members_to_all": settings.show_members_to_all,
+        "auto_approve_join_requests": settings.auto_approve_join_requests,
         "allow_straddles": settings.allow_straddles,
         "allow_run_it_twice": settings.allow_run_it_twice,
         "allow_rabbit_hunt": settings.allow_rabbit_hunt,

@@ -164,6 +164,10 @@ pub(crate) struct ClubGuardrailsDto {
     pub allow_members_to_host: bool,
     #[serde(default)]
     pub show_ledger_to_all: bool,
+    #[serde(default)]
+    pub show_members_to_all: bool,
+    #[serde(default)]
+    pub auto_approve_join_requests: bool,
 }
 
 impl From<&ClubGuardrails> for ClubGuardrailsDto {
@@ -195,6 +199,8 @@ impl From<&ClubGuardrails> for ClubGuardrailsDto {
             allow_rabbit_hunt: g.allow_rabbit_hunt,
             allow_members_to_host: g.allow_members_to_host,
             show_ledger_to_all: g.show_ledger_to_all,
+            show_members_to_all: g.show_members_to_all,
+            auto_approve_join_requests: g.auto_approve_join_requests,
         }
     }
 }
@@ -232,6 +238,8 @@ impl From<ClubGuardrailsDto> for ClubGuardrails {
             allow_rabbit_hunt: d.allow_rabbit_hunt,
             allow_members_to_host: d.allow_members_to_host,
             show_ledger_to_all: d.show_ledger_to_all,
+            show_members_to_all: d.show_members_to_all,
+            auto_approve_join_requests: d.auto_approve_join_requests,
         }
     }
 }

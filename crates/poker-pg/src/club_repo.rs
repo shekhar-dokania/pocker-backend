@@ -43,6 +43,10 @@ pub struct ClubSettingsView {
     pub allow_members_to_host: bool,
     /// Whether all active members may view the Club Ledger & table breakdowns.
     pub show_ledger_to_all: bool,
+    /// Whether all active members may view the Club Members roster.
+    pub show_members_to_all: bool,
+    /// Whether join requests are automatically approved as Active members.
+    pub auto_approve_join_requests: bool,
     /// Whether UTG / Mississippi straddles are permitted at club tables.
     pub allow_straddles: bool,
     /// Whether Run It Twice is permitted at club tables.
@@ -60,6 +64,10 @@ pub struct UpdateClubSettingsPatch {
     pub allow_members_to_host: Option<bool>,
     /// Optional update for showing the club ledger to all active members.
     pub show_ledger_to_all: Option<bool>,
+    /// Optional update for showing the club members roster to all active members.
+    pub show_members_to_all: Option<bool>,
+    /// Optional update for auto-approving join requests.
+    pub auto_approve_join_requests: Option<bool>,
     /// Optional update for allowing straddles at club tables.
     pub allow_straddles: Option<bool>,
     /// Optional update for allowing Run It Twice at club tables.
@@ -138,6 +146,7 @@ impl PgClubRepo {
         name: &str,
         owner_nickname: &str,
         now_secs: Timestamp,
+        initial_settings: Option<UpdateClubSettingsPatch>,
     ) -> Result<(), ClubError> {
         if club_id.0 == 0 || club_id.0 > i64::MAX as u64 {
             return Err(ClubError::InvalidOperation(
@@ -150,14 +159,14 @@ impl PgClubRepo {
                 "club name must be 1..=64 characters".to_owned(),
             ));
         }
-        let trimmed_nick = owner_nickname.trim();
-        if trimmed_nick.is_empty() || trimmed_nick.len() > 32 {
-            return Err(ClubError::InvalidOperation(
-                "owner_nickname must be 1..=32 characters".to_owned(),
-            ));
-        }
+        let trimmed_nick = poker_auth::normalize_player_name(owner_nickname).ok_or_else(|| {
+            ClubError::InvalidOperation("owner_nickname must be 1..=32 letters or numbers".to_owned())
+        })?;
 
-        let guardrails = ClubGuardrails::default();
+        let mut guardrails = ClubGuardrails::default();
+        if let Some(patch) = initial_settings {
+            apply_settings_patch(&mut guardrails, &patch);
+        }
         let guardrails_val = serde_json::to_value(ClubGuardrailsDto::from(&guardrails))
             .map_err(|e| ClubError::InvalidOperation(format!("serialize guardrails: {e}")))?;
 
@@ -295,15 +304,14 @@ impl PgClubRepo {
         let requested_nick = match nickname {
             Some(raw) => {
                 let t = raw.trim();
-                if t.len() > 32 {
-                    return Err(ClubError::InvalidOperation(
-                        "nickname must be 1..=32 characters".to_owned(),
-                    ));
-                }
                 if t.is_empty() {
                     None
                 } else {
-                    Some(t.to_owned())
+                    Some(poker_auth::normalize_player_name(t).ok_or_else(|| {
+                        ClubError::InvalidOperation(
+                            "nickname must contain letters or numbers".to_owned(),
+                        )
+                    })?)
                 }
             }
             None => None,
@@ -381,14 +389,20 @@ impl PgClubRepo {
             }
 
             let resolved_nick = requested_nick.unwrap_or(existing_nick);
+            let next_status = if guardrails.auto_approve_join_requests {
+                "Active"
+            } else {
+                "Pending"
+            };
             sqlx::query(
                 "UPDATE club_memberships
-                 SET club_nickname = $3
+                 SET club_nickname = $3, status = $4
                  WHERE club_id = $1 AND user_id = $2",
             )
             .bind(club_id.0 as i64)
             .bind(user_id.0 as i64)
             .bind(&resolved_nick)
+            .bind(next_status)
             .execute(&mut *tx)
             .await
             .map_err(|e| ClubError::InvalidOperation(format!("pg update pending membership: {e}")))?;
@@ -402,7 +416,7 @@ impl PgClubRepo {
                 owner_id,
                 role,
                 nickname: resolved_nick,
-                status: "Pending".to_owned(),
+                status: next_status.to_owned(),
                 allow_members_to_host: guardrails.allow_members_to_host,
                 show_ledger_to_all: guardrails.show_ledger_to_all,
             });
@@ -421,27 +435,27 @@ impl PgClubRepo {
                         })?;
                 let candidate = db_name
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("Player {}", user_id.0));
-                if candidate.len() > 32 {
-                    candidate.chars().take(32).collect()
-                } else {
-                    candidate
-                }
+                    .and_then(poker_auth::normalize_player_name)
+                    .unwrap_or_else(|| poker_auth::random_poker_alias(user_id.0 ^ now_secs.as_secs()));
+                candidate
             }
         };
 
+        let initial_status = if guardrails.auto_approve_join_requests {
+            "Active"
+        } else {
+            "Pending"
+        };
         sqlx::query(
             "INSERT INTO club_memberships
              (club_id, user_id, role, club_nickname, nickname_locked, status, joined_at_secs)
-             VALUES ($1, $2, 'Member', $3, FALSE, 'Pending', $4)",
+             VALUES ($1, $2, 'Member', $3, FALSE, $5, $4)",
         )
         .bind(club_id.0 as i64)
         .bind(user_id.0 as i64)
         .bind(&resolved_nick)
         .bind(now_secs.as_secs() as i64)
+        .bind(initial_status)
         .execute(&mut *tx)
         .await
         .map_err(|e| ClubError::InvalidOperation(format!("pg insert membership: {e}")))?;
@@ -456,7 +470,7 @@ impl PgClubRepo {
             owner_id,
             role: "Member".to_owned(),
             nickname: resolved_nick,
-            status: "Pending".to_owned(),
+            status: initial_status.to_owned(),
             allow_members_to_host: guardrails.allow_members_to_host,
             show_ledger_to_all: guardrails.show_ledger_to_all,
         })
@@ -506,6 +520,8 @@ impl PgClubRepo {
             club_id,
             allow_members_to_host: guardrails.allow_members_to_host,
             show_ledger_to_all: guardrails.show_ledger_to_all,
+            show_members_to_all: guardrails.show_members_to_all,
+            auto_approve_join_requests: guardrails.auto_approve_join_requests,
             allow_straddles: guardrails.allow_straddles,
             allow_run_it_twice: guardrails.allow_run_it_twice,
             allow_rabbit_hunt: guardrails.allow_rabbit_hunt,
@@ -549,24 +565,7 @@ impl PgClubRepo {
                 .map_err(|e| ClubError::InvalidOperation(format!("decode guardrails: {e}")))?
                 .into();
 
-        if let Some(v) = patch.allow_members_to_host {
-            guardrails.allow_members_to_host = v;
-        }
-        if let Some(v) = patch.show_ledger_to_all {
-            guardrails.show_ledger_to_all = v;
-        }
-        if let Some(v) = patch.allow_straddles {
-            guardrails.allow_straddles = v;
-        }
-        if let Some(v) = patch.allow_run_it_twice {
-            guardrails.allow_run_it_twice = v;
-        }
-        if let Some(v) = patch.allow_rabbit_hunt {
-            guardrails.allow_rabbit_hunt = v;
-        }
-        if let Some(v) = patch.allow_bomb_pots {
-            guardrails.allow_bomb_pots = v;
-        }
+        apply_settings_patch(&mut guardrails, &patch);
 
         let updated_val = serde_json::to_value(ClubGuardrailsDto::from(&guardrails))
             .map_err(|e| ClubError::InvalidOperation(format!("serialize guardrails: {e}")))?;
@@ -584,6 +583,8 @@ impl PgClubRepo {
             club_id,
             allow_members_to_host: guardrails.allow_members_to_host,
             show_ledger_to_all: guardrails.show_ledger_to_all,
+            show_members_to_all: guardrails.show_members_to_all,
+            auto_approve_join_requests: guardrails.auto_approve_join_requests,
             allow_straddles: guardrails.allow_straddles,
             allow_run_it_twice: guardrails.allow_run_it_twice,
             allow_rabbit_hunt: guardrails.allow_rabbit_hunt,
@@ -841,28 +842,63 @@ impl PgClubRepo {
         Ok(summary)
     }
 
-    /// List all `Active` members and `Pending` join requests for `club_id` (Owner or Manager).
+    /// List `Active` members (and `Pending` join requests for Owner/Manager) for `club_id`.
+    ///
+    /// Accessible to Owner/Manager with `ManageMembers`, or any Active member when `show_members_to_all` is enabled
+    /// (regular members only see `Active` members, not `Pending` join requests).
     pub async fn list_club_members(
         &self,
         club_id: ClubId,
         actor_id: UserId,
     ) -> Result<Vec<ClubMemberEntry>, ClubError> {
         let (membership, perms) = self.fetch_membership(club_id, actor_id).await?;
-        check_floor_permission(&membership, perms.as_ref(), FloorPermission::ManageMembers)?;
+        if membership.status != MembershipStatus::Active {
+            return Err(ClubError::Unauthorized(
+                "only active club members can view club members".to_owned(),
+            ));
+        }
+        let can_manage = check_floor_permission(&membership, perms.as_ref(), FloorPermission::ManageMembers).is_ok();
+        if !can_manage {
+            let guardrails_val: serde_json::Value =
+                sqlx::query_scalar("SELECT guardrails_json FROM clubs WHERE club_id = $1")
+                    .bind(club_id.0 as i64)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club settings: {e}")))?
+                    .ok_or(ClubError::ClubNotFound(club_id))?;
+            let guardrails: ClubGuardrails =
+                serde_json::from_value::<ClubGuardrailsDto>(guardrails_val)
+                    .map_err(|e| ClubError::InvalidOperation(format!("decode guardrails: {e}")))?
+                    .into();
+            if !guardrails.show_members_to_all {
+                return Err(ClubError::Unauthorized(
+                    "only club managers or owners can view the member roster".to_owned(),
+                ));
+            }
+        }
 
-        let rows = sqlx::query(
+        let sql = if can_manage {
             "SELECT user_id, club_nickname, role, status, joined_at_secs
              FROM club_memberships
              WHERE club_id = $1 AND status IN ('Active', 'Pending')
              ORDER BY
                CASE status WHEN 'Pending' THEN 0 ELSE 1 END,
                CASE role WHEN 'Owner' THEN 0 WHEN 'Manager' THEN 1 ELSE 2 END,
-               joined_at_secs ASC",
-        )
-        .bind(club_id.0 as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| ClubError::InvalidOperation(format!("pg list club members: {e}")))?;
+               joined_at_secs ASC"
+        } else {
+            "SELECT user_id, club_nickname, role, status, joined_at_secs
+             FROM club_memberships
+             WHERE club_id = $1 AND status = 'Active'
+             ORDER BY
+               CASE role WHEN 'Owner' THEN 0 WHEN 'Manager' THEN 1 ELSE 2 END,
+               joined_at_secs ASC"
+        };
+
+        let rows = sqlx::query(sql)
+            .bind(club_id.0 as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg list club members: {e}")))?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -1287,5 +1323,32 @@ impl ClubPort for PgClubRepo {
             let (membership, perms) = self.fetch_membership(club_id, actor).await?;
             check_floor_permission(&membership, perms.as_ref(), action)
         })
+    }
+}
+
+fn apply_settings_patch(guardrails: &mut ClubGuardrails, patch: &UpdateClubSettingsPatch) {
+    if let Some(v) = patch.allow_members_to_host {
+        guardrails.allow_members_to_host = v;
+    }
+    if let Some(v) = patch.show_ledger_to_all {
+        guardrails.show_ledger_to_all = v;
+    }
+    if let Some(v) = patch.show_members_to_all {
+        guardrails.show_members_to_all = v;
+    }
+    if let Some(v) = patch.auto_approve_join_requests {
+        guardrails.auto_approve_join_requests = v;
+    }
+    if let Some(v) = patch.allow_straddles {
+        guardrails.allow_straddles = v;
+    }
+    if let Some(v) = patch.allow_run_it_twice {
+        guardrails.allow_run_it_twice = v;
+    }
+    if let Some(v) = patch.allow_rabbit_hunt {
+        guardrails.allow_rabbit_hunt = v;
+    }
+    if let Some(v) = patch.allow_bomb_pots {
+        guardrails.allow_bomb_pots = v;
     }
 }
