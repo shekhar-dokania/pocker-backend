@@ -228,7 +228,7 @@ pub struct CatalogPack {
     pub credits: u64,
     /// Estimated hosting hours at the flat `1 cr/hr` rate.
     pub estimated_hours: u64,
-    /// Formatted display price (for example `"$4.99"`).
+    /// Formatted display price (for example `"$9.99"`).
     pub display_price: String,
     /// ISO 4217 currency code (for example `"USD"`).
     pub currency: String,
@@ -245,9 +245,9 @@ impl CatalogPack {
                 let credits = pack.centi_credits / CENTI_CREDITS_PER_CREDIT;
                 let estimated_hours = pack.centi_credits / STANDARD_HOURLY_CENTI_CREDITS;
                 let (title, display_price, badge) = match pack.sku.as_str() {
-                    "pack_starter_10" => ("Starter Pack", "$4.99", None),
-                    "pack_regular_45" => ("Regular Pack", "$14.99", Some("Popular")),
-                    "pack_club_125" => ("Club Pack", "$29.99", Some("Best Value")),
+                    "pack_starter_10" => ("Starter Pack", "$9.99", None),
+                    "pack_regular_45" => ("Regular Pack", "$29.99", Some("Popular")),
+                    "pack_club_125" => ("Club Pack", "$59.99", Some("Best Value")),
                     _ => ("Credit Pack", "$0.00", None),
                 };
                 Self {

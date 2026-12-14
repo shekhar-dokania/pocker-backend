@@ -43,7 +43,7 @@ impl Default for PushConfig {
             apns_key_id: None,
             apns_team_id: None,
             apns_private_key_pem: None,
-            apns_bundle_id: "com.example.clubpoker".to_owned(),
+            apns_bundle_id: "com.shekhardokania.clubpoker".to_owned(),
             apns_default_env: "production".to_owned(),
             fcm_project_id: None,
             fcm_service_account_json: None,
@@ -72,7 +72,7 @@ impl PushConfig {
             apns_team_id: read_opt("APNS_TEAM_ID"),
             apns_private_key_pem,
             apns_bundle_id: read_opt("APNS_BUNDLE_ID")
-                .unwrap_or_else(|| "com.example.clubpoker".to_owned()),
+                .unwrap_or_else(|| "com.shekhardokania.clubpoker".to_owned()),
             apns_default_env: read_opt("APNS_ENVIRONMENT")
                 .unwrap_or_else(|| "production".to_owned()),
             fcm_project_id: read_opt("FCM_PROJECT_ID"),

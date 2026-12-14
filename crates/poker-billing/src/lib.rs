@@ -1073,13 +1073,15 @@ mod tests {
         assert_eq!(catalog[0].centi_credits, 1_000);
         assert_eq!(catalog[0].credits, 10);
         assert_eq!(catalog[0].estimated_hours, 10);
-        assert_eq!(catalog[0].display_price, "$4.99");
+        assert_eq!(catalog[0].display_price, "$9.99");
         assert_eq!(catalog[0].currency, "USD");
         assert_eq!(catalog[0].badge, None);
 
         assert_eq!(catalog[1].sku, "pack_regular_45");
+        assert_eq!(catalog[1].display_price, "$29.99");
         assert_eq!(catalog[1].badge.as_deref(), Some("Popular"));
         assert_eq!(catalog[2].sku, "pack_club_125");
+        assert_eq!(catalog[2].display_price, "$59.99");
         assert_eq!(catalog[2].badge.as_deref(), Some("Best Value"));
 
         let svc = InMemoryBillingService::new();
