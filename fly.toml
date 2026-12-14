@@ -10,7 +10,8 @@ swap_size_mb = 512
 [env]
   POKER_BIND_ADDR = "0.0.0.0:8443"
   POKER_TLS_MODE = "proxy"
-  POKER_ALLOW_DEV_LOGIN = "true"
+  POKER_ALLOW_DEV_LOGIN = "false"
+  POKER_ALLOW_BETA_PURCHASE = "false"
   POKER_REGION = "sin"
   POKER_LOG_JSON = "true"
   POKER_RUN_MIGRATIONS = "true"

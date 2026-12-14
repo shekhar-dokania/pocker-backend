@@ -1,0 +1,48 @@
+app = "club-poker-sandbox"
+primary_region = "sin"
+kill_signal = "SIGTERM"
+kill_timeout = "20s"
+swap_size_mb = 256
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  POKER_BIND_ADDR = "0.0.0.0:8443"
+  POKER_TLS_MODE = "proxy"
+  POKER_ALLOW_DEV_LOGIN = "true"
+  POKER_ALLOW_BETA_PURCHASE = "true"
+  POKER_REGION = "sin"
+  POKER_LOG_JSON = "true"
+  POKER_RUN_MIGRATIONS = "true"
+  POKER_SHUTDOWN_GRACE_SECS = "15"
+  POKER_RATE_LIMIT_RPM = "600"
+  POKER_PG_MAX_CONNECTIONS = "6"
+
+[http_service]
+  internal_port = 8443
+  force_https = true
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 1000
+    soft_limit = 750
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "3s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[metrics]
+  port = 8443
+  path = "/metrics"
