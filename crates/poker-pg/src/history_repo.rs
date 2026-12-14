@@ -71,26 +71,35 @@ impl PgHistoryRepo {
             Variant::Roe => "Roe",
         };
         let table_hand_number = record.hand_id.0 as i64;
+        let user_ids: Vec<i64> = record
+            .participants
+            .iter()
+            .map(|p| p.player_id.0 as i64)
+            .collect();
+        let seats: Vec<i16> = record
+            .participants
+            .iter()
+            .map(|p| i16::from(p.seat))
+            .collect();
+        let net_deltas: Vec<i64> = record.participants.iter().map(|p| p.net_delta).collect();
 
-        let mut tx = pool.begin().await.map_err(|_| HistoryError::NotFound)?;
-
-        let storage_hand_id: i64 =
-            sqlx::query_scalar("SELECT nextval('hand_records_global_id_seq')")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| HistoryError::NotFound)?;
-
-        let inserted = sqlx::query(
-            "INSERT INTO hand_records
-             (hand_id, table_id, table_hand_number, club_id, timestamp_ms, variant, small_blind, big_blind, total_pot,
-              is_double_board, is_run_it_twice, went_to_showdown, has_rabbit_hunt, record_json, created_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-             ON CONFLICT (table_id, table_hand_number) DO UPDATE
-             SET has_rabbit_hunt = EXCLUDED.has_rabbit_hunt,
-                 record_json = EXCLUDED.record_json
-             RETURNING hand_id",
+        sqlx::query(
+            "WITH upserted AS (
+                 INSERT INTO hand_records
+                  (hand_id, table_id, table_hand_number, club_id, timestamp_ms, variant, small_blind, big_blind, total_pot,
+                   is_double_board, is_run_it_twice, went_to_showdown, has_rabbit_hunt, record_json, created_at_ms)
+                 VALUES (nextval('hand_records_global_id_seq'), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 ON CONFLICT (table_id, table_hand_number) DO UPDATE
+                 SET has_rabbit_hunt = EXCLUDED.has_rabbit_hunt,
+                     record_json = EXCLUDED.record_json
+                 RETURNING hand_id
+             )
+             INSERT INTO hand_participants (hand_id, user_id, seat, net_delta)
+             SELECT upserted.hand_id, u.user_id, u.seat, u.net_delta
+             FROM upserted
+             CROSS JOIN UNNEST($15::BIGINT[], $16::SMALLINT[], $17::BIGINT[]) AS u(user_id, seat, net_delta)
+             ON CONFLICT (hand_id, user_id) DO NOTHING",
         )
-        .bind(storage_hand_id)
         .bind(record.table_id.0 as i64)
         .bind(table_hand_number)
         .bind(record.club_id.map(|c| c.0 as i64))
@@ -105,29 +114,13 @@ impl PgHistoryRepo {
         .bind(has_rabbit)
         .bind(record_val)
         .bind(record.timestamp_ms as i64)
-        .fetch_optional(&mut *tx)
+        .bind(&user_ids)
+        .bind(&seats)
+        .bind(&net_deltas)
+        .execute(pool)
         .await
         .map_err(|_| HistoryError::NotFound)?;
 
-        if let Some(row) = inserted {
-            let persisted_hand_id: i64 = row.try_get("hand_id").map_err(|_| HistoryError::NotFound)?;
-            for p in &record.participants {
-                sqlx::query(
-                    "INSERT INTO hand_participants (hand_id, user_id, seat, net_delta)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (hand_id, user_id) DO NOTHING",
-                )
-                .bind(persisted_hand_id)
-                .bind(p.player_id.0 as i64)
-                .bind(i16::from(p.seat))
-                .bind(p.net_delta)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| HistoryError::NotFound)?;
-            }
-        }
-
-        tx.commit().await.map_err(|_| HistoryError::NotFound)?;
         Ok(())
     }
 

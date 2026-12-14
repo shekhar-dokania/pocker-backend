@@ -12,18 +12,39 @@ pub struct PgPoolConfig {
     pub database_url: String,
     /// Maximum pool connections per server node.
     pub max_connections: u32,
+    /// Minimum warm idle connections maintained in the pool.
+    pub min_connections: u32,
     /// Acquire timeout in seconds.
     pub acquire_timeout_secs: u64,
+    /// Idle connection reaper timeout in seconds.
+    pub idle_timeout_secs: u64,
+    /// Maximum connection lifetime in seconds before clean recycling.
+    pub max_lifetime_secs: u64,
 }
 
 impl PgPoolConfig {
-    /// Create a default configuration for `database_url` (`max_connections = 32`).
+    /// Create a default configuration for `database_url` (`max_connections = 16`).
     pub fn new(database_url: impl Into<String>) -> Self {
         Self {
             database_url: database_url.into(),
-            max_connections: 32,
+            max_connections: 16,
+            min_connections: 2,
             acquire_timeout_secs: 5,
+            idle_timeout_secs: 300,
+            max_lifetime_secs: 1800,
         }
+    }
+
+    /// Create configuration from environment overrides (currently `POKER_PG_MAX_CONNECTIONS`, clamped `2..=64`).
+    pub fn from_env_with_url(database_url: impl Into<String>) -> Self {
+        let mut cfg = Self::new(database_url);
+        if let Ok(raw) = std::env::var("POKER_PG_MAX_CONNECTIONS") {
+            if let Ok(parsed) = raw.trim().parse::<u32>() {
+                cfg.max_connections = parsed.clamp(2, 64);
+                cfg.min_connections = cfg.min_connections.min(cfg.max_connections);
+            }
+        }
+        cfg
     }
 }
 
@@ -31,7 +52,10 @@ impl PgPoolConfig {
 pub async fn connect_and_migrate(cfg: &PgPoolConfig) -> Result<PgPool, sqlx::Error> {
     let pool = PgPoolOptions::new()
         .max_connections(cfg.max_connections)
+        .min_connections(cfg.min_connections.min(cfg.max_connections))
         .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs))
+        .idle_timeout(Some(Duration::from_secs(cfg.idle_timeout_secs)))
+        .max_lifetime(Some(Duration::from_secs(cfg.max_lifetime_secs)))
         .connect(&cfg.database_url)
         .await?;
     run_migrations(&pool).await?;

@@ -4139,3 +4139,126 @@ fn clear_finished_hand_resets_showdown_felt_and_is_idempotent() {
     let second = apply(&mut state, EngineCommand::ClearFinishedHand { now_ms: 6_300 }).unwrap();
     assert!(second.is_empty());
 }
+
+#[test]
+fn next_tick_deadline_tracks_earliest_armed_timer_and_pause_state() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.max_seats = 2;
+    cfg.action_clock_ms = Some(15_000);
+    cfg.disconnect_grace_ms = 5_000;
+    cfg.allow_run_it_twice = true;
+
+    let mut state = TableState::new(TableId(79), None, cfg).unwrap();
+    assert_eq!(state.next_tick_deadline_ms(), None);
+
+    seat_players(&mut state, 2, 1_000);
+    // Queue a waitlisted player and claim offer when a seat frees or inspect direct waitlist deadline.
+    state.waitlist.push_back(poker_core::WaitlistEntry {
+        player_id: UserId(99),
+        display_name: "Waiter".into(),
+        joined_at_ms: 900,
+        offered_at_ms: Some(950),
+        claim_deadline_ms: Some(30_950),
+    });
+    assert_eq!(state.next_tick_deadline_ms(), Some(30_950));
+
+    // Waitlist claim deadline stays armed even while paused.
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Hold".into(),
+            now_ms: 960,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.next_tick_deadline_ms(), Some(30_950));
+    apply(&mut state, EngineCommand::ResumeTable { now_ms: 970 }).unwrap();
+
+    // Start hand -> Betting phase arms action_deadline_ms = 1_000 + 15_000 = 16_000 (< 30_950 waitlist).
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(79),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.next_tick_deadline_ms(), Some(16_000));
+
+    // Acting player disconnect arms shorter grace deadline (1_200 + 5_000 = 6_200).
+    let (acting_id, _, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: acting_id,
+            connected: false,
+            now_ms: 1_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.next_tick_deadline_ms(), Some(6_200));
+
+    // Pausing ignores Betting deadlines and falls back to the waitlist claim deadline.
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Break".into(),
+            now_ms: 1_300,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.next_tick_deadline_ms(), Some(30_950));
+    apply(&mut state, EngineCommand::ResumeTable { now_ms: 1_400 }).unwrap();
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: acting_id,
+            connected: true,
+            now_ms: 1_450,
+        },
+    )
+    .unwrap();
+
+    // Put both players all-in to reach AwaitingRitConsent and verify rit_offer deadline.
+    let (p0, t0, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::RaiseTo(1_000),
+            now_ms: 1_500,
+        },
+    )
+    .unwrap();
+    let (p1, t1, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Call,
+            now_ms: 1_600,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::AwaitingRitConsent);
+    let rit_dl = state.hand.as_ref().unwrap().rit_offer.as_ref().unwrap().deadline_ms;
+    assert_eq!(state.next_tick_deadline_ms(), Some(rit_dl.min(30_950)));
+
+    // Decline RIT -> reaches BetweenHands with only waitlist deadline left, then Clear waitlist -> None.
+    apply(
+        &mut state,
+        EngineCommand::RespondRunItTwice {
+            player_id: UserId(1),
+            accept: false,
+            now_ms: 1_700,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    assert_eq!(state.next_tick_deadline_ms(), Some(30_950));
+    state.waitlist.clear();
+    assert_eq!(state.next_tick_deadline_ms(), None);
+}

@@ -2,6 +2,7 @@ app = "club-poker-backend"
 primary_region = "sin"
 kill_signal = "SIGTERM"
 kill_timeout = "20s"
+swap_size_mb = 512
 
 [build]
   dockerfile = "Dockerfile"
@@ -14,7 +15,8 @@ kill_timeout = "20s"
   POKER_LOG_JSON = "true"
   POKER_RUN_MIGRATIONS = "true"
   POKER_SHUTDOWN_GRACE_SECS = "15"
-  POKER_RATE_LIMIT_RPM = "300"
+  POKER_RATE_LIMIT_RPM = "600"
+  POKER_PG_MAX_CONNECTIONS = "12"
 
 [http_service]
   internal_port = 8443
@@ -26,8 +28,8 @@ kill_timeout = "20s"
 
   [http_service.concurrency]
     type = "connections"
-    hard_limit = 2000
-    soft_limit = 1500
+    hard_limit = 3500
+    soft_limit = 2500
 
   [[http_service.checks]]
     grace_period = "15s"

@@ -2,17 +2,21 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_nats::jetstream::context::Publish;
 use async_nats::jetstream::kv;
-use async_nats::jetstream::stream::{Config as StreamConfig, RetentionPolicy, StorageType};
+use async_nats::jetstream::message::StreamMessage;
+use async_nats::jetstream::stream::{
+    Config as StreamConfig, DirectGetErrorKind, RetentionPolicy, StorageType,
+};
 use async_nats::jetstream::Context as JetStreamContext;
 use poker_core::TableId;
 use poker_wal::{
     decode_wal_frames, encode_wal_frame, BoxFuture, KeyId, KmsKeyProvider, RecoveryBundle,
     WalEntry, WalError, WalSnapshotRecord, WalStore,
 };
+use tokio::sync::OnceCell;
 
 /// Configuration for [`NatsWalStore`].
 #[derive(Clone, Debug)]
@@ -25,6 +29,12 @@ pub struct NatsWalConfig {
     pub subject_prefix: String,
     /// Number of JetStream replicas (`1` for single-node local dev, `3` for prod cluster).
     pub replicas: usize,
+    /// Maximum total stream size in bytes before oldest messages are evicted (`64 MiB` default).
+    pub max_bytes: i64,
+    /// Maximum WAL entries retained per table subject (`2000` default).
+    pub max_messages_per_subject: i64,
+    /// Maximum age of WAL entries in the stream (`7 days` default).
+    pub max_age: Duration,
 }
 
 impl Default for NatsWalConfig {
@@ -34,6 +44,9 @@ impl Default for NatsWalConfig {
             snapshot_bucket: "poker_snapshots".to_owned(),
             subject_prefix: "poker.wal".to_owned(),
             replicas: 1,
+            max_bytes: 64 * 1024 * 1024,
+            max_messages_per_subject: 2_000,
+            max_age: Duration::from_secs(7 * 24 * 3600),
         }
     }
 }
@@ -47,6 +60,8 @@ pub struct NatsWalStore {
     /// so `Nats-Expected-Last-Subject-Sequence` uses the true stream sequence instead of
     /// per-table `wal_seq`.
     last_stream_seq: Arc<Mutex<HashMap<TableId, u64>>>,
+    /// Cached JetStream Key-Value snapshot store handle to avoid a lookup RPC per snapshot.
+    kv: Arc<OnceCell<kv::Store>>,
 }
 
 impl NatsWalStore {
@@ -60,6 +75,7 @@ impl NatsWalStore {
             js,
             cfg,
             last_stream_seq: Arc::new(Mutex::new(HashMap::new())),
+            kv: Arc::new(OnceCell::new()),
         };
         store.ensure_topology().await?;
         Ok(store)
@@ -71,25 +87,50 @@ impl NatsWalStore {
             js,
             cfg,
             last_stream_seq: Arc::new(Mutex::new(HashMap::new())),
+            kv: Arc::new(OnceCell::new()),
         }
     }
 
-    /// Ensure the JetStream stream and KV snapshot bucket exist.
-    pub async fn ensure_topology(&self) -> Result<(), WalError> {
-        let subject_wildcard = format!("{}.*", self.cfg.subject_prefix);
-        self.js
-            .get_or_create_stream(StreamConfig {
-                name: self.cfg.stream_name.clone(),
-                subjects: vec![subject_wildcard],
-                retention: RetentionPolicy::Limits,
-                storage: StorageType::File,
-                num_replicas: self.cfg.replicas,
-                ..Default::default()
+    async fn snapshot_kv(&self) -> Result<&kv::Store, WalError> {
+        self.kv
+            .get_or_try_init(|| async {
+                self.js
+                    .get_key_value(&self.cfg.snapshot_bucket)
+                    .await
+                    .map_err(|e| WalError::CorruptedPayload(format!("jetstream get kv: {e}")))
             })
             .await
-            .map_err(|e| WalError::CorruptedPayload(format!("jetstream create stream: {e}")))?;
+    }
 
+    /// Ensure the JetStream stream and KV snapshot bucket exist with bounded limits and direct gets.
+    pub async fn ensure_topology(&self) -> Result<(), WalError> {
+        let subject_wildcard = format!("{}.*", self.cfg.subject_prefix);
+        let stream_cfg = StreamConfig {
+            name: self.cfg.stream_name.clone(),
+            subjects: vec![subject_wildcard],
+            retention: RetentionPolicy::Limits,
+            storage: StorageType::File,
+            num_replicas: self.cfg.replicas,
+            allow_direct: true,
+            max_bytes: self.cfg.max_bytes,
+            max_messages_per_subject: self.cfg.max_messages_per_subject,
+            max_age: self.cfg.max_age,
+            ..Default::default()
+        };
         self.js
+            .get_or_create_stream(stream_cfg.clone())
+            .await
+            .map_err(|e| WalError::CorruptedPayload(format!("jetstream create stream: {e}")))?;
+        if let Err(e) = self.js.update_stream(stream_cfg).await {
+            tracing::warn!(
+                stream = %self.cfg.stream_name,
+                error = %e,
+                "failed to update existing JetStream WAL stream config"
+            );
+        }
+
+        let kv_store = self
+            .js
             .create_key_value(kv::Config {
                 bucket: self.cfg.snapshot_bucket.clone(),
                 history: 2,
@@ -99,6 +140,7 @@ impl NatsWalStore {
             })
             .await
             .map_err(|e| WalError::CorruptedPayload(format!("jetstream create kv: {e}")))?;
+        let _ = self.kv.set(kv_store);
 
         Ok(())
     }
@@ -148,11 +190,7 @@ impl WalStore for NatsWalStore {
     ) -> BoxFuture<'_, Result<(), WalError>> {
         let data = snapshot.to_vec();
         Box::pin(async move {
-            let kv = self
-                .js
-                .get_key_value(&self.cfg.snapshot_bucket)
-                .await
-                .map_err(|e| WalError::CorruptedPayload(format!("jetstream get kv: {e}")))?;
+            let kv = self.snapshot_kv().await?;
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -165,6 +203,13 @@ impl WalStore for NatsWalStore {
             kv.put(Self::snapshot_key(table_id), blob.into())
                 .await
                 .map_err(|e| WalError::CorruptedPayload(format!("jetstream kv put: {e}")))?;
+
+            // Reclaim superseded WAL messages for this table while keeping the latest 1 message
+            // so `expected_last_subject_sequence` continues to match on future appends.
+            if let Ok(stream) = self.js.get_stream(&self.cfg.stream_name).await {
+                let subject = self.table_subject(table_id);
+                let _ = stream.purge().filter(subject).keep(1).await;
+            }
             Ok(())
         })
     }
@@ -174,11 +219,7 @@ impl WalStore for NatsWalStore {
         table_id: TableId,
     ) -> BoxFuture<'_, Result<RecoveryBundle, WalError>> {
         Box::pin(async move {
-            let kv = self
-                .js
-                .get_key_value(&self.cfg.snapshot_bucket)
-                .await
-                .map_err(|e| WalError::CorruptedPayload(format!("jetstream get kv: {e}")))?;
+            let kv = self.snapshot_kv().await?;
 
             let snapshot = match kv
                 .get(Self::snapshot_key(table_id))
@@ -199,36 +240,49 @@ impl WalStore for NatsWalStore {
                 _ => None,
             };
 
-            let mut stream = self
+            let stream = self
                 .js
                 .get_stream(&self.cfg.stream_name)
                 .await
                 .map_err(|e| WalError::CorruptedPayload(format!("jetstream get stream: {e}")))?;
 
             let subject = self.table_subject(table_id);
-            let info = stream
-                .info()
-                .await
-                .map_err(|e| WalError::CorruptedPayload(format!("jetstream stream info: {e}")))?;
-            let last_seq = info.state.last_sequence;
             let mut entries = Vec::new();
             let mut last_ts = snapshot.as_ref().map_or(0, |s| s.timestamp_ms);
+            let mut next_seq: u64 = 1;
+            let mut max_stream_seq: Option<u64> = None;
 
-            if last_seq > 0 {
-                let mut stream_seq = info.state.first_sequence.max(1);
-                while stream_seq <= last_seq {
-                    if let Ok(raw_msg) = stream.get_raw_message(stream_seq).await {
-                        if raw_msg.subject.as_str() == subject {
-                            let decoded = decode_wal_frames(&raw_msg.payload, false)?;
-                            for e in decoded {
-                                last_ts = last_ts.max(e.timestamp_ms);
-                                if snapshot.as_ref().is_none_or(|s| e.wal_seq > s.wal_seq) {
-                                    entries.push(e);
-                                }
+            loop {
+                match stream
+                    .direct_get_next_for_subject(&subject, Some(next_seq))
+                    .await
+                {
+                    Ok(raw) => {
+                        let stream_msg = StreamMessage::try_from(raw.message).map_err(|e| {
+                            WalError::CorruptedPayload(format!("jetstream stream msg decode: {e}"))
+                        })?;
+                        max_stream_seq = Some(stream_msg.sequence);
+                        next_seq = stream_msg.sequence.saturating_add(1);
+                        let decoded = decode_wal_frames(&stream_msg.payload, false)?;
+                        for e in decoded {
+                            last_ts = last_ts.max(e.timestamp_ms);
+                            if snapshot.as_ref().is_none_or(|s| e.wal_seq > s.wal_seq) {
+                                entries.push(e);
                             }
                         }
                     }
-                    stream_seq += 1;
+                    Err(err) if err.kind() == DirectGetErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(WalError::CorruptedPayload(format!(
+                            "jetstream direct get: {err}"
+                        )));
+                    }
+                }
+            }
+
+            if let Some(seq) = max_stream_seq {
+                if let Ok(mut g) = self.last_stream_seq.lock() {
+                    g.insert(table_id, seq);
                 }
             }
 
@@ -248,33 +302,41 @@ impl WalStore for NatsWalStore {
         up_to_seq: u64,
     ) -> BoxFuture<'_, Result<usize, WalError>> {
         Box::pin(async move {
-            let mut stream = self
+            let stream = self
                 .js
                 .get_stream(&self.cfg.stream_name)
                 .await
                 .map_err(|e| WalError::CorruptedPayload(format!("jetstream get stream: {e}")))?;
             let subject = self.table_subject(table_id);
-            let info = stream
-                .info()
-                .await
-                .map_err(|e| WalError::CorruptedPayload(format!("jetstream stream info: {e}")))?;
 
             let mut deleted = 0usize;
-            let mut stream_seq = info.state.first_sequence.max(1);
-            let last_seq = info.state.last_sequence;
-            while stream_seq <= last_seq {
-                if let Ok(raw_msg) = stream.get_raw_message(stream_seq).await {
-                    if raw_msg.subject.as_str() == subject {
-                        if let Ok(decoded) = decode_wal_frames(&raw_msg.payload, false) {
+            let mut next_seq: u64 = 1;
+            loop {
+                match stream
+                    .direct_get_next_for_subject(&subject, Some(next_seq))
+                    .await
+                {
+                    Ok(raw) => {
+                        let stream_msg = StreamMessage::try_from(raw.message).map_err(|e| {
+                            WalError::CorruptedPayload(format!("jetstream stream msg decode: {e}"))
+                        })?;
+                        let seq = stream_msg.sequence;
+                        next_seq = seq.saturating_add(1);
+                        if let Ok(decoded) = decode_wal_frames(&stream_msg.payload, false) {
                             if decoded.iter().all(|e| e.wal_seq <= up_to_seq)
-                                && stream.delete_message(stream_seq).await.is_ok()
+                                && stream.delete_message(seq).await.is_ok()
                             {
                                 deleted += 1;
                             }
                         }
                     }
+                    Err(err) if err.kind() == DirectGetErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(WalError::CorruptedPayload(format!(
+                            "jetstream scrub direct get: {err}"
+                        )));
+                    }
                 }
-                stream_seq += 1;
             }
             Ok(deleted)
         })

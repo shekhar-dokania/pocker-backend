@@ -38,35 +38,41 @@ impl WalStore for PgWalStore {
             let ts = entry.timestamp_ms as i64;
             let frame = encode_wal_frame(&entry);
 
-            let last_seq: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(wal_seq), 0) FROM wal_entries WHERE table_id = $1",
-            )
-            .bind(tid)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| WalError::CorruptedPayload(format!("pg wal max seq: {e}")))?;
-
-            let expected = (last_seq as u64).saturating_add(1);
-            if entry.wal_seq != expected {
-                return Err(WalError::NonContiguousSeq {
-                    expected,
-                    actual: entry.wal_seq,
-                });
-            }
-
-            sqlx::query(
-                "INSERT INTO wal_entries (table_id, wal_seq, timestamp_ms, frame_bytes)
-                 VALUES ($1, $2, $3, $4)",
+            let row = sqlx::query(
+                "WITH last AS (
+                     SELECT COALESCE(MAX(wal_seq), 0) AS max_seq
+                     FROM wal_entries
+                     WHERE table_id = $1
+                 ),
+                 ins AS (
+                     INSERT INTO wal_entries (table_id, wal_seq, timestamp_ms, frame_bytes)
+                     SELECT $1, $2, $3, $4
+                     FROM last
+                     WHERE $2 = last.max_seq + 1
+                     RETURNING wal_seq
+                 )
+                 SELECT
+                     (SELECT max_seq FROM last) AS max_seq,
+                     (SELECT wal_seq FROM ins) AS inserted_seq",
             )
             .bind(tid)
             .bind(seq)
             .bind(ts)
             .bind(frame)
-            .execute(&self.pool)
+            .fetch_one(&self.pool)
             .await
             .map_err(|e| WalError::CorruptedPayload(format!("pg wal append: {e}")))?;
 
-            Ok(entry.wal_seq)
+            let inserted: Option<i64> = row.try_get("inserted_seq").unwrap_or(None);
+            if inserted.is_some() {
+                Ok(entry.wal_seq)
+            } else {
+                let max_seq: i64 = row.try_get("max_seq").unwrap_or(0);
+                Err(WalError::NonContiguousSeq {
+                    expected: (max_seq.max(0) as u64).saturating_add(1),
+                    actual: entry.wal_seq,
+                })
+            }
         })
     }
 
@@ -79,12 +85,18 @@ impl WalStore for PgWalStore {
         let data = snapshot.to_vec();
         Box::pin(async move {
             sqlx::query(
-                "INSERT INTO wal_snapshots (table_id, wal_seq, snapshot_bytes, saved_at_ms)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (table_id) DO UPDATE
-                 SET wal_seq = EXCLUDED.wal_seq,
-                     snapshot_bytes = EXCLUDED.snapshot_bytes,
-                     saved_at_ms = EXCLUDED.saved_at_ms",
+                "WITH upserted AS (
+                     INSERT INTO wal_snapshots (table_id, wal_seq, snapshot_bytes, saved_at_ms)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (table_id) DO UPDATE
+                     SET wal_seq = EXCLUDED.wal_seq,
+                         snapshot_bytes = EXCLUDED.snapshot_bytes,
+                         saved_at_ms = EXCLUDED.saved_at_ms
+                     RETURNING table_id, wal_seq
+                 )
+                 DELETE FROM wal_entries
+                 WHERE table_id = (SELECT table_id FROM upserted)
+                   AND wal_seq < (SELECT wal_seq FROM upserted)",
             )
             .bind(table_id.0 as i64)
             .bind(wal_seq as i64)

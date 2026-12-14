@@ -42,7 +42,7 @@ use poker_infra::{
 use poker_ledger::{LedgerActor, LedgerRole};
 use poker_pg::{
     NotificationPreferences, PersistedTableRecord, PgAuthRepo, PgClubRepo, PgLedgerRepo,
-    PgTableRepo,
+    PgTableRepo, UserClubSummary,
 };
 use poker_proto::{ClientEnvelope, ClientPayload, ProtoMessage};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -608,6 +609,7 @@ pub fn build_router(
             rate_limit_middleware,
         ))
         .layer(cors)
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -4136,18 +4138,63 @@ async fn list_active_tables_handler(
     let claims = authenticate_bearer(&headers, &state).await?;
     let metas = state.handle.list_active_tables();
     let mut rows = Vec::with_capacity(metas.len());
-    let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
-    for m in metas {
-        if let Some(cid) = m.club_id {
-            if state
+
+    // Pre-fetch the caller's club memberships and gameplay eligibility once per request
+    // instead of querying Postgres per table (N+1).
+    let preloaded_clubs: Option<(bool, HashMap<u64, UserClubSummary>)> =
+        if let Some(pg_club) = &state.pg_club {
+            let eligible = state
                 .handle
                 .services()
-                .clubs
-                .verify_table_join_eligible(AuthClubId(cid.0), claims.sub)
+                .auth
+                .require_gameplay_eligible(claims.sub)
                 .await
-                .is_err()
-            {
-                continue;
+                .is_ok();
+            let clubs = pg_club
+                .list_user_clubs(claims.sub)
+                .await
+                .map_err(ApiError::from)?
+                .into_iter()
+                .filter(|c| c.status == "Active")
+                .map(|c| (c.club_id.0, c))
+                .collect();
+            Some((eligible, clubs))
+        } else {
+            None
+        };
+
+    let mut fallback_eligible_cache: HashMap<u64, bool> = HashMap::new();
+    let mut club_terminate_cache: HashMap<u64, bool> = HashMap::new();
+    let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
+
+    for m in metas {
+        let mut preloaded_summary: Option<&UserClubSummary> = None;
+        if let Some(cid) = m.club_id {
+            if let Some((eligible, clubs)) = &preloaded_clubs {
+                if !eligible {
+                    continue;
+                }
+                match clubs.get(&cid.0) {
+                    Some(summary) => preloaded_summary = Some(summary),
+                    None => continue,
+                }
+            } else {
+                let ok = if let Some(&cached) = fallback_eligible_cache.get(&cid.0) {
+                    cached
+                } else {
+                    let allowed = state
+                        .handle
+                        .services()
+                        .clubs
+                        .verify_table_join_eligible(AuthClubId(cid.0), claims.sub)
+                        .await
+                        .is_ok();
+                    fallback_eligible_cache.insert(cid.0, allowed);
+                    allowed
+                };
+                if !ok {
+                    continue;
+                }
             }
         }
         let ledger_snap = state
@@ -4176,8 +4223,38 @@ async fn list_active_tables_handler(
                     continue;
                 }
             }
-            let can_terminate = can_terminate_table(&state, &m, claims.sub).await;
-            let club_name = resolve_club_name(&state, m.club_id, &mut club_names).await;
+            let can_terminate = match (m.club_id, preloaded_summary) {
+                (Some(_), Some(summary)) => match summary.role.as_str() {
+                    "Owner" | "Admin" => true,
+                    "Member" => false,
+                    _ => {
+                        let cid = summary.club_id.0;
+                        if let Some(&cached) = club_terminate_cache.get(&cid) {
+                            cached
+                        } else {
+                            let allowed = can_terminate_table(&state, &m, claims.sub).await;
+                            club_terminate_cache.insert(cid, allowed);
+                            allowed
+                        }
+                    }
+                },
+                (Some(cid), None) => {
+                    if let Some(&cached) = club_terminate_cache.get(&cid.0) {
+                        cached
+                    } else {
+                        let allowed = can_terminate_table(&state, &m, claims.sub).await;
+                        club_terminate_cache.insert(cid.0, allowed);
+                        allowed
+                    }
+                }
+                (None, _) => can_terminate_table(&state, &m, claims.sub).await,
+            };
+            let club_name = if let Some(summary) = preloaded_summary {
+                let trimmed = summary.name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            } else {
+                resolve_club_name(&state, m.club_id, &mut club_names).await
+            };
             rows.push(serde_json::json!({
                 "table_id": m.table_id.0,
                 "room_code": m.room_code,

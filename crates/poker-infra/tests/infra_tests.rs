@@ -1057,3 +1057,12 @@ fn apple_notification_v2_and_google_pubsub_rtdn_webhook_verification() {
         assert!(matches!(bad_req, WebhookVerifyError::BadRequest(_)));
     });
 }
+
+#[test]
+fn nats_wal_config_defaults_enforce_bounded_free_tier_retention() {
+    let cfg = poker_infra::NatsWalConfig::default();
+    assert_eq!(cfg.stream_name, "POKER_WAL");
+    assert!(cfg.max_bytes > 0 && cfg.max_bytes <= 128 * 1024 * 1024);
+    assert!(cfg.max_messages_per_subject > 0 && cfg.max_messages_per_subject <= 5_000);
+    assert!(cfg.max_age >= std::time::Duration::from_secs(3600));
+}

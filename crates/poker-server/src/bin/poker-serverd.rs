@@ -10,8 +10,8 @@ use poker_auth::SocialAuthVerifierPort;
 use poker_billing::InMemoryBillingService;
 use poker_history::{InMemoryHistoryStore, RetentionPolicy};
 use poker_infra::{
-    ApnsFcmPushDispatcher, EnvMasterKeyProvider, JwksOidcVerifier, NatsClusterBus, NatsWalConfig,
-    NatsWalStore, ProductionReceiptVerifier, PushConfig, RedisLeaseCoordinator,
+    ApnsFcmPushDispatcher, EnvMasterKeyProvider, JwksOidcVerifier, NatsWalConfig, NatsWalStore,
+    ProductionReceiptVerifier, PushConfig, RedisLeaseCoordinator,
 };
 use poker_ledger::InMemoryClubLedger;
 use poker_pg::{
@@ -117,9 +117,6 @@ async fn build_production_services(
             let nats_wal = NatsWalStore::connect(nats_url, NatsWalConfig::default())
                 .await
                 .map_err(|e| format!("NATS JetStream WAL connect failed: {e:?}"))?;
-            let _bus = NatsClusterBus::connect(nats_url, "poker.cluster.events")
-                .await
-                .map_err(|e| format!("NATS Core cluster bus failed: {e}"))?;
             Some(Arc::new(nats_wal))
         }
         None => None,
@@ -142,7 +139,7 @@ async fn build_production_services(
         Arc::new(JwksOidcVerifier::new(config.oidc_verifier_config()));
 
     if let Some(db_url) = &config.database_url {
-        let pg_cfg = PgPoolConfig::new(db_url);
+        let pg_cfg = PgPoolConfig::from_env_with_url(db_url);
         let pool = connect_and_migrate(&pg_cfg)
             .await
             .map_err(|e| format!("PostgreSQL connect/migrate failed: {e}"))?;
@@ -162,6 +159,20 @@ async fn build_production_services(
         let pg_ledger = Arc::new(PgLedgerRepo::new(pool.clone()));
         let pg_billing = Arc::new(PgBillingRepo::new(pool.clone(), Arc::clone(&verifier) as _));
         let pg_history = Arc::new(PgHistoryRepo::new(pool.clone(), RetentionPolicy::default()));
+        let retention_repo = Arc::clone(&pg_history);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(21_600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Ok(deleted) = retention_repo.run_retention_cleanup(now_ms()).await {
+                    if deleted > 0 {
+                        tracing::info!(deleted, "ran periodic hand history retention cleanup");
+                    }
+                }
+            }
+        });
         let pg_notifications = Arc::new(PgNotificationRepo::new(pool.clone()));
         let push_dispatcher = Arc::new(ApnsFcmPushDispatcher::new(PushConfig::from_env()));
         let notification_hub = Arc::new(NotificationHub::new(

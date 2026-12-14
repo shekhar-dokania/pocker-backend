@@ -1082,3 +1082,122 @@ fn beta_purchase_disabled_returns_403_and_dev_login_enables_promo_creation() {
 
     handle.shutdown();
 }
+
+#[test]
+fn active_tables_supports_gzip_compression_and_async_actor_oneshot_commands() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let _ = block_on(auth.request_phone_otp("+14155550942", "127.0.0.1")).unwrap();
+    let code = sms.last_otp_for("+14155550942").unwrap();
+    let sess = auth.verify_phone_otp("+14155550942", &code, None).unwrap();
+    auth.confirm_age_18_plus(sess.account.user_id).unwrap();
+    let tok = auth
+        .refresh_session(&sess.tokens.refresh_token)
+        .unwrap()
+        .access_token;
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        clubs as Arc<dyn ClubPort>,
+        ledger,
+        billing as Arc<dyn BillingPort>,
+        wal as Arc<dyn WalStore>,
+        history,
+    );
+
+    let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
+    cfg.allow_dev_login = true;
+    let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
+    let addr = handle.local_addr();
+
+    // Seed credits via dev promo and launch a standalone table.
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/promo-codes",
+        Some(&tok),
+        Some(r#"{"code":"OPTGZIP","amount_centi_credits":2000}"#),
+    );
+    assert_eq!(st, 201, "body={}", String::from_utf8_lossy(&body));
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&tok),
+        Some(r#"{"code":"OPTGZIP"}"#),
+    );
+    assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+
+    let launch_payload = r#"{
+        "table_name": "Compressed Table",
+        "max_seats": 6,
+        "small_blind": 10,
+        "big_blind": 20,
+        "min_buyin": 200,
+        "max_buyin": 2000,
+        "action_clock_ms": 15000
+    }"#;
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&tok),
+        Some(launch_payload),
+    );
+    assert_eq!(st, 201, "body={}", String::from_utf8_lossy(&body));
+    let launched: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let tid = TableId(launched["table_id"].as_u64().unwrap());
+
+    // Exercise TableActorHandle::apply_command_async + project_view_async directly via oneshot channels.
+    let uid = poker_core::UserId(sess.account.user_id.0);
+    let events = block_on(handle.apply_table_command_async(
+        tid,
+        poker_core::EngineCommand::SeatPlayer {
+            player_id: uid,
+            display_name: "AsyncHero".to_owned(),
+            seat: 0,
+            buyin: 1_000,
+            now_ms: now_ms(),
+        },
+    ))
+    .unwrap();
+    assert!(!events.is_empty());
+    let view = block_on(handle.project_table_view_async(tid, Some(uid))).unwrap();
+    assert_eq!(view.seats[0].as_ref().unwrap().player_id, uid);
+
+    // Request GET /v1/tables/active with Accept-Encoding: gzip and confirm gzip response.
+    let (st, head, resp_body) = send_http_headers(
+        addr,
+        "GET",
+        "/v1/tables/active",
+        Some(&tok),
+        None,
+        &[("Accept-Encoding", "gzip")],
+    );
+    assert_eq!(st, 200);
+    let head_lower = head.to_ascii_lowercase();
+    assert!(
+        head_lower.contains("content-encoding: gzip"),
+        "expected gzip content-encoding header, got:\n{head}"
+    );
+    assert!(
+        resp_body.windows(2).any(|w| w == [0x1f, 0x8b]),
+        "expected gzip magic bytes in compressed payload"
+    );
+
+    handle.shutdown();
+}

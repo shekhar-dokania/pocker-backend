@@ -331,6 +331,15 @@ pub enum ActorInput {
         /// Synchronous reply channel.
         reply: mpsc::Sender<Result<Vec<EngineEvent>, String>>,
     },
+    /// Async programmatic `EngineCommand` applied directly to the table without blocking threads.
+    EngineCmdAsync {
+        /// Command to apply.
+        cmd: EngineCommand,
+        /// Timestamp in milliseconds for WAL entry.
+        timestamp_ms: u64,
+        /// Oneshot reply channel.
+        reply: oneshot::Sender<Result<Vec<EngineEvent>, String>>,
+    },
     /// Trigger a deterministic 15-minute billing tick for this table.
     TriggerBillingTick {
         /// Monotonic tick index (`0, 1, 2, ...`).
@@ -346,6 +355,13 @@ pub enum ActorInput {
         viewer: Option<UserId>,
         /// Reply channel.
         reply: mpsc::Sender<PlayerView>,
+    },
+    /// Async retrieval of a strictly redacted `PlayerView` without blocking threads.
+    ProjectViewAsync {
+        /// Viewer ID (`None` for spectator).
+        viewer: Option<UserId>,
+        /// Oneshot reply channel.
+        reply: oneshot::Sender<PlayerView>,
     },
     /// Retrieve current `server_seq` and `wal_seq` diagnostics.
     Diagnostics {
@@ -476,10 +492,16 @@ impl TableActorHandle {
         cmd: EngineCommand,
         timestamp_ms: u64,
     ) -> Result<Vec<EngineEvent>, String> {
-        let handle = self.clone();
-        tokio::task::spawn_blocking(move || handle.apply_command(cmd, timestamp_ms))
-            .await
-            .map_err(|e| format!("apply_command task join error: {e}"))?
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::EngineCmdAsync {
+                cmd,
+                timestamp_ms,
+                reply,
+            })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped reply".to_owned())?
     }
 
     /// Run the pre-deal multi-party commit-reveal seed ceremony and apply `StartHand`.
@@ -519,10 +541,12 @@ impl TableActorHandle {
 
     /// Async version of [`TableActorHandle::project_view`] for Tokio request handlers.
     pub async fn project_view_async(&self, viewer: Option<UserId>) -> Result<PlayerView, String> {
-        let handle = self.clone();
-        tokio::task::spawn_blocking(move || handle.project_view(viewer))
-            .await
-            .map_err(|e| format!("project_view join error: {e}"))?
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::ProjectViewAsync { viewer, reply })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped reply".to_owned())
     }
 
     /// Trigger a 15-minute billing tick on this table.
@@ -726,14 +750,22 @@ fn spawn_actor_loop(
         let mut actor =
             TableActor::new(wal_session, meta_clone, node_id, ports, initial_server_seq);
         let mut last_lease_renew_ms = now_ms();
-        let start = tokio::time::Instant::now() + Duration::from_millis(50);
-        let mut interval = tokio::time::interval_at(start, Duration::from_millis(50));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_wake_was_timer = false;
 
         loop {
+            let loop_now_ms = now_ms();
+            let wake_at_ms = actor.next_timer_wake_ms(loop_now_ms, last_lease_renew_ms);
+            let mut wait_ms = wake_at_ms.saturating_sub(loop_now_ms).min(3_000);
+            if last_wake_was_timer && wait_ms < 15 {
+                wait_ms = 15;
+            }
+            let timer = tokio::time::sleep(Duration::from_millis(wait_ms));
+            tokio::pin!(timer);
+
             tokio::select! {
                 biased;
                 maybe_msg = rx.recv() => {
+                    last_wake_was_timer = false;
                     match maybe_msg {
                         Some(ActorInput::CrashImmediately) => {
                             alive_clone.store(false, Ordering::SeqCst);
@@ -784,7 +816,8 @@ fn spawn_actor_loop(
                         }
                     }
                 }
-                _ = interval.tick() => {
+                _ = &mut timer => {
+                    last_wake_was_timer = true;
                     let cur_ms = now_ms();
                     actor.on_timer_tick(cur_ms).await;
                     if actor.should_finalize_termination(cur_ms) {
@@ -1766,6 +1799,20 @@ impl TableActor {
         }
     }
 
+    async fn apply_engine_cmd_checked(
+        &mut self,
+        cmd: EngineCommand,
+        timestamp_ms: u64,
+    ) -> Result<Vec<EngineEvent>, String> {
+        if self.pending_terminate && matches!(cmd, EngineCommand::StartHand { .. }) {
+            return Err("table is closing after the current hand finishes".to_owned());
+        }
+        if self.pending_runout.is_some() && matches!(cmd, EngineCommand::StartHand { .. }) {
+            return Err("all-in runout in progress".to_owned());
+        }
+        self.apply_and_broadcast(cmd, timestamp_ms).await
+    }
+
     async fn handle_message(&mut self, msg: ActorInput) {
         match msg {
             ActorInput::ClientJoin {
@@ -1795,17 +1842,15 @@ impl TableActor {
                 timestamp_ms,
                 reply,
             } => {
-                if self.pending_terminate && matches!(cmd, EngineCommand::StartHand { .. }) {
-                    let _ = reply.send(Err(
-                        "table is closing after the current hand finishes".to_owned()
-                    ));
-                    return;
-                }
-                if self.pending_runout.is_some() && matches!(cmd, EngineCommand::StartHand { .. }) {
-                    let _ = reply.send(Err("all-in runout in progress".to_owned()));
-                    return;
-                }
-                let res = self.apply_and_broadcast(cmd, timestamp_ms).await;
+                let res = self.apply_engine_cmd_checked(cmd, timestamp_ms).await;
+                let _ = reply.send(res);
+            }
+            ActorInput::EngineCmdAsync {
+                cmd,
+                timestamp_ms,
+                reply,
+            } => {
+                let res = self.apply_engine_cmd_checked(cmd, timestamp_ms).await;
                 let _ = reply.send(res);
             }
             ActorInput::TriggerBillingTick {
@@ -1817,6 +1862,9 @@ impl TableActor {
                 let _ = reply.send(res);
             }
             ActorInput::ProjectView { viewer, reply } => {
+                let _ = reply.send(project_view(self.wal.state(), viewer));
+            }
+            ActorInput::ProjectViewAsync { viewer, reply } => {
                 let _ = reply.send(project_view(self.wal.state(), viewer));
             }
             ActorInput::Diagnostics { reply } => {
@@ -4272,6 +4320,57 @@ impl TableActor {
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
     }
 
+    fn next_timer_wake_ms(&self, cur_ms: u64, last_lease_renew_ms: u64) -> u64 {
+        let mut wake_at = last_lease_renew_ms.saturating_add(3_000);
+        if let Some(runout) = &self.pending_runout {
+            wake_at = wake_at.min(runout.next_step_at_ms);
+        }
+        if let Some(ceremony) = &self.pending_seed_ceremony {
+            wake_at = wake_at.min(ceremony.deadline_ms);
+        }
+        if self.pending_runout.is_none() {
+            if let Some(dl) = self.wal.state().next_tick_deadline_ms() {
+                wake_at = wake_at.min(dl);
+            }
+        }
+        if let Some(dl) = self.auto_deal_deadline_ms {
+            wake_at = wake_at.min(dl);
+        }
+        if let Some(dl) = self.post_hand_cleanup_deadline_ms {
+            wake_at = wake_at.min(dl);
+        }
+        let state = self.wal.state();
+        if self.pending_runout.is_none()
+            && self.pending_seed_ceremony.is_none()
+            && state.hand.is_none()
+            && !state.paused
+            && !self.pending_terminate
+        {
+            let need_auto_deal = state.hand_counter > 0
+                && self.auto_deal_deadline_ms.is_none()
+                && self.eligible_non_leaving_count() >= 2;
+            let need_cleanup = (state.phase == TablePhase::BetweenHands
+                || state.last_hand.is_some())
+                && self.post_hand_cleanup_deadline_ms.is_none();
+            if need_auto_deal || need_cleanup {
+                wake_at = wake_at.min(cur_ms.saturating_add(50));
+            }
+        }
+        if self.pending_terminate {
+            if let Some(dl) = self.terminate_deadline_ms {
+                wake_at = wake_at.min(dl);
+            }
+        }
+        if self.pending_runout.is_none()
+            && !state.paused
+            && !self.pending_terminate
+            && (state.seats.iter().any(Option::is_some) || state.hand_counter > 0)
+        {
+            wake_at = wake_at.min(self.last_human_activity_ms.saturating_add(self.inactivity_pause_ms));
+        }
+        wake_at
+    }
+
     async fn on_timer_tick(&mut self, cur_ms: u64) {
         // Advance any staged all-in runout ("sweat mode") before touching auto-deal or idle checks.
         if self.pending_runout.is_some() {
@@ -4279,17 +4378,14 @@ impl TableActor {
         }
         self.maybe_advance_seed_ceremony(cur_ms).await;
 
-        // Drive core FSM timers when a hand or waitlist offer is active.
-        let needs_fsm_tick = !self.wal.state().paused
-            && self.pending_runout.is_none()
-            && (self.wal.state().hand.is_some()
-                || self
-                    .wal
-                    .state()
-                    .waitlist
-                    .iter()
-                    .any(|w| w.claim_deadline_ms.is_some()));
-        if needs_fsm_tick {
+        // Drive core FSM timers only when a scheduled Tick deadline is reached.
+        if self.pending_runout.is_none()
+            && self
+                .wal
+                .state()
+                .next_tick_deadline_ms()
+                .is_some_and(|dl| cur_ms >= dl)
+        {
             let _ = self
                 .apply_and_broadcast(EngineCommand::Tick { now_ms: cur_ms }, cur_ms)
                 .await;

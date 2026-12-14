@@ -302,6 +302,35 @@ impl TableState {
         self.last_hand.as_ref().map(|ctx| &ctx.record)
     }
 
+    /// Earliest timestamp (`ms`) at which `EngineCommand::Tick` can mutate state, or `None` if no timer is armed.
+    #[must_use]
+    pub fn next_tick_deadline_ms(&self) -> Option<u64> {
+        let mut earliest = self
+            .waitlist
+            .iter()
+            .filter_map(|w| w.claim_deadline_ms)
+            .min();
+
+        if !self.paused {
+            let hand_dl = match self.phase {
+                TablePhase::AwaitingRitConsent => self
+                    .hand
+                    .as_ref()
+                    .and_then(|h| h.rit_offer.as_ref())
+                    .map(|r| r.deadline_ms),
+                TablePhase::Betting => self.hand.as_ref().and_then(|h| {
+                    h.acting_seat?;
+                    h.timers.grace_deadline_ms.or(h.timers.action_deadline_ms)
+                }),
+                _ => None,
+            };
+            if let Some(dl) = hand_dl {
+                earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+            }
+        }
+        earliest
+    }
+
     /// Return the canonical `v1` runout preimage for the currently active hand, if any.
     pub fn active_fairness_preimage(&self) -> Option<String> {
         self.hand.as_ref().map(HandState::fairness_preimage)
