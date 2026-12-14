@@ -1127,6 +1127,25 @@ impl ServerHandle {
         }
     }
 
+    /// Stand `user_id` up from every active table on this node (used on account deletion).
+    pub async fn kick_user_from_all_tables(&self, user_id: UserId) {
+        let actors: Vec<TableActorHandle> = {
+            let guard = self.registry.read().expect("registry rwlock poisoned");
+            guard.tables.values().cloned().collect()
+        };
+        for actor in actors {
+            let _ = actor
+                .apply_command_async(
+                    EngineCommand::StandUp {
+                        player_id: user_id,
+                        now_ms: now_ms(),
+                    },
+                    now_ms(),
+                )
+                .await;
+        }
+    }
+
     /// Fetch a strictly redacted [`PlayerView`] from the table actor.
     pub fn project_table_view(
         &self,

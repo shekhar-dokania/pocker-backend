@@ -2512,6 +2512,13 @@ async fn delete_my_account_handler(
         0
     };
 
+    // Immediately stand the user up (or defer stand-up at end of current hand) from all active tables
+    // so a deleted account is never dealt another hand.
+    state
+        .handle
+        .kick_user_from_all_tables(UserId(claims.sub.0))
+        .await;
+
     if let Ok(mut map) = state.handle.services().avatars.write() {
         map.remove(&UserId(claims.sub.0));
     }
