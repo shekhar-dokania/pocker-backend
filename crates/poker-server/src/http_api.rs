@@ -452,6 +452,7 @@ pub fn build_router(
     Router::new()
         .route("/", get(public_home_page_handler))
         .route("/privacy", get(public_privacy_policy_handler))
+        .route("/terms", get(public_terms_handler))
         .route("/data-deletion", get(public_data_deletion_handler))
         .route("/healthz", get(healthz_handler))
         .route("/health", get(healthz_handler))
@@ -831,6 +832,7 @@ async fn public_home_page_handler() -> Html<&'static str> {
     <p>Club Poker is a private social home-game poker platform for friends and private clubs on Android and iOS.</p>
     <p>Players can create private clubs, host No-Limit Hold'em and Pot-Limit Omaha tables with play-chip ledgers, and sign in securely with Google, Apple, or Facebook.</p>
     <nav>
+      <a href="/terms">Terms of Service</a>
       <a href="/privacy">Privacy Policy</a>
       <a href="/data-deletion">Data Deletion Instructions</a>
     </nav>
@@ -838,6 +840,51 @@ async fn public_home_page_handler() -> Html<&'static str> {
 </body>
 </html>"#,
     )
+}
+
+fn support_email() -> String {
+    std::env::var("POKER_SUPPORT_EMAIL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "shekhar.pesit@gmail.com".to_owned())
+}
+
+async fn public_terms_handler() -> Html<String> {
+    let email = support_email();
+    Html(format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Club Poker — Terms of Service &amp; Community Guidelines</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }}
+    main {{ max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }}
+    h1, h2 {{ color: #e2be76; }}
+    a {{ color: #e2be76; }}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Club Poker Terms of Service &amp; Community Guidelines</h1>
+    <p><strong>Effective Date:</strong> December 2026</p>
+    <h2>1. Adult Social Home Games Only (18+)</h2>
+    <p>You must be at least 18 years old to use Club Poker. Club Poker is intended strictly for entertainment and private social home games among friends.</p>
+    <h2>2. Virtual Play Chips — Zero Cash Value</h2>
+    <p>All chips, stacks, and club ledger balances in Club Poker are virtual play chips with zero real-world monetary value. Chips cannot be cashed out, redeemed, or transferred for money or prizes. Club Poker does not offer real-money gambling.</p>
+    <h2>3. Optional Hosting Credits (In-App Purchases)</h2>
+    <p>Optional Hosting Credit packs are consumable digital utility credits used solely to host private tables. Hosting Credits have no cash value and are non-transferable. Purchases are processed by Apple App Store or Google Play under their respective billing and refund terms.</p>
+    <h2>4. Zero Tolerance for Objectionable Content &amp; Abusive Behavior</h2>
+    <p>Club Poker maintains a strict zero-tolerance policy for harassment, hate speech, profanity, spam, impersonation, collusion, or other objectionable content in player names, club names, table names, or table chat. Players may report abusive messages or block abusive users directly in the table chat drawer. We review abuse reports and may immediately suspend or terminate violating accounts without notice.</p>
+    <h2>5. Account Deletion</h2>
+    <p>You may permanently delete your account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. Contact: <a href="mailto:{email}">{email}</a>.</p>
+    <p><a href="/privacy">Privacy Policy</a> &middot; <a href="/data-deletion">Data Deletion</a> &middot; <a href="/">Back to Club Poker</a></p>
+  </main>
+</body>
+</html>"#
+    ))
 }
 
 async fn public_privacy_policy_handler() -> Html<&'static str> {
@@ -867,15 +914,16 @@ async fn public_privacy_policy_handler() -> Html<&'static str> {
     <p>We do not sell your personal information or share it with third-party advertisers. Your display name and selected preset avatar are visible only to members of private clubs or tables you join.</p>
     <h2>4. Data Retention &amp; Deletion</h2>
     <p>You may permanently delete your Club Poker account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. When you delete your account, your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are permanently deleted and your account is deactivated. Only your display name may remain visible on historical private club settlement ledgers and hand histories for club record integrity.</p>
-    <p><a href="/">Back to Club Poker</a></p>
+    <p><a href="/terms">Terms of Service</a> &middot; <a href="/">Back to Club Poker</a></p>
   </main>
 </body>
 </html>"#,
     )
 }
 
-async fn public_data_deletion_handler() -> Html<&'static str> {
-    Html(
+async fn public_data_deletion_handler() -> Html<String> {
+    let email = support_email();
+    Html(format!(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -883,10 +931,10 @@ async fn public_data_deletion_handler() -> Html<&'static str> {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Club Poker — Data Deletion Instructions</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }
-    main { max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }
-    h1, h2 { color: #e2be76; }
-    a { color: #e2be76; }
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }}
+    main {{ max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }}
+    h1, h2 {{ color: #e2be76; }}
+    a {{ color: #e2be76; }}
   </style>
 </head>
 <body>
@@ -897,15 +945,15 @@ async fn public_data_deletion_handler() -> Html<&'static str> {
     <h2>Option 2: Request Deletion by Email</h2>
     <p>To request permanent deletion of your Club Poker account and all linked Google, Apple, or Facebook authentication bindings via email:</p>
     <ol>
-      <li>Send an email to <a href="mailto:shekhar.pesit@gmail.com">shekhar.pesit@gmail.com</a> with the subject <strong>"Delete Club Poker Account"</strong> from the email address linked to your account.</li>
+      <li>Send an email to <a href="mailto:{email}">{email}</a> with the subject <strong>"Delete Club Poker Account"</strong> from the email address linked to your account.</li>
       <li>Include your Club Poker display name and the sign-in provider(s) used (Google, Facebook, or Apple).</li>
       <li>Your account, authentication tokens, and personal profile data will be deleted within 7 days, and you will receive email confirmation.</li>
     </ol>
-    <p><a href="/privacy">Privacy Policy</a> &middot; <a href="/">Back to Club Poker</a></p>
+    <p><a href="/terms">Terms of Service</a> &middot; <a href="/privacy">Privacy Policy</a> &middot; <a href="/">Back to Club Poker</a></p>
   </main>
 </body>
-</html>"#,
-    )
+</html>"#
+    ))
 }
 
 async fn healthz_handler(State(state): State<ApiState>) -> impl IntoResponse {
@@ -2988,6 +3036,15 @@ async fn join_club_handler(
             "PostgreSQL club repository not configured",
         )
     })?;
+    if let Some(nick) = body.nickname.as_deref() {
+        if state.handle.services().moderation.contains_profanity(nick) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "moderation_rejected",
+                "Club nickname contains disallowed words.",
+            ));
+        }
+    }
     let summary = pg_club
         .join_club(
             AuthClubId(club_id),
@@ -3068,6 +3125,15 @@ async fn join_club_by_code_handler(
             "PostgreSQL club repository not configured",
         )
     })?;
+    if let Some(nick) = body.nickname.as_deref() {
+        if state.handle.services().moderation.contains_profanity(nick) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "moderation_rejected",
+                "Club nickname contains disallowed words.",
+            ));
+        }
+    }
     let summary = pg_club
         .request_join_by_code(
             &body.code,
