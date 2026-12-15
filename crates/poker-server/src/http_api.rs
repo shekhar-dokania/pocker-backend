@@ -876,7 +876,7 @@ async fn public_terms_handler() -> Html<String> {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Club Poker — Terms of Service &amp; Community Guidelines</title>
+  <title>Ace Kicker — Terms of Service &amp; Community Guidelines</title>
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }}
     main {{ max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }}
@@ -886,19 +886,19 @@ async fn public_terms_handler() -> Html<String> {
 </head>
 <body>
   <main>
-    <h1>Club Poker Terms of Service &amp; Community Guidelines</h1>
+    <h1>Ace Kicker Terms of Service &amp; Community Guidelines</h1>
     <p><strong>Effective Date:</strong> December 2026</p>
     <h2>1. Adult Social Home Games Only (18+)</h2>
-    <p>You must be at least 18 years old to use Club Poker. Club Poker is intended strictly for entertainment and private social home games among friends.</p>
+    <p>You must be at least 18 years old to use Ace Kicker. Ace Kicker is intended strictly for entertainment and private social home games among friends.</p>
     <h2>2. Virtual Play Chips — Zero Cash Value</h2>
-    <p>All chips, stacks, and club ledger balances in Club Poker are virtual play chips with zero real-world monetary value. Chips cannot be cashed out, redeemed, or transferred for money or prizes. Club Poker does not offer real-money gambling.</p>
+    <p>All chips, stacks, and club ledger balances in Ace Kicker are virtual play chips with zero real-world monetary value. Chips cannot be cashed out, redeemed, or transferred for money or prizes. Ace Kicker does not offer real-money gambling.</p>
     <h2>3. Optional Hosting Credits (In-App Purchases)</h2>
     <p>Optional Hosting Credit packs are consumable digital utility credits used solely to host private tables. Hosting Credits have no cash value and are non-transferable. Purchases are processed by Apple App Store or Google Play under their respective billing and refund terms.</p>
     <h2>4. Zero Tolerance for Objectionable Content &amp; Abusive Behavior</h2>
-    <p>Club Poker maintains a strict zero-tolerance policy for harassment, hate speech, profanity, spam, impersonation, collusion, or other objectionable content in player names, club names, table names, or table chat. Players may report abusive messages or block abusive users directly in the table chat drawer. We review abuse reports and may immediately suspend or terminate violating accounts without notice.</p>
+    <p>Ace Kicker maintains a strict zero-tolerance policy for harassment, hate speech, profanity, spam, impersonation, collusion, or other objectionable content in player names, club names, table names, or table chat. Players may report abusive messages or block abusive users directly in the table chat drawer. We review abuse reports and may immediately suspend or terminate violating accounts without notice.</p>
     <h2>5. Account Deletion</h2>
     <p>You may permanently delete your account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. Contact: <a href="mailto:{email}">{email}</a>.</p>
-    <p><a href="/privacy">Privacy Policy</a> &middot; <a href="/data-deletion">Data Deletion</a> &middot; <a href="/">Back to Club Poker</a></p>
+    <p><a href="/privacy">Privacy Policy</a> &middot; <a href="/data-deletion">Data Deletion</a> &middot; <a href="/">Back to Ace Kicker</a></p>
   </main>
 </body>
 </html>"#
@@ -912,7 +912,7 @@ async fn public_privacy_policy_handler() -> Html<&'static str> {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Club Poker — Privacy Policy</title>
+  <title>Ace Kicker — Privacy Policy</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }
     main { max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }
@@ -922,17 +922,17 @@ async fn public_privacy_policy_handler() -> Html<&'static str> {
 </head>
 <body>
   <main>
-    <h1>Club Poker Privacy Policy</h1>
+    <h1>Ace Kicker Privacy Policy</h1>
     <p><strong>Effective Date:</strong> December 2026</p>
     <h2>1. Information We Collect</h2>
-    <p>When you sign in to Club Poker using Google, Apple, or Facebook, we receive your basic account identifier, display name, and email address (when granted) solely to create and link your Club Poker player account.</p>
+    <p>When you sign in to Ace Kicker using Google, Apple, or Facebook, we receive your basic account identifier, display name, and email address (when granted) solely to create and link your Ace Kicker player account.</p>
     <h2>2. How We Use Information</h2>
     <p>We use this information strictly to authenticate your sessions, identify you at private club tables, maintain private club ledgers and hand histories, and support account recovery.</p>
     <h2>3. Data Sharing</h2>
     <p>We do not sell your personal information or share it with third-party advertisers. Your display name and selected preset avatar are visible only to members of private clubs or tables you join.</p>
     <h2>4. Data Retention &amp; Deletion</h2>
-    <p>You may permanently delete your Club Poker account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. When you delete your account, your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are permanently deleted and your account is deactivated. Only your display name may remain visible on historical private club settlement ledgers and hand histories for club record integrity.</p>
-    <p><a href="/terms">Terms of Service</a> &middot; <a href="/">Back to Club Poker</a></p>
+    <p>You may permanently delete your Ace Kicker account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. When you delete your account, your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are permanently deleted and your account is deactivated. Only your display name may remain visible on historical private club settlement ledgers and hand histories for club record integrity.</p>
+    <p><a href="/terms">Terms of Service</a> &middot; <a href="/">Back to Ace Kicker</a></p>
   </main>
 </body>
 </html>"#,
@@ -947,7 +947,7 @@ async fn public_data_deletion_handler() -> Html<String> {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Club Poker — Data Deletion Instructions</title>
+  <title>Ace Kicker — Data Deletion Instructions</title>
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }}
     main {{ max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }}
@@ -957,17 +957,17 @@ async fn public_data_deletion_handler() -> Html<String> {
 </head>
 <body>
   <main>
-    <h1>Club Poker User Data Deletion</h1>
+    <h1>Ace Kicker User Data Deletion</h1>
     <h2>Option 1: Delete Immediately In-App</h2>
-    <p>Open the Club Poker app on iOS or Android, tap your profile avatar in the Lobby header, scroll to the bottom, and tap <strong>Delete Account</strong>. Your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are deleted immediately and your account is permanently deactivated. Only your display name may remain on historical private club settlement ledgers and hand histories for club record integrity.</p>
+    <p>Open the Ace Kicker app on iOS or Android, tap your profile avatar in the Lobby header, scroll to the bottom, and tap <strong>Delete Account</strong>. Your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are deleted immediately and your account is permanently deactivated. Only your display name may remain on historical private club settlement ledgers and hand histories for club record integrity.</p>
     <h2>Option 2: Request Deletion by Email</h2>
-    <p>To request permanent deletion of your Club Poker account and all linked Google, Apple, or Facebook authentication bindings via email:</p>
+    <p>To request permanent deletion of your Ace Kicker account and all linked Google, Apple, or Facebook authentication bindings via email:</p>
     <ol>
-      <li>Send an email to <a href="mailto:{email}">{email}</a> with the subject <strong>"Delete Club Poker Account"</strong> from the email address linked to your account.</li>
-      <li>Include your Club Poker display name and the sign-in provider(s) used (Google, Facebook, or Apple).</li>
+      <li>Send an email to <a href="mailto:{email}">{email}</a> with the subject <strong>"Delete Ace Kicker Account"</strong> from the email address linked to your account.</li>
+      <li>Include your Ace Kicker display name and the sign-in provider(s) used (Google, Facebook, or Apple).</li>
       <li>Your account, authentication tokens, and personal profile data will be deleted within 7 days, and you will receive email confirmation.</li>
     </ol>
-    <p><a href="/terms">Terms of Service</a> &middot; <a href="/privacy">Privacy Policy</a> &middot; <a href="/">Back to Club Poker</a></p>
+    <p><a href="/terms">Terms of Service</a> &middot; <a href="/privacy">Privacy Policy</a> &middot; <a href="/">Back to Ace Kicker</a></p>
   </main>
 </body>
 </html>"#
@@ -1313,7 +1313,7 @@ async fn public_share_handler(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Hand #{hand_id} ({variant_str} {sb}/{bb}) — Club Poker</title>
+<title>Hand #{hand_id} ({variant_str} {sb}/{bb}) — Ace Kicker</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #071310; color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
   .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 440px; width: 100%; }}
@@ -1328,7 +1328,7 @@ async fn public_share_handler(
     <h2>Shared Hand Replay</h2>
     <div class="meta">{variant_str} • {sb}/{bb} • Pot {pot}</div>
     <pre>{escaped_summary}</pre>
-    <a class="btn" href="clubpoker://h/{escaped_slug}">Open Hand Replay in Club Poker</a>
+    <a class="btn" href="clubpoker://h/{escaped_slug}">Open Hand Replay in Ace Kicker</a>
   </div>
 </body>
 </html>"#,
@@ -1391,7 +1391,7 @@ async fn public_table_invite_landing_handler(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Join {escaped_name} — Club Poker</title>
+<title>Join {escaped_name} — Ace Kicker</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #071310; color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
   .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 380px; width: 100%; text-align: center; }}
@@ -1405,7 +1405,7 @@ async fn public_table_invite_landing_handler(
     <h2>Join {escaped_name}</h2>
     <p>{subtitle}</p>
     <div class="code">{escaped_code}</div>
-    <a class="btn" href="clubpoker://t/{escaped_code}">Open in Club Poker</a>
+    <a class="btn" href="clubpoker://t/{escaped_code}">Open in Ace Kicker</a>
   </div>
 </body>
 </html>"#
@@ -3507,7 +3507,7 @@ async fn public_club_invite_landing_handler(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Join {escaped_name} — Club Poker</title>
+<title>Join {escaped_name} — Ace Kicker</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #071310; color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
   .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 380px; width: 100%; text-align: center; }}
@@ -3519,9 +3519,9 @@ async fn public_club_invite_landing_handler(
 <body>
   <div class="card">
     <h2>You're invited to {escaped_name}</h2>
-    <p>Request to join this private Club Poker club. An admin or manager will approve your request.</p>
+    <p>Request to join this private Ace Kicker club. An admin or manager will approve your request.</p>
     <div class="code">{code}</div>
-    <a class="btn" href="clubpoker://join/{code}">Open in Club Poker</a>
+    <a class="btn" href="clubpoker://join/{code}">Open in Ace Kicker</a>
   </div>
 </body>
 </html>"#,

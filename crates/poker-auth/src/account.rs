@@ -24,7 +24,7 @@ impl DltConfig {
             entity_id: "1101000000000000001".to_owned(),
             sender_id: "TBLFUL".to_owned(),
             otp_template_id: "1107160000000000001".to_owned(),
-            template_text: "Your Club Poker verification code is {#var#}. Valid for 5 minutes."
+            template_text: "Your Ace Kicker verification code is {#var#}. Valid for 5 minutes."
                 .to_owned(),
         }
     }

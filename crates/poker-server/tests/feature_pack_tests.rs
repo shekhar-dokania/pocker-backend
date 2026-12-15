@@ -342,7 +342,7 @@ fn auto_table_name_generation_and_roe_variant_over_http_and_ws() {
     assert_eq!(st_dl, 200);
     assert!(
         html_dl.contains(&format!(
-            "<a class=\"btn\" href=\"clubpoker://t/{room_code}\">Open in Club Poker</a>"
+            "<a class=\"btn\" href=\"clubpoker://t/{room_code}\">Open in Ace Kicker</a>"
         )),
         "deep link HTML mismatch: {html_dl}"
     );
@@ -886,7 +886,7 @@ fn shared_hand_html_landing_and_public_replay_endpoint() {
     assert_eq!(st_html, 200);
     assert!(html_body.contains("NLH • 10/20 • Pot "));
     assert!(html_body.contains(&format!("clubpoker://h/{slug}")));
-    assert!(html_body.contains("Open Hand Replay in Club Poker"));
+    assert!(html_body.contains("Open Hand Replay in Ace Kicker"));
 
     // 3. GET /v1/hands/shared/{slug}/replay (unauthenticated) matches GET /v1/hands/{hand_id}/replay
     let (st_auth_replay, auth_replay) = send_http_json(

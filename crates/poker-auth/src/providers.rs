@@ -134,7 +134,7 @@ impl SmsProviderPort for MockSmsProvider {
             let now = self.clock.now();
             let body = match dlt {
                 Some(cfg) => cfg.render_otp_message(code),
-                None => format!("Your Club Poker verification code is {code}."),
+                None => format!("Your Ace Kicker verification code is {code}."),
             };
 
             guard.sent.push(SentSms {

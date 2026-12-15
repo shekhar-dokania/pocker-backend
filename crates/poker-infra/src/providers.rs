@@ -1273,7 +1273,7 @@ impl SmsProviderPort for StubIndiaDltSmsProvider {
                 dlt.validate()?;
                 dlt.render_otp_message(code)
             } else {
-                format!("Your Club Poker verification code is {code}.")
+                format!("Your Ace Kicker verification code is {code}.")
             };
             tracing::info!(target: "poker_auth::sms", phone = %phone_e164, "DLT SMS provider stub dispatched OTP");
             Ok(SmsDeliveryReceipt {
