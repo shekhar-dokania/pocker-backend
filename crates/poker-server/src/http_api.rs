@@ -451,6 +451,9 @@ pub fn build_router(
 
     Router::new()
         .route("/", get(public_home_page_handler))
+        .route("/styles.css", get(public_styles_handler))
+        .route("/assets/icon.png", get(public_icon_handler))
+        .route("/assets/feature-banner.png", get(public_feature_banner_handler))
         .route("/privacy", get(public_privacy_policy_handler))
         .route("/terms", get(public_terms_handler))
         .route("/data-deletion", get(public_data_deletion_handler))
@@ -824,34 +827,36 @@ struct HealthResponse {
 }
 
 async fn public_home_page_handler() -> Html<&'static str> {
-    Html(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Club Poker — Private Home-Game Poker</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c1a14; color: #eef3ef; margin: 0; padding: 40px 20px; line-height: 1.6; }
-    main { max-width: 720px; margin: 0 auto; background: #13281f; border: 1px solid #244738; border-radius: 14px; padding: 32px; }
-    h1 { color: #e2be76; margin-top: 0; }
-    a { color: #e2be76; }
-    nav { margin-top: 24px; display: flex; gap: 20px; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>Club Poker</h1>
-    <p>Club Poker is a private social home-game poker platform for friends and private clubs on Android and iOS.</p>
-    <p>Players can create private clubs, host No-Limit Hold'em and Pot-Limit Omaha tables with play-chip ledgers, and sign in securely with Google, Apple, or Facebook.</p>
-    <nav>
-      <a href="/terms">Terms of Service</a>
-      <a href="/privacy">Privacy Policy</a>
-      <a href="/data-deletion">Data Deletion Instructions</a>
-    </nav>
-  </main>
-</body>
-</html>"#,
+    Html(include_str!("../../../landing/index.html"))
+}
+
+async fn public_styles_handler() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        include_str!("../../../landing/styles.css"),
+    )
+}
+
+async fn public_icon_handler() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        include_bytes!("../../../landing/assets/icon.png").as_slice(),
+    )
+}
+
+async fn public_feature_banner_handler() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        include_bytes!("../../../landing/assets/feature-banner.png").as_slice(),
     )
 }
 

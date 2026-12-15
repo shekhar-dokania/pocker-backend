@@ -5,6 +5,7 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
+COPY landing ./landing
 COPY crates ./crates
 
 RUN cargo build --release --bin poker-serverd -p poker-server && \
