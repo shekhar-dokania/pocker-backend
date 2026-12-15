@@ -4867,7 +4867,7 @@ async fn list_active_tables_handler(
                 .seats
                 .iter()
                 .flatten()
-                .find(|s| s.player_id.0 == claims.sub.0)
+                .find(|s| s.player_id.0 == claims.sub.0 && !s.leaving_after_hand)
                 .map(|s| s.seat);
             let is_hero_seated = hero_seat.is_some();
             let is_hero_turn = hero_seat.is_some() && view.acting_seat == hero_seat;
