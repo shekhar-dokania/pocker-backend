@@ -865,7 +865,7 @@ fn support_email() -> String {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "shekhar.pesit@gmail.com".to_owned())
+        .unwrap_or_else(|| "support@acekicker.app".to_owned())
 }
 
 async fn public_terms_handler() -> Html<String> {
@@ -3466,7 +3466,7 @@ async fn create_club_invite_handler(
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("club-poker-backend.fly.dev");
+        .unwrap_or("acekicker.app");
     let scheme = if host.starts_with("127.0.0.1") || host.starts_with("localhost") {
         "http"
     } else {
