@@ -3463,16 +3463,26 @@ async fn create_club_invite_handler(
     let invite = pg_club
         .create_or_get_active_invite(AuthClubId(club_id), claims.sub, Timestamp::from_secs(now_secs()))
         .await?;
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("acekicker.app");
-    let scheme = if host.starts_with("127.0.0.1") || host.starts_with("localhost") {
-        "http"
-    } else {
-        "https"
-    };
-    let invite_url = format!("{scheme}://{host}/join/{}", invite.club_code);
+    let base_url = state
+        .config
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| u.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("acekicker.app");
+            let scheme = if host.starts_with("127.0.0.1") || host.starts_with("localhost") {
+                "http"
+            } else {
+                "https"
+            };
+            format!("{scheme}://{host}")
+        });
+    let invite_url = format!("{base_url}/join/{}", invite.club_code);
     let deep_link = format!("clubpoker://join/{}", invite.club_code);
     Ok(Json(serde_json::json!({
         "invite_id": invite.invite_id,
