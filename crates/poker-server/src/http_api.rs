@@ -4897,31 +4897,35 @@ async fn list_active_tables_handler(
                     continue;
                 }
             }
-            let can_terminate = match (m.club_id, preloaded_summary) {
-                (Some(_), Some(summary)) => match summary.role.as_str() {
-                    "Owner" | "Admin" => true,
-                    "Member" => false,
-                    _ => {
-                        let cid = summary.club_id.0;
-                        if let Some(&cached) = club_terminate_cache.get(&cid) {
+            let can_terminate = if m.launched_by.0 == claims.sub.0 {
+                true
+            } else {
+                match (m.club_id, preloaded_summary) {
+                    (Some(_), Some(summary)) => match summary.role.as_str() {
+                        "Owner" | "Admin" => true,
+                        "Member" => false,
+                        _ => {
+                            let cid = summary.club_id.0;
+                            if let Some(&cached) = club_terminate_cache.get(&cid) {
+                                cached
+                            } else {
+                                let allowed = can_terminate_table(&state, &m, claims.sub).await;
+                                club_terminate_cache.insert(cid, allowed);
+                                allowed
+                            }
+                        }
+                    },
+                    (Some(cid), None) => {
+                        if let Some(&cached) = club_terminate_cache.get(&cid.0) {
                             cached
                         } else {
                             let allowed = can_terminate_table(&state, &m, claims.sub).await;
-                            club_terminate_cache.insert(cid, allowed);
+                            club_terminate_cache.insert(cid.0, allowed);
                             allowed
                         }
                     }
-                },
-                (Some(cid), None) => {
-                    if let Some(&cached) = club_terminate_cache.get(&cid.0) {
-                        cached
-                    } else {
-                        let allowed = can_terminate_table(&state, &m, claims.sub).await;
-                        club_terminate_cache.insert(cid.0, allowed);
-                        allowed
-                    }
+                    (None, _) => can_terminate_table(&state, &m, claims.sub).await,
                 }
-                (None, _) => can_terminate_table(&state, &m, claims.sub).await,
             };
             let club_name = if let Some(summary) = preloaded_summary {
                 let trimmed = summary.name.trim();
