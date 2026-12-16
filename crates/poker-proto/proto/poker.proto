@@ -305,6 +305,8 @@ message TableSnapshot {
   uint32 timebank_chip_ms = 36;
   PreActionKind viewer_pre_action = 37;
   uint64 viewer_pre_action_amount = 38;
+  repeated RitSeatChoice rit_choices = 43;
+  RitDecisionKind rit_decision = 44;
 }
 
 // Pot and eligible seat list.
@@ -371,12 +373,32 @@ message DealEvent {
   uint64 pot_total = 11;
 }
 
+// Per-seat Run-It-Twice vote status.
+enum RitChoiceKind {
+  RIT_CHOICE_PENDING = 0;
+  RIT_CHOICE_TWICE = 1;
+  RIT_CHOICE_ONCE = 2;
+}
+
+// Final Run-It-Twice decision once voting completes.
+enum RitDecisionKind {
+  RIT_DECISION_NONE = 0;
+  RIT_DECISION_ONCE = 1;
+  RIT_DECISION_TWICE = 2;
+}
+
+message RitSeatChoice {
+  uint32 seat = 1;
+  RitChoiceKind choice = 2;
+}
+
 // Run-It-Twice offer or resolution notification.
 message RitOfferEvent {
   uint32 timeout_ms = 1;
   repeated uint32 eligible_seats = 2;
   bool is_resolved = 3;
   bool accepted = 4;
+  repeated RitSeatChoice choices = 5;
 }
 
 // Showdown / Double-Board / RIT pot distribution event.

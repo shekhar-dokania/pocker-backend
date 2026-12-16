@@ -15,8 +15,8 @@ pub use schema::{
     ClientEnvelope, ClientPayload, DealEvent, DoubleBoardAwardEvent, FloorCommand,
     FloorControlKind, ForceSitOut, GameVariant, JoinOrResume, KickPlayer, LowCreditsWarning,
     ModerationNotice, NeedsSnapshotResync, PauseTable, Ping, PlayerAction, Pong, PotView,
-    PreActionKind, QueueBombPot, RabbitHuntCmd, RabbitHuntEvent, RevealedHand, RitOfferEvent,
-    RitResponse, SeatSeedCommit, SeatSignal, SeatStatus, SeatView, SeedCeremonyEvent,
+    PreActionKind, QueueBombPot, RabbitHuntCmd, RabbitHuntEvent, RevealedHand, RitChoiceKind,
+    RitDecisionKind, RitOfferEvent, RitResponse, RitSeatChoice, SeatSeedCommit, SeatSignal, SeatStatus, SeatView, SeedCeremonyEvent,
     SeedCeremonyPhase, SeedCommitCmd, SeedRevealCmd, ServerEnvelope, ServerPayload, SessionNotice,
     SessionNoticeKind, SetPreActionCmd, ShowCardsCmd, ShowMask, SignalMapUpdate, SignalQuality,
     Street, TableDelta, TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
@@ -387,6 +387,17 @@ mod tests {
             viewer_rathole_min_buyin: 2_500,
             viewer_rathole_expires_at_ms: 1_780_003_600_000,
             table_created_at_ms: 1_780_000_000_000,
+            rit_choices: vec![
+                RitSeatChoice {
+                    seat: 0,
+                    choice: RitChoiceKind::Twice,
+                },
+                RitSeatChoice {
+                    seat: 1,
+                    choice: RitChoiceKind::Pending,
+                },
+            ],
+            rit_decision: RitDecisionKind::None,
         };
 
         let cases = vec![
@@ -439,6 +450,16 @@ mod tests {
                         eligible_seats: vec![0, 1],
                         is_resolved: true,
                         accepted: true,
+                        choices: vec![
+                            RitSeatChoice {
+                                seat: 0,
+                                choice: RitChoiceKind::Twice,
+                            },
+                            RitSeatChoice {
+                                seat: 1,
+                                choice: RitChoiceKind::Twice,
+                            },
+                        ],
                     })),
                 }),
             ),

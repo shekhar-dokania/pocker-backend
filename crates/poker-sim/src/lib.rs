@@ -346,6 +346,7 @@ mod tests {
                     eligible_seats: vec![0, 1],
                     is_resolved: false,
                     accepted: false,
+                    choices: Vec::new(),
                 })),
             }),
         ));

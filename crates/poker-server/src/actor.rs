@@ -27,8 +27,9 @@ use poker_proto::{
     plan_hydration, ActionAck, ActionApplied, ActionKind, ActionRejectReason, BoardPotAward,
     ChatContent, ChatEvent, ClientEnvelope, ClientPayload, DealEvent, DoubleBoardAwardEvent,
     FloorControlKind, GameVariant, HydrationPlan, JoinOrResume, LowCreditsWarning,
-    ModerationNotice, Pong, PotView, PreActionKind, RabbitHuntEvent, RevealedHand, RitOfferEvent,
-    SeatSeedCommit, SeatSignal, SeatStatus, SeatView, SeedCeremonyEvent, SeedCeremonyPhase,
+    ModerationNotice, Pong, PotView, PreActionKind, RabbitHuntEvent, RevealedHand, RitChoiceKind,
+    RitDecisionKind, RitOfferEvent, RitSeatChoice, SeatSeedCommit, SeatSignal, SeatStatus,
+    SeatView, SeedCeremonyEvent, SeedCeremonyPhase,
     SeedCommitCmd, SeedRevealCmd, ServerEnvelope, ServerPayload, SessionNotice, SessionNoticeKind,
     ShowMask as ProtoShowMask, SignalMapUpdate, SignalQuality, Street as ProtoStreet, TableDelta,
     TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
@@ -976,6 +977,7 @@ fn configured_seed_ceremony_timeout_ms() -> u64 {
 }
 
 const AUTO_DEAL_DELAY_MS: u64 = 5_000;
+const AUTO_DEAL_AFTER_RIT_DELAY_MS: u64 = 8_500;
 const AUTO_DEAL_AFTER_SIT_BACK_MS: u64 = 1_000;
 const AUTO_DEAL_AFTER_MUCK_MS: u64 = 1_500;
 const AUTO_DEAL_AFTER_SHOW_MS: u64 = 3_500;
@@ -1001,15 +1003,16 @@ fn default_stage_delay_ms(
         return ms;
     }
     match (is_rit_second_board, next_street) {
-        (_, None) => 1_200, // River settled -> brief dramatic pause before pot sweep
+        (false, None) => 1_200, // River settled -> brief dramatic pause before pot sweep
+        (true, None) => 2_200,  // Run 2 river settled -> extra pause before pot sweep
         (false, Some(CoreStreet::Flop)) => 1_600,
         (false, Some(CoreStreet::Turn)) => 1_900,
         (false, Some(CoreStreet::River)) => 2_400,
         (false, Some(CoreStreet::Preflop)) => 1_500,
-        (true, Some(CoreStreet::Flop)) => 1_500,
-        (true, Some(CoreStreet::Turn)) => 1_500,
-        (true, Some(CoreStreet::River)) => 2_000,
-        (true, Some(CoreStreet::Preflop)) => 1_500,
+        (true, Some(CoreStreet::Flop)) => 2_200,
+        (true, Some(CoreStreet::Turn)) => 2_500,
+        (true, Some(CoreStreet::River)) => 3_200,
+        (true, Some(CoreStreet::Preflop)) => 2_000,
     }
 }
 
@@ -3773,6 +3776,7 @@ impl TableActor {
                 contenders,
                 deadline_ms,
             } => {
+                let choices = rit_choices_from_state(state);
                 let delta = TableDelta {
                     hand_id,
                     kind: Some(TableDeltaKind::RitOffer(RitOfferEvent {
@@ -3780,9 +3784,26 @@ impl TableActor {
                         eligible_seats: contenders.iter().map(|&s| u32::from(s)).collect(),
                         is_resolved: false,
                         accepted: false,
+                        choices,
                     })),
                 };
                 self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
+            }
+            EngineEvent::RitResponded { .. } => {
+                if let Some(rit) = state.hand.as_ref().and_then(|h| h.rit_offer.as_ref()) {
+                    let choices = rit_choices_from_state(state);
+                    let delta = TableDelta {
+                        hand_id,
+                        kind: Some(TableDeltaKind::RitOffer(RitOfferEvent {
+                            timeout_ms: rit.deadline_ms.saturating_sub(t_ms) as u32,
+                            eligible_seats: rit.contenders.iter().map(|&s| u32::from(s)).collect(),
+                            is_resolved: false,
+                            accepted: false,
+                            choices,
+                        })),
+                    };
+                    self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
+                }
             }
             EngineEvent::RitResolved { accepted } => {
                 let delta = TableDelta {
@@ -3792,6 +3813,7 @@ impl TableActor {
                         eligible_seats: Vec::new(),
                         is_resolved: true,
                         accepted: *accepted,
+                        choices: Vec::new(),
                     })),
                 };
                 self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
@@ -3971,14 +3993,19 @@ impl TableActor {
                     self.meter.pending_pause_after_hand =
                         Some((INACTIVITY_PAUSE_REASON.to_owned(), false));
                 } else if !self.wal.state().paused {
+                    let deal_delay_ms = if record.is_run_it_twice {
+                        AUTO_DEAL_AFTER_RIT_DELAY_MS
+                    } else {
+                        AUTO_DEAL_DELAY_MS
+                    };
                     let eligible_players = self.eligible_non_leaving_count();
                     if eligible_players >= 2 {
                         self.post_hand_cleanup_deadline_ms = None;
-                        self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                        self.auto_deal_deadline_ms = Some(t_ms.saturating_add(deal_delay_ms));
                     } else {
                         self.auto_deal_deadline_ms = None;
                         self.post_hand_cleanup_deadline_ms =
-                            Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                            Some(t_ms.saturating_add(deal_delay_ms));
                     }
                 }
             }
@@ -4277,7 +4304,24 @@ impl TableActor {
             board_b: if clear_finished_hand {
                 Vec::new()
             } else {
-                pv.board_b.unwrap_or_default().iter().map(|c| c.0).collect()
+                let raw_b = pv.board_b.unwrap_or_default();
+                let is_rit = state.hand.as_ref().is_some_and(|h| h.is_run_it_twice)
+                    || (state.hand.is_none()
+                        && state
+                            .last_hand
+                            .as_ref()
+                            .is_some_and(|l| l.record.is_run_it_twice));
+                if is_rit {
+                    let shared = pv
+                        .board_a
+                        .iter()
+                        .zip(raw_b.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    raw_b.iter().skip(shared).map(|c| c.0).collect()
+                } else {
+                    raw_b.iter().map(|c| c.0).collect()
+                }
             },
             pots,
             seats,
@@ -4331,6 +4375,16 @@ impl TableActor {
                 .filter(|&exp| exp > t_ms)
                 .unwrap_or(0),
             table_created_at_ms: self.metadata.created_at_ms,
+            rit_choices: if !clear_finished_hand && pv.phase == TablePhase::AwaitingRitConsent {
+                rit_choices_from_state(state)
+            } else {
+                Vec::new()
+            },
+            rit_decision: if clear_finished_hand {
+                RitDecisionKind::None
+            } else {
+                rit_decision_from_state(state)
+            },
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -4863,11 +4917,20 @@ impl TableActor {
                 .get(i + 1)
                 .map(|nxt| (nxt.is_rit_second_board, Some(nxt.street)))
                 .unwrap_or((raw_stages[i].is_rit_second_board, None));
-            let delay_after_ms = default_stage_delay_ms(
+            let base_delay_ms = default_stage_delay_ms(
                 next_info.0,
                 next_info.1,
                 self.all_in_runout_step_override_ms,
             );
+            let delay_after_ms = if self.all_in_runout_step_override_ms.is_none()
+                && !raw_stages[i].is_rit_second_board
+                && next_info.0
+            {
+                // Extra pause after Run 1's river so players can process Run 1 before Run 2 starts.
+                base_delay_ms.max(2_600)
+            } else {
+                base_delay_ms
+            };
             stages.push_back(RunoutStage::DealStreet {
                 street: raw_stages[i].street,
                 board_a_cards: std::mem::take(&mut raw_stages[i].board_a_cards),
@@ -5018,7 +5081,16 @@ impl TableActor {
             is_double_board: runout.is_double_board
                 || (runout.is_run_it_twice && !runout.current_board_b.is_empty()),
             board_a: runout.current_board_a.iter().map(|c| c.0).collect(),
-            board_b: runout.current_board_b.iter().map(|c| c.0).collect(),
+            board_b: if runout.is_run_it_twice {
+                runout
+                    .current_board_b
+                    .iter()
+                    .skip(runout.rit_prefix.len())
+                    .map(|c| c.0)
+                    .collect()
+            } else {
+                runout.current_board_b.iter().map(|c| c.0).collect()
+            },
             pots: runout.pots.clone(),
             seats,
             current_bet: 0,
@@ -5049,6 +5121,12 @@ impl TableActor {
                 .filter(|rec| rec.expires_at_ms > t_ms)
                 .map_or(0, |rec| rec.expires_at_ms),
             table_created_at_ms: self.metadata.created_at_ms,
+            rit_choices: Vec::new(),
+            rit_decision: if runout.is_run_it_twice {
+                RitDecisionKind::Twice
+            } else {
+                rit_decision_from_state(state)
+            },
         };
 
         ServerEnvelope::new(self.server_seq, t_ms, ServerPayload::Snapshot(snap))
@@ -5098,16 +5176,7 @@ impl TableActor {
                     &runout.current_board_b,
                     &runout.seats,
                 );
-                let delta_b_cards: Vec<u8> = if init_rit_board_b {
-                    runout
-                        .rit_prefix
-                        .iter()
-                        .chain(board_b_cards.iter())
-                        .map(|c| c.0)
-                        .collect()
-                } else {
-                    board_b_cards.iter().map(|c| c.0).collect()
-                };
+                let delta_b_cards: Vec<u8> = board_b_cards.iter().map(|c| c.0).collect();
                 let pot_total: u64 = runout.pots.iter().map(|p| p.amount).sum();
                 let delta = TableDelta {
                     hand_id: runout.hand_id,
@@ -5192,16 +5261,7 @@ impl TableActor {
                 runout.current_board_a.extend_from_slice(&board_a_cards);
                 runout.current_board_b.extend_from_slice(&board_b_cards);
                 runout.current_street = street;
-                let delta_b_cards: Vec<u8> = if init_rit_board_b {
-                    runout
-                        .rit_prefix
-                        .iter()
-                        .chain(board_b_cards.iter())
-                        .map(|c| c.0)
-                        .collect()
-                } else {
-                    board_b_cards.iter().map(|c| c.0).collect()
-                };
+                let delta_b_cards: Vec<u8> = board_b_cards.iter().map(|c| c.0).collect();
                 let pot_total: u64 = runout.pots.iter().map(|p| p.amount).sum();
                 let delta = TableDelta {
                     hand_id: runout.hand_id,
@@ -5225,6 +5285,51 @@ impl TableActor {
         }
         self.finalize_pending_runout(runout, cur_ms).await;
     }
+}
+
+fn rit_choices_from_state(state: &TableState) -> Vec<RitSeatChoice> {
+    let Some(rit) = state.hand.as_ref().and_then(|h| h.rit_offer.as_ref()) else {
+        return Vec::new();
+    };
+    rit.responses
+        .iter()
+        .map(|&(seat, resp)| RitSeatChoice {
+            seat: u32::from(seat),
+            choice: match resp {
+                None => RitChoiceKind::Pending,
+                Some(true) => RitChoiceKind::Twice,
+                Some(false) => RitChoiceKind::Once,
+            },
+        })
+        .collect()
+}
+
+fn rit_decision_from_state(state: &TableState) -> RitDecisionKind {
+    if let Some(hand) = state.hand.as_ref() {
+        if hand.rit_offer.is_some() {
+            return RitDecisionKind::None;
+        }
+        return if hand.is_run_it_twice {
+            RitDecisionKind::Twice
+        } else {
+            RitDecisionKind::None
+        };
+    }
+    let Some(last) = state.last_hand.as_ref() else {
+        return RitDecisionKind::None;
+    };
+    if last.record.is_run_it_twice {
+        return RitDecisionKind::Twice;
+    }
+    if last
+        .record
+        .timeline
+        .iter()
+        .any(|t| matches!(t.kind, TimelineEventKind::RitConsent { accepted: false, .. }))
+    {
+        return RitDecisionKind::Once;
+    }
+    RitDecisionKind::None
 }
 
 #[allow(clippy::too_many_arguments)]

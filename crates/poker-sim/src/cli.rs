@@ -502,6 +502,8 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         viewer_rathole_min_buyin: view.viewer_rathole_min_buyin.unwrap_or(0),
         viewer_rathole_expires_at_ms: view.viewer_rathole_expires_at_ms.unwrap_or(0),
         table_created_at_ms: 0,
+        rit_choices: Vec::new(),
+        rit_decision: poker_proto::schema::RitDecisionKind::None,
     }
 }
 

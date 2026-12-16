@@ -1582,6 +1582,10 @@ pub struct TableSnapshot {
     pub viewer_rathole_expires_at_ms: u64,
     /// Unix epoch timestamp (`ms`) when this table was created (`0` when unknown).
     pub table_created_at_ms: u64,
+    /// Per-seat Run-It-Twice vote status while awaiting consent.
+    pub rit_choices: Vec<RitSeatChoice>,
+    /// Final Run-It-Twice decision once voting completes (`None` while undecided or between hands).
+    pub rit_decision: RitDecisionKind,
 }
 
 impl ProtoMessage for TableSnapshot {
@@ -1632,6 +1636,10 @@ impl ProtoMessage for TableSnapshot {
         encode_u64_field(buf, 40, self.viewer_rathole_min_buyin);
         encode_u64_field(buf, 41, self.viewer_rathole_expires_at_ms);
         encode_u64_field(buf, 42, self.table_created_at_ms);
+        for choice in &self.rit_choices {
+            encode_message_field(buf, 43, choice);
+        }
+        encode_enum_field(buf, 44, self.rit_decision as i32);
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -1842,6 +1850,16 @@ impl ProtoMessage for TableSnapshot {
             42 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.table_created_at_ms = r.read_varint()?;
+                Ok(true)
+            }
+            43 => {
+                let mut choice = RitSeatChoice::default();
+                r.merge_submessage(wt, &mut choice)?;
+                self.rit_choices.push(choice);
+                Ok(true)
+            }
+            44 => {
+                self.rit_decision = read_enum(r, wt)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -2308,6 +2326,93 @@ impl ProtoMessage for DealEvent {
     }
 }
 
+/// Per-seat Run-It-Twice vote status.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(i32)]
+pub enum RitChoiceKind {
+    /// Player has not responded yet.
+    #[default]
+    Pending = 0,
+    /// Player voted to Run It Twice.
+    Twice = 1,
+    /// Player voted to Run It Once.
+    Once = 2,
+}
+
+impl TryFrom<i32> for RitChoiceKind {
+    type Error = ProtoError;
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Pending),
+            1 => Ok(Self::Twice),
+            2 => Ok(Self::Once),
+            _ => Err(ProtoError::InvalidEnumValue {
+                enum_name: "RitChoiceKind",
+                value,
+            }),
+        }
+    }
+}
+
+/// Final Run-It-Twice decision once voting completes.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(i32)]
+pub enum RitDecisionKind {
+    /// No Run-It-Twice decision for this hand.
+    #[default]
+    None = 0,
+    /// Contenders chose to Run It Once.
+    Once = 1,
+    /// Contenders unanimously agreed to Run It Twice.
+    Twice = 2,
+}
+
+impl TryFrom<i32> for RitDecisionKind {
+    type Error = ProtoError;
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Once),
+            2 => Ok(Self::Twice),
+            _ => Err(ProtoError::InvalidEnumValue {
+                enum_name: "RitDecisionKind",
+                value,
+            }),
+        }
+    }
+}
+
+/// Per-seat Run-It-Twice vote entry.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RitSeatChoice {
+    /// Zero-based seat index.
+    pub seat: u32,
+    /// Seat's current vote status.
+    pub choice: RitChoiceKind,
+}
+
+impl ProtoMessage for RitSeatChoice {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        encode_u32_field(buf, 1, self.seat);
+        encode_enum_field(buf, 2, self.choice as i32);
+    }
+
+    fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
+        decode_fields(reader, |field, wt, r| match field {
+            1 => {
+                expect_wire_type(wt, WireType::Varint)?;
+                self.seat = r.read_u32()?;
+                Ok(true)
+            }
+            2 => {
+                self.choice = read_enum(r, wt)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+}
+
 /// Run-It-Twice offer or resolution notification.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RitOfferEvent {
@@ -2319,6 +2424,8 @@ pub struct RitOfferEvent {
     pub is_resolved: bool,
     /// `true` if mutual consent succeeded and two runouts will be dealt.
     pub accepted: bool,
+    /// Per-seat Run-It-Twice choices (`Pending`, `Twice`, or `Once`).
+    pub choices: Vec<RitSeatChoice>,
 }
 
 impl ProtoMessage for RitOfferEvent {
@@ -2327,6 +2434,9 @@ impl ProtoMessage for RitOfferEvent {
         encode_packed_u32_field(buf, 2, &self.eligible_seats);
         encode_bool_field(buf, 3, self.is_resolved);
         encode_bool_field(buf, 4, self.accepted);
+        for choice in &self.choices {
+            encode_message_field(buf, 5, choice);
+        }
     }
 
     fn merge_from(&mut self, reader: &mut Reader<'_>) -> Result<(), ProtoError> {
@@ -2348,6 +2458,12 @@ impl ProtoMessage for RitOfferEvent {
             4 => {
                 expect_wire_type(wt, WireType::Varint)?;
                 self.accepted = r.read_bool()?;
+                Ok(true)
+            }
+            5 => {
+                let mut choice = RitSeatChoice::default();
+                r.merge_submessage(wt, &mut choice)?;
+                self.choices.push(choice);
                 Ok(true)
             }
             _ => Ok(false),

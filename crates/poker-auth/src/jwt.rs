@@ -117,7 +117,7 @@ impl Default for JwtConfig {
         Self {
             secret: b"poker-auth-dev-secret-change-in-production-32b".to_vec(),
             issuer: "poker-auth".to_owned(),
-            access_ttl_secs: 900,
+            access_ttl_secs: 3600,
             refresh_ttl_secs: 30 * 24 * 3600,
         }
     }

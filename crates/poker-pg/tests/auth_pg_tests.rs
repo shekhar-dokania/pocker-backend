@@ -169,22 +169,35 @@ async fn refresh_token_rotation_replay_reuse_detection_and_age_upgrade() {
         .unwrap();
     assert!(claims2.has_gameplay_scope());
 
-    // Replaying pair1.refresh_token triggers reuse detection & revokes entire session family.
-    let err = repo
+    // Retrying pair1.refresh_token within the 30s grace window while outcome2's token is unused
+    // succeeds (handles dropped HTTP responses on mobile networks).
+    let outcome3 = repo
         .refresh_session(&pair1.refresh_token, now.saturating_add_secs(6))
+        .await
+        .unwrap();
+    assert_ne!(outcome3.tokens.refresh_token, outcome2.tokens.refresh_token);
+
+    // Once the child token is used, or outside the 30s grace window, replaying pair1 triggers
+    // reuse detection & revokes the entire session family.
+    let _outcome4 = repo
+        .refresh_session(&outcome3.tokens.refresh_token, now.saturating_add_secs(7))
+        .await
+        .unwrap();
+    let err = repo
+        .refresh_session(&pair1.refresh_token, now.saturating_add_secs(8))
         .await
         .unwrap_err();
     assert_eq!(err, AuthError::RefreshTokenReused);
 
     // The latest rotated refresh token AND access token are now revoked too.
     assert_eq!(
-        repo.refresh_session(&outcome2.tokens.refresh_token, now.saturating_add_secs(7))
+        repo.refresh_session(&outcome3.tokens.refresh_token, now.saturating_add_secs(9))
             .await
             .unwrap_err(),
         AuthError::RefreshTokenReused
     );
     assert!(matches!(
-        repo.verify_jwt(&outcome2.tokens.access_token).await,
+        repo.verify_jwt(&outcome3.tokens.access_token).await,
         Err(AuthError::InvalidToken(_))
     ));
 }

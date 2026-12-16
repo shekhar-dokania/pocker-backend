@@ -626,6 +626,7 @@ impl PgAuthRepo {
         refresh_token: &str,
         now_secs: Timestamp,
     ) -> Result<PgRefreshOutcome, AuthError> {
+        const REFRESH_ROTATION_GRACE_SECS: i64 = 30;
         let trimmed = refresh_token.trim();
         if trimmed.is_empty() {
             return Err(AuthError::InvalidRefreshToken);
@@ -640,7 +641,7 @@ impl PgAuthRepo {
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin refresh: {e}")))?;
 
         let row = sqlx::query(
-            "SELECT rt.user_id, rt.session_id, rt.expires_at_secs, rt.used, rt.revoked,
+            "SELECT rt.user_id, rt.session_id, rt.expires_at_secs, rt.used, rt.used_at_secs, rt.revoked,
                     rt.replaced_by_hash, rt.provider,
                     EXISTS(SELECT 1 FROM revoked_sessions rs WHERE rs.session_id = rt.session_id) AS session_revoked
              FROM refresh_tokens rt
@@ -669,6 +670,9 @@ impl PgAuthRepo {
         let used: bool = row
             .try_get("used")
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt used: {e}")))?;
+        let used_at_secs: Option<i64> = row
+            .try_get("used_at_secs")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt used_at: {e}")))?;
         let revoked: bool = row
             .try_get("revoked")
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt revoked: {e}")))?;
@@ -682,34 +686,70 @@ impl PgAuthRepo {
             .try_get("session_revoked")
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg rt sess_rev: {e}")))?;
 
+        // Allow a short idempotency grace window if the previous refresh response was lost in
+        // transit (e.g. mobile network drop / timeout) and the child token has not been used yet.
+        let mut active_token_hash = token_hash.to_vec();
         if used || revoked || replaced_by_hash.is_some() || session_revoked {
-            sqlx::query(
-                "UPDATE refresh_tokens
-                 SET revoked = TRUE, revoked_at_secs = COALESCE(revoked_at_secs, $2)
-                 WHERE session_id = $1",
-            )
-            .bind(&session_id)
-            .bind(now_i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoke family: {e}")))?;
+            let mut allow_grace_retry = false;
+            if used && !revoked && !session_revoked {
+                if let (Some(used_at), Some(child_hash)) = (used_at_secs, replaced_by_hash.as_ref()) {
+                    if now_i64 <= used_at.saturating_add(REFRESH_ROTATION_GRACE_SECS) {
+                        let child_row = sqlx::query(
+                            "SELECT used, revoked
+                             FROM refresh_tokens
+                             WHERE token_hash = $1
+                             FOR UPDATE",
+                        )
+                        .bind(child_hash.as_slice())
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg select child rt: {e}")))?;
 
-            sqlx::query(
-                "INSERT INTO revoked_sessions (session_id, user_id, revoked_at_secs, reason)
-                 VALUES ($1, $2, $3, 'refresh_token_reuse')
-                 ON CONFLICT (session_id) DO NOTHING",
-            )
-            .bind(&session_id)
-            .bind(uid_i64)
-            .bind(now_i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert revoked_sid: {e}")))?;
+                        if let Some(child_row) = child_row {
+                            let child_used: bool = child_row
+                                .try_get("used")
+                                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg child rt used: {e}")))?;
+                            let child_revoked: bool = child_row
+                                .try_get("revoked")
+                                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg child rt revoked: {e}")))?;
+                            if !child_used && !child_revoked {
+                                allow_grace_retry = true;
+                                active_token_hash = child_hash.clone();
+                            }
+                        }
+                    }
+                }
+            }
 
-            tx.commit()
+            if !allow_grace_retry {
+                sqlx::query(
+                    "UPDATE refresh_tokens
+                     SET revoked = TRUE, revoked_at_secs = COALESCE(revoked_at_secs, $2)
+                     WHERE session_id = $1",
+                )
+                .bind(&session_id)
+                .bind(now_i64)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit reuse: {e}")))?;
-            return Err(AuthError::RefreshTokenReused);
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoke family: {e}")))?;
+
+                sqlx::query(
+                    "INSERT INTO revoked_sessions (session_id, user_id, revoked_at_secs, reason)
+                     VALUES ($1, $2, $3, 'refresh_token_reuse')
+                     ON CONFLICT (session_id) DO NOTHING",
+                )
+                .bind(&session_id)
+                .bind(uid_i64)
+                .bind(now_i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert revoked_sid: {e}")))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit reuse: {e}")))?;
+                return Err(AuthError::RefreshTokenReused);
+            }
         }
 
         if now_i64 >= expires_at_secs {
@@ -771,12 +811,25 @@ impl PgAuthRepo {
              SET used = TRUE, used_at_secs = $2, replaced_by_hash = $3
              WHERE token_hash = $1",
         )
-        .bind(token_hash.as_slice())
+        .bind(active_token_hash.as_slice())
         .bind(now_i64)
         .bind(new_hash.as_slice())
         .execute(&mut *tx)
         .await
         .map_err(|e| AuthError::InvalidComplianceInput(format!("pg mark rt used: {e}")))?;
+
+        if active_token_hash.as_slice() != token_hash.as_slice() {
+            sqlx::query(
+                "UPDATE refresh_tokens
+                 SET replaced_by_hash = $2
+                 WHERE token_hash = $1",
+            )
+            .bind(token_hash.as_slice())
+            .bind(new_hash.as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg update parent rt: {e}")))?;
+        }
 
         sqlx::query(
             "INSERT INTO refresh_tokens

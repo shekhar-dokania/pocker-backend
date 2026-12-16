@@ -430,7 +430,18 @@ async fn social_login_age_refresh_reuse_logout_dev_and_apple_revocation_e2e() {
     .await;
     assert_eq!(st, 201);
 
-    // Replaying g_refresh_1 triggers reuse detection (401 refresh_token_reused) and revokes g_access_2!
+    let (st, g_refreshed_3) = send_json(
+        addr,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(serde_json::json!({ "refresh_token": g_refresh_2 })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let g_access_3 = g_refreshed_3["access_token"].as_str().unwrap().to_owned();
+
+    // Replaying g_refresh_1 after g_refresh_2 was already used triggers reuse detection (401 refresh_token_reused) and revokes g_access_3!
     let (st, reuse_err) = send_json(
         addr,
         "POST",
@@ -442,7 +453,7 @@ async fn social_login_age_refresh_reuse_logout_dev_and_apple_revocation_e2e() {
     assert_eq!(st, 401);
     assert_eq!(reuse_err["error"], "refresh_token_reused");
 
-    let (st, _) = send_json(addr, "GET", "/v1/users/me", Some(&g_access_2), None).await;
+    let (st, _) = send_json(addr, "GET", "/v1/users/me", Some(&g_access_3), None).await;
     assert_eq!(st, 401);
 
     // 2. Apple login preserves first-time full_name and never overwrites it on second login.
