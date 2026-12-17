@@ -2,7 +2,7 @@ app = "club-poker-backend"
 primary_region = "sin"
 kill_signal = "SIGTERM"
 kill_timeout = "20s"
-swap_size_mb = 512
+swap_size_mb = 256
 
 [build]
   dockerfile = "Dockerfile"
