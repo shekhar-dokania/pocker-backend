@@ -29,8 +29,8 @@ swap_size_mb = 256
 
   [http_service.concurrency]
     type = "connections"
-    hard_limit = 1000
-    soft_limit = 750
+    hard_limit = 3500
+    soft_limit = 2500
 
   [[http_service.checks]]
     grace_period = "15s"
@@ -41,7 +41,7 @@ swap_size_mb = 256
 
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "512mb"
+  memory = "256mb"
 
 [metrics]
   port = 8443
