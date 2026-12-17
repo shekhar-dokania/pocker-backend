@@ -294,7 +294,6 @@ impl HistoryQueryPort for PgHistoryRepo {
                 projected = anonymize_replay(projected, sharer);
             }
 
-            let slug = generate_share_code(hand_id.0, sharer.0);
             let replay_val = serde_json::to_value(RedactedReplayDto::from(&projected))
                 .map_err(|_| HistoryError::NotFound)?;
             let now_ms = std::time::SystemTime::now()
@@ -302,19 +301,30 @@ impl HistoryQueryPort for PgHistoryRepo {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
 
-            sqlx::query(
-                "INSERT INTO hand_share_links (slug, hand_id, sharer_user_id, replay_json, created_at_ms)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (slug) DO NOTHING",
-            )
-            .bind(&slug)
-            .bind(hand_id.0 as i64)
-            .bind(sharer.0 as i64)
-            .bind(replay_val)
-            .bind(now_ms)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| HistoryError::NotFound)?;
+            // Slugs are bearer capabilities for a public, unauthenticated endpoint, so they must
+            // be unguessable: draw them from the OS CSPRNG (never derive them from hand/user ids).
+            let mut inserted_slug: Option<String> = None;
+            for _ in 0..5 {
+                let candidate = generate_share_code()?;
+                let res = sqlx::query(
+                    "INSERT INTO hand_share_links (slug, hand_id, sharer_user_id, replay_json, created_at_ms)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (slug) DO NOTHING",
+                )
+                .bind(&candidate)
+                .bind(hand_id.0 as i64)
+                .bind(sharer.0 as i64)
+                .bind(replay_val.clone())
+                .bind(now_ms)
+                .execute(&self.pool)
+                .await
+                .map_err(|_| HistoryError::NotFound)?;
+                if res.rows_affected() == 1 {
+                    inserted_slug = Some(candidate);
+                    break;
+                }
+            }
+            let slug = inserted_slug.ok_or(HistoryError::NotFound)?;
 
             Ok(ShareSlug(slug))
         })
@@ -362,16 +372,37 @@ impl HistoryQueryPort for PgHistoryRepo {
     }
 }
 
-fn generate_share_code(hand_id: u64, sharer_id: u64) -> String {
+/// Generate an unguessable 8-character share slug (40 bits) from the OS CSPRNG.
+fn generate_share_code() -> Result<String, HistoryError> {
+    use std::io::Read;
+    // 32 symbols, so `byte & 31` maps uniformly (no modulo bias).
     const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    let mut mixed = hand_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ sharer_id.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ 0x94D0_49BB_1331_11EB;
-    let mut code = String::with_capacity(8);
-    for _ in 0..8 {
-        let idx = (mixed & 31) as usize;
-        code.push(char::from(ALPHABET[idx]));
-        mixed = (mixed >> 5) ^ (hand_id.wrapping_add(0x517C_C1B7_2722_0A95));
+    let mut buf = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|_| HistoryError::NotFound)?;
+    Ok(buf
+        .iter()
+        .map(|b| char::from(ALPHABET[usize::from(*b & 31)]))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_share_code;
+
+    #[test]
+    fn share_codes_are_random_well_formed_and_not_derived_from_inputs() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2_000 {
+            let code = generate_share_code().expect("os rng available");
+            assert_eq!(code.len(), 8);
+            assert!(code
+                .bytes()
+                .all(|b| b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b)));
+            seen.insert(code);
+        }
+        // 40 bits of entropy: 2_000 draws colliding is ~2e-6, so any dup means weak randomness.
+        assert_eq!(seen.len(), 2_000);
     }
-    code
 }

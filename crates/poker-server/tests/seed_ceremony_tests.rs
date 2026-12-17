@@ -20,7 +20,7 @@ use poker_proto::{
     SeedCeremonyEvent, SeedCeremonyPhase, SeedCommitCmd, SeedRevealCmd, ServerEnvelope,
     ServerPayload,
 };
-use poker_server::fairness::{compute_final_seed, sha256};
+use poker_server::fairness::sha256;
 use poker_server::{
     block_on, compute_ws_accept_key, now_ms, read_ws_message, LaunchStandaloneTableRequest,
     PokerServer, ProductionExtras, ServerConfig, ServerHandle, ServerServices, WsMessage, WsOpcode,
@@ -354,15 +354,25 @@ fn full_commit_reveal_ceremony_produces_verified_replay_without_leaking_server_s
     let replay_json = http_get_json(addr, "/v1/hands/1/replay", &jwt1);
     let sc = &replay_json["seed_ceremony"];
     assert!(!sc.is_null(), "seed_ceremony missing: {replay_json}");
-    let server_seed_hex = sc["server_seed"].as_str().unwrap();
-    let server_seed_bytes = poker_eval::hex_decode_32(server_seed_hex).unwrap();
-    assert_eq!(
-        sha256(&server_seed_bytes).to_vec(),
-        ev1.server_commit,
-        "revealed server_seed must match pre-deal server_commit"
-    );
-    let expected_final = compute_final_seed(server_seed_bytes, &[s1, s2]);
-    assert_eq!(sc["final_seed"].as_str().unwrap(), hex_encode(&expected_final));
+
+    // SECURITY: the seed fully determines the shuffled deck, so it (and the client secrets that
+    // were mixed into it) must never be served, even after the hand: doing so would let anyone
+    // rebuild every folded/mucked hole hand.
+    assert!(sc.get("server_seed").is_none(), "server_seed leaked: {sc}");
+    assert!(sc.get("final_seed").is_none(), "final_seed leaked: {sc}");
+    let raw = replay_json.to_string();
+    for forbidden in ["\"server_seed\":", "\"final_seed\":", "\"client_secret\":"] {
+        assert!(!raw.contains(forbidden), "`{forbidden}` leaked in replay: {raw}");
+    }
+    for secret in [s1, s2] {
+        assert!(
+            !raw.contains(&hex_encode(&secret)),
+            "client secret value leaked in replay: {raw}"
+        );
+    }
+
+    // Public commitments and the server-side verification verdict are still exposed.
+    assert_eq!(sc["server_commit"].as_str().unwrap(), hex_encode(&ev1.server_commit));
     assert_eq!(sc["contributions"].as_array().unwrap().len(), 2);
     assert_eq!(sc["verification"]["verified"], true);
     assert_eq!(sc["verification"]["server_commit_valid"], true);
@@ -450,10 +460,12 @@ fn tampered_client_secret_is_excluded_and_honest_player_mixed() {
 
     let replay_json = http_get_json(addr, "/v1/hands/1/replay", &jwt1);
     let sc = &replay_json["seed_ceremony"];
-    let server_seed = poker_eval::hex_decode_32(sc["server_seed"].as_str().unwrap()).unwrap();
-    // Only s1 was valid so final_seed MUST exclude s2_tampered.
-    let expected_final = compute_final_seed(server_seed, &[s1]);
-    assert_eq!(sc["final_seed"].as_str().unwrap(), hex_encode(&expected_final));
+    assert!(sc.get("server_seed").is_none() && sc.get("final_seed").is_none());
+    assert!(!replay_json.to_string().contains("\"client_secret\":"));
+    // The seed is no longer published, so the server-side verdict is the proof: it recomputes the
+    // final seed from the *verified* contributions only. It can only be valid if the tampered
+    // secret from seat 1 was excluded from the mix.
+    assert_eq!(sc["verification"]["final_seed_valid"], true);
     let contribs = sc["contributions"].as_array().unwrap();
     assert_eq!(contribs[0]["verified"], true);
     assert_eq!(contribs[1]["verified"], false);

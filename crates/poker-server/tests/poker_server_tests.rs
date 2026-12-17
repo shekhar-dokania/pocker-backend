@@ -330,7 +330,10 @@ fn ws_gameplay_idempotency_delta_replay_and_takeover() {
             EngineCommand::StartHand {
                 rng_seed: [0x11; 32],
                 force_bomb_pot: false,
-                now_ms: 2_000,
+                // Use the real clock: the table actor's timer loop runs on wall-clock time, so a
+                // logical `now_ms` here makes the action deadline already expired and the first
+                // timer tick auto-acts for the player (-> StaleTurn when the test acts late).
+                now_ms: poker_server::now_ms(),
             },
         )
         .unwrap();
@@ -368,15 +371,19 @@ fn ws_gameplay_idempotency_delta_replay_and_takeover() {
         amount: 0,
     }));
     let ack1 = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::ActionAck(_))));
-    assert!(matches!(
-        ack1.payload,
-        Some(ServerPayload::ActionAck(ActionAck {
-            accepted: true,
-            duplicate: false,
-            reason: ActionRejectReason::None,
-            ..
-        }))
-    ));
+    assert!(
+        matches!(
+            ack1.payload,
+            Some(ServerPayload::ActionAck(ActionAck {
+                accepted: true,
+                duplicate: false,
+                reason: ActionRejectReason::None,
+                ..
+            }))
+        ),
+        "first Call was not accepted: {:?}",
+        ack1.payload
+    );
 
     // Duplicate retry with identical (hand_id, turn_token) -> duplicate: true!
     c1.send_envelope(ClientPayload::Action(PlayerAction {

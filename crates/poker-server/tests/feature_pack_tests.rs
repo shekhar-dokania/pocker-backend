@@ -775,6 +775,108 @@ fn buyin_reload_approval_notifications_and_table_resumed_e2e() {
 }
 
 #[test]
+fn hand_replay_is_restricted_to_participants_and_does_not_leak_seeds() {
+    let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+    let (u1, jwt1) = create_verified_user(&auth, &sms, "+15550008401", "Hero");
+    let (_u2, jwt2) = create_verified_user(&auth, &sms, "+15550008402", "Villain");
+    let (_u3, jwt3) = create_verified_user(&auth, &sms, "+15550008403", "Outsider");
+    billing.seed_balance(poker_billing::UserId::from(u1.0.to_string()), 5_000);
+
+    let (st, created) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&jwt1),
+        Some(
+            r#"{
+                "table_name": "Replay Authz",
+                "variant": "NLH",
+                "max_seats": 2,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 100,
+                "max_buyin": 2000
+            }"#,
+        ),
+    );
+    assert_eq!(st, 201);
+    let tid = TableId(created["table_id"].as_u64().unwrap());
+    for (jwt, seat) in [(&jwt1, 0), (&jwt2, 1)] {
+        send_http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{}/seat", tid.0),
+            Some(jwt),
+            Some(&format!(r#"{{"seat": {seat}, "buyin": 1000}}"#)),
+        );
+    }
+    handle
+        .apply_table_command(
+            tid,
+            EngineCommand::StartHand {
+                rng_seed: [0x55; 32],
+                force_bomb_pot: false,
+                now_ms: now_ms(),
+            },
+        )
+        .unwrap();
+    let v = handle.project_table_view(tid, None).unwrap();
+    let acting_seat = v.acting_seat.unwrap();
+    let acting_uid = v.seats[acting_seat as usize].as_ref().unwrap().player_id;
+    let tok = v.turn_token.unwrap();
+    handle
+        .apply_table_command(
+            tid,
+            EngineCommand::PlayerAction {
+                player_id: acting_uid,
+                turn_token: tok,
+                action: poker_core::BetAction::Fold,
+                now_ms: now_ms(),
+            },
+        )
+        .unwrap();
+
+    let (st_hands, hands_json) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{}/hands", tid.0),
+        Some(&jwt1),
+        None,
+    );
+    assert_eq!(st_hands, 200);
+    let hand_id = hands_json["hands"][0]["hand_id"].as_u64().unwrap();
+    let path = format!("/v1/hands/{hand_id}/replay");
+
+    // Participants can read the replay, and it never carries seed material.
+    for jwt in [&jwt1, &jwt2] {
+        let (st, body) = send_http_json(addr, "GET", &path, Some(jwt), None);
+        assert_eq!(st, 200, "participant must be able to read their hand: {body}");
+        let raw = body.to_string();
+        for forbidden in ["\"server_seed\":", "\"final_seed\":", "\"client_secret\":"] {
+            assert!(!raw.contains(forbidden), "`{forbidden}` leaked: {raw}");
+        }
+    }
+
+    // A logged-in user who did not play the hand (standalone table, so no club access) gets a
+    // plain 404, indistinguishable from a hand id that does not exist.
+    let (st_out, _) = send_http_json(addr, "GET", &path, Some(&jwt3), None);
+    assert_eq!(st_out, 404, "non-participant must not read another table's hand");
+    let (st_missing, _) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/hands/{}/replay", hand_id + 10_000),
+        Some(&jwt3),
+        None,
+    );
+    assert_eq!(st_missing, 404);
+
+    // Unauthenticated callers are rejected outright.
+    let (st_anon, _) = send_http_json(addr, "GET", &path, None, None);
+    assert_eq!(st_anon, 401);
+}
+
+#[test]
 fn shared_hand_html_landing_and_public_replay_endpoint() {
     let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
     let addr = handle.local_addr();

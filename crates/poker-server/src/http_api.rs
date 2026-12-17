@@ -18,6 +18,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use metrics_exporter_prometheus::PrometheusHandle;
 use poker_auth::{
@@ -700,8 +701,7 @@ pub(crate) async fn serve_production(
     extras: ProductionExtras,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let app =
-        build_router(handle, config, extras).into_make_service_with_connect_info::<PeerAddr>();
+    let app = build_router(handle, config, extras).into_make_service_with_connect_info::<SocketAddr>();
     let shutdown_signal = async move {
         while !*shutdown_rx.borrow() {
             if shutdown_rx.changed().await.is_err() {
@@ -711,38 +711,19 @@ pub(crate) async fn serve_production(
     };
 
     if let Some(acceptor) = tls {
-        let tls_listener = TlsStreamListener::spawn(listener, acceptor);
+        let tls_listener = TlsStreamListener::spawn(listener, acceptor).tap_io(|tls| {
+            let _ = tls.get_ref().0.set_nodelay(true);
+        });
         let _ = axum::serve(tls_listener, app)
             .with_graceful_shutdown(shutdown_signal)
             .await;
     } else {
-        let nodelay_listener = NoDelayTcpListener(listener);
+        let nodelay_listener = listener.tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
         let _ = axum::serve(nodelay_listener, app)
             .with_graceful_shutdown(shutdown_signal)
             .await;
-    }
-}
-
-struct NoDelayTcpListener(TcpListener);
-
-impl axum::serve::Listener for NoDelayTcpListener {
-    type Io = TcpStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            match self.0.accept().await {
-                Ok((tcp, peer)) => {
-                    let _ = tcp.set_nodelay(true);
-                    return (tcp, peer);
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.0.local_addr()
     }
 }
 
@@ -761,7 +742,6 @@ impl TlsStreamListener {
             loop {
                 match listener.accept().await {
                     Ok((tcp, peer)) => {
-                        let _ = tcp.set_nodelay(true);
                         let acc = acceptor.clone();
                         let tx_clone = tx.clone();
                         spawn_task(async move {
@@ -791,33 +771,6 @@ impl axum::serve::Listener for TlsStreamListener {
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
         Ok(self.local_addr)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PeerAddr(SocketAddr);
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, NoDelayTcpListener>>
-    for PeerAddr
-{
-    fn connect_info(target: axum::serve::IncomingStream<'_, NoDelayTcpListener>) -> Self {
-        Self(*target.remote_addr())
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>>
-    for PeerAddr
-{
-    fn connect_info(target: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
-        Self(*target.remote_addr())
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsStreamListener>>
-    for PeerAddr
-{
-    fn connect_info(target: axum::serve::IncomingStream<'_, TlsStreamListener>) -> Self {
-        Self(*target.remote_addr())
     }
 }
 
@@ -1038,8 +991,8 @@ fn extract_client_ip(req: &Request<Body>, tls_mode: crate::config::TlsMode) -> s
     }
 
     req.extensions()
-        .get::<ConnectInfo<PeerAddr>>()
-        .map(|ci| ci.0 .0.ip())
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
 
@@ -5643,10 +5596,28 @@ async fn get_hand_replay_handler(
     let claims = authenticate_bearer(&headers, &state).await?;
     let services = state.handle.services();
     services.history_query.flush_pending().await;
+    let viewer = UserId(claims.sub.0);
     let replay = services
         .history_query
-        .get_hand_replay(HandId(hand_id), UserId(claims.sub.0))
+        .get_hand_replay(HandId(hand_id), viewer)
         .await?;
+    // Hand ids are global and sequential, so authorize per hand: only participants of the hand
+    // or members of the club that hosted it may view it. Everyone else gets a plain 404 so the
+    // endpoint cannot be used to probe which hand ids exist.
+    let is_participant = replay.participants.iter().any(|p| p.user_id == Some(viewer));
+    if !is_participant {
+        let is_club_member = match replay.club_id {
+            Some(cid) => services
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid.0), claims.sub)
+                .await
+                .is_ok(),
+            None => false,
+        };
+        if !is_club_member {
+            return Err(HistoryError::NotFound.into());
+        }
+    }
     Ok(Json(build_hand_replay_json(&replay, services)))
 }
 
@@ -5952,6 +5923,10 @@ fn build_hand_replay_json(
         _ => serde_json::Value::Null,
     };
 
+    // SECURITY: never serialize `server_seed`, `final_seed` or any `client_secret`. The final seed
+    // fully determines the shuffled deck, so publishing it (even after the hand) lets anyone rebuild
+    // every folded/mucked hole hand. Only the public commitments and the server-computed
+    // verification verdict are exposed.
     let seed_ceremony_json = match &replay.seed_proof {
         Some(proof) => {
             let verification = crate::fairness::verify_redacted_replay_deal(replay);
@@ -5962,7 +5937,6 @@ fn build_hand_replay_json(
                     let mut obj = serde_json::json!({
                         "seat": c.seat,
                         "client_commit": c.client_commit,
-                        "client_secret": c.client_secret,
                         "verified": c.verified,
                     });
                     if !replay.anonymized {
@@ -5972,9 +5946,7 @@ fn build_hand_replay_json(
                 })
                 .collect();
             serde_json::json!({
-                "server_seed": proof.server_seed,
                 "server_commit": proof.server_commit,
-                "final_seed": proof.final_seed,
                 "contributions": contribs,
                 "verification": verification,
             })
