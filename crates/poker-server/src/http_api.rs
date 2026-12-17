@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::header::HeaderName;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -635,6 +635,7 @@ pub fn build_router(
         .route("/v1/billing/promo-codes", post(create_promo_code_handler))
         .route("/v1/webhooks/apple", post(apple_webhook_handler))
         .route("/v1/webhooks/google", post(google_webhook_handler))
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -715,9 +716,33 @@ pub(crate) async fn serve_production(
             .with_graceful_shutdown(shutdown_signal)
             .await;
     } else {
-        let _ = axum::serve(listener, app)
+        let nodelay_listener = NoDelayTcpListener(listener);
+        let _ = axum::serve(nodelay_listener, app)
             .with_graceful_shutdown(shutdown_signal)
             .await;
+    }
+}
+
+struct NoDelayTcpListener(TcpListener);
+
+impl axum::serve::Listener for NoDelayTcpListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((tcp, peer)) => {
+                    let _ = tcp.set_nodelay(true);
+                    return (tcp, peer);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
     }
 }
 
@@ -771,6 +796,14 @@ impl axum::serve::Listener for TlsStreamListener {
 
 #[derive(Clone, Copy, Debug)]
 struct PeerAddr(SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, NoDelayTcpListener>>
+    for PeerAddr
+{
+    fn connect_info(target: axum::serve::IncomingStream<'_, NoDelayTcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
 
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>>
     for PeerAddr
@@ -1075,7 +1108,12 @@ async fn ws_upgrade_handler(
         }
     }
     let ws = match ws {
-        Ok(up) => up,
+        Ok(up) => up
+            .read_buffer_size(8 * 1024)
+            .write_buffer_size(16 * 1024)
+            .max_write_buffer_size(64 * 1024)
+            .max_message_size(64 * 1024)
+            .max_frame_size(32 * 1024),
         Err(rej) => return Ok(rej.into_response()),
     };
     let handle = state.handle.clone();
@@ -1150,9 +1188,21 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
     let mut ping_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let join_deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(join_deadline);
 
     loop {
         tokio::select! {
+            _ = &mut join_deadline, if bound_table.is_none() => {
+                let _ = socket
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 1008u16,
+                        reason: "join_timeout".into(),
+                    })))
+                    .await;
+                outbound.close();
+                break;
+            }
             _ = ping_interval.tick() => {
                 if socket.send(Message::Ping(Bytes::new())).await.is_err() {
                     break;

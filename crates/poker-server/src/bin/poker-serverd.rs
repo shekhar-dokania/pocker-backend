@@ -25,8 +25,22 @@ use poker_server::{
 };
 use poker_wal::{InMemoryWalStore, KeyId, WalStore};
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder
+        .enable_all()
+        .max_blocking_threads(32)
+        .thread_stack_size(1024 * 1024);
+    if let Ok(raw) = std::env::var("POKER_TOKIO_WORKER_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            rt_builder.worker_threads(n.clamp(1, 32));
+        }
+    }
+    let rt = rt_builder.build().expect("failed to build Tokio runtime");
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
     let config = match ServerConfig::from_env() {
         Ok(c) => c,
         Err(e) => {

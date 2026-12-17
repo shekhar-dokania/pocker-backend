@@ -28,20 +28,26 @@ impl PgPoolConfig {
         Self {
             database_url: database_url.into(),
             max_connections: 16,
-            min_connections: 2,
+            min_connections: 1,
             acquire_timeout_secs: 5,
-            idle_timeout_secs: 300,
+            idle_timeout_secs: 120,
             max_lifetime_secs: 1800,
         }
     }
 
-    /// Create configuration from environment overrides (currently `POKER_PG_MAX_CONNECTIONS`, clamped `2..=64`).
+    /// Create configuration from environment overrides (`POKER_PG_MAX_CONNECTIONS` clamped `2..=64`,
+    /// `POKER_PG_MIN_CONNECTIONS` clamped `0..=max_connections`).
     pub fn from_env_with_url(database_url: impl Into<String>) -> Self {
         let mut cfg = Self::new(database_url);
         if let Ok(raw) = std::env::var("POKER_PG_MAX_CONNECTIONS") {
             if let Ok(parsed) = raw.trim().parse::<u32>() {
                 cfg.max_connections = parsed.clamp(2, 64);
                 cfg.min_connections = cfg.min_connections.min(cfg.max_connections);
+            }
+        }
+        if let Ok(raw) = std::env::var("POKER_PG_MIN_CONNECTIONS") {
+            if let Ok(parsed) = raw.trim().parse::<u32>() {
+                cfg.min_connections = parsed.min(cfg.max_connections);
             }
         }
         cfg
