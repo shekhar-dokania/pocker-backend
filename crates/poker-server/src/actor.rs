@@ -991,6 +991,10 @@ struct TableActor {
     active_seed_proofs: HashMap<HandId, HandSeedProof>,
     /// Whether the table was auto-paused on boot recovery so it auto-resumes when players return.
     recovery_auto_paused: bool,
+    /// Brief debounce window (ms) before marking a dropped WS seat `connected = false`.
+    brief_disconnect_grace_ms: u64,
+    /// Pending disconnect deadlines (`UserId -> deadline_ms`) for brief app-switch grace.
+    pending_disconnects: HashMap<UserId, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1094,6 +1098,13 @@ fn configured_all_in_step_override_ms() -> Option<u64> {
     std::env::var("POKER_ALLIN_RUNOUT_STEP_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn configured_brief_disconnect_grace_ms() -> u64 {
+    std::env::var("POKER_BRIEF_DISCONNECT_GRACE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 fn default_stage_delay_ms(
@@ -1207,6 +1218,8 @@ impl TableActor {
             seed_ceremony_timeout_ms: configured_seed_ceremony_timeout_ms(),
             active_seed_proofs,
             recovery_auto_paused: false,
+            brief_disconnect_grace_ms: configured_brief_disconnect_grace_ms(),
+            pending_disconnects: HashMap::new(),
         }
     }
 
@@ -2423,6 +2436,7 @@ impl TableActor {
             }
         }
 
+        self.pending_disconnects.remove(&user_id);
         // Ensure seated user is marked connected if they previously disconnected.
         let is_seated_disconnected = self
             .wal
@@ -2540,6 +2554,11 @@ impl TableActor {
                 .flatten()
                 .any(|s| s.player_id == user_id);
             if is_seated {
+                if self.brief_disconnect_grace_ms > 0 {
+                    self.pending_disconnects
+                        .insert(user_id, t_ms.saturating_add(self.brief_disconnect_grace_ms));
+                    return;
+                }
                 let _ = self
                     .apply_and_broadcast(
                         EngineCommand::SetConnectionState {
@@ -4637,6 +4656,9 @@ impl TableActor {
         if let Some(ceremony) = &self.pending_seed_ceremony {
             wake_at = wake_at.min(ceremony.deadline_ms);
         }
+        for &dl in self.pending_disconnects.values() {
+            wake_at = wake_at.min(dl);
+        }
         if self.pending_runout.is_none() {
             if let Some(dl) = self.wal.state().next_tick_deadline_ms() {
                 wake_at = wake_at.min(dl);
@@ -4681,6 +4703,45 @@ impl TableActor {
     }
 
     async fn on_timer_tick(&mut self, cur_ms: u64) {
+        // Flush any brief-backgrounding disconnect grace deadlines that have expired.
+        if !self.pending_disconnects.is_empty() {
+            let expired: Vec<UserId> = self
+                .pending_disconnects
+                .iter()
+                .filter_map(|(&uid, &dl)| (cur_ms >= dl).then_some(uid))
+                .collect();
+            for uid in expired {
+                self.pending_disconnects.remove(&uid);
+                if self.user_conns.contains_key(&uid) {
+                    continue;
+                }
+                let is_seated_connected = self
+                    .wal
+                    .state()
+                    .seats
+                    .iter()
+                    .flatten()
+                    .any(|s| s.player_id == uid && s.connected);
+                if is_seated_connected {
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::SetConnectionState {
+                                player_id: uid,
+                                connected: false,
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                    if self.wal.state().hand.is_none() && self.eligible_non_leaving_count() < 2 {
+                        self.demote_auto_deal_to_cleanup(cur_ms);
+                    }
+                    self.broadcast_snapshots_to_all(cur_ms);
+                }
+                self.maybe_advance_seed_ceremony(cur_ms).await;
+            }
+        }
+
         // Advance any staged all-in runout ("sweat mode") before touching auto-deal or idle checks.
         if self.pending_runout.is_some() {
             self.advance_pending_runout_if_due(cur_ms).await;
