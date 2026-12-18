@@ -213,9 +213,19 @@ def main():
             raise RuntimeError(f"dev auth failed: {st} {body}")
         tok = body["access_token"]
         uid = body["user_id"]
-        code = f"LOAD{ts % 10000}_{i}"
-        http_req(args.base_url, "POST", "/v1/billing/promo-codes", token=tok, body={"code": code, "amount_centi_credits": 50000})
-        http_req(args.base_url, "POST", "/v1/billing/redeem", token=tok, body={"code": code})
+        for k in range(5):
+            st_p, _, _ = http_req(
+                args.base_url,
+                "POST",
+                "/v1/billing/purchase",
+                token=tok,
+                body={
+                    "product_sku": "pack_regular_45",
+                    "idempotency_key": f"load-{ts}-{i}-{k}",
+                },
+            )
+            if st_p not in (200, 201):
+                break
         users.append((uid, tok))
     print(f"Provisioned {len(users)} synthetic load-test users.")
 
