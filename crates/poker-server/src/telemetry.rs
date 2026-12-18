@@ -99,3 +99,18 @@ pub fn observe_wal_flush_ms(ms: f64) {
 pub fn inc_billing_tick_failure() {
     metrics::counter!("poker_billing_tick_failures_total").increment(1);
 }
+
+/// Increment `poker_ws_connections` gauge.
+pub fn inc_ws_connections() {
+    metrics::gauge!("poker_ws_connections").increment(1.0);
+}
+
+/// Decrement `poker_ws_connections` gauge.
+pub fn dec_ws_connections() {
+    metrics::gauge!("poker_ws_connections").decrement(1.0);
+}
+
+/// Increment `poker_ws_drops_total{reason=...}` counter.
+pub fn inc_ws_drop(reason: &str) {
+    metrics::counter!("poker_ws_drops_total", "reason" => reason.to_owned()).increment(1);
+}

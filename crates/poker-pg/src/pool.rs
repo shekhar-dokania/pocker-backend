@@ -186,6 +186,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "table_recovery_state",
                     include_str!("../../../migrations/0018_table_recovery_state.sql"),
                 ),
+                (
+                    19,
+                    "pm_analytics_views",
+                    include_str!("../../../migrations/0019_pm_analytics_views.sql"),
+                ),
             ];
             Ok(files
                 .iter()

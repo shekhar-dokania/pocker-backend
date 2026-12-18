@@ -1138,6 +1138,7 @@ async fn maybe_fly_replay(
 async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
     let conn_id = handle.allocate_conn_id();
     let outbound = BoundedWsOutbound::new();
+    crate::telemetry::inc_ws_connections();
     let mut bound_table: Option<(TableActorHandle, UserId)> = None;
     let ping_every = crate::ws::ws_keepalive_interval();
     let mut ping_interval =
@@ -1250,6 +1251,7 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
     }
 
     outbound.close();
+    crate::telemetry::dec_ws_connections();
     if let Some((actor, uid)) = bound_table {
         let _ = actor.tx.send(ActorInput::ClientDisconnected {
             conn_id,
@@ -1271,6 +1273,7 @@ async fn send_ws_or_drop(
         Ok(Err(err)) => {
             let msg = err.to_string();
             if msg.contains("WriteBufferFull") || msg.contains("Send queue is full") {
+                crate::telemetry::inc_ws_drop("write_buffer_full");
                 let (table_id, user_id) = bound_table
                     .map(|(a, u)| (Some(a.table_id.0), Some(u.0)))
                     .unwrap_or((None, None));
@@ -1281,10 +1284,13 @@ async fn send_ws_or_drop(
                     error = %msg,
                     "dropping slow WebSocket consumer (WriteBufferFull)"
                 );
+            } else {
+                crate::telemetry::inc_ws_drop("send_error");
             }
             false
         }
         Err(_) => {
+            crate::telemetry::inc_ws_drop("send_timeout");
             let (table_id, user_id) = bound_table
                 .map(|(a, u)| (Some(a.table_id.0), Some(u.0)))
                 .unwrap_or((None, None));
