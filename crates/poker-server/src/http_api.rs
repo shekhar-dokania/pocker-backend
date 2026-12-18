@@ -5903,8 +5903,16 @@ fn build_hand_replay_json(
             .unwrap_or_else(|| "Showdown".to_owned())
     });
 
+    // Only expose the full runout cards + salt when the runout was legitimately dealt to river
+    // (or revealed via rabbit hunt); otherwise return only the commitment hash so preflop/early
+    // folds do not leak undealt cards for free.
+    let board_b_complete = !replay.is_double_board && !replay.is_run_it_twice
+        || replay.board_b.as_ref().is_some_and(|b| b.len() >= 5);
+    let runout_revealed =
+        (replay.board_a.len() >= 5 && board_b_complete) || !replay.rabbit_hunt_cards.is_empty();
+
     let fairness_json = match (&replay.fairness_hash, &replay.fairness_salt) {
-        (Some(hash), Some(salt)) if !hash.is_empty() && !salt.is_empty() => {
+        (Some(hash), Some(salt)) if !hash.is_empty() && !salt.is_empty() && runout_revealed => {
             let runout_strs: Vec<String> = replay
                 .fairness_runout
                 .iter()
@@ -5920,6 +5928,9 @@ fn build_hand_replay_json(
                 "preimage": preimage,
             })
         }
+        (Some(hash), _) if !hash.is_empty() => serde_json::json!({
+            "hash": hash,
+        }),
         _ => serde_json::Value::Null,
     };
 

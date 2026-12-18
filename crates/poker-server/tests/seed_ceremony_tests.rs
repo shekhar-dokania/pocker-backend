@@ -380,7 +380,9 @@ fn full_commit_reveal_ceremony_produces_verified_replay_without_leaking_server_s
     assert_eq!(sc["verification"]["hole_cards_match"], true);
     assert_eq!(sc["verification"]["board_match"], true);
     assert_eq!(sc["verification"]["runout_commitment_valid"], true);
-    assert!(!replay_json["fairness"].is_null());
+    assert!(replay_json["fairness"]["hash"].as_str().is_some());
+    assert!(replay_json["fairness"].get("runout").is_none());
+    assert!(replay_json["fairness"].get("salt").is_none());
 }
 
 #[test]

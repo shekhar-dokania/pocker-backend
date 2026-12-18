@@ -444,6 +444,15 @@ impl HistoryQueryPort for InMemoryHistoryStore {
             if opts.anonymize_names {
                 projected = anonymize_replay(projected, sharer);
             }
+            projected.seed_proof = None;
+            let board_b_complete = !projected.is_double_board && !projected.is_run_it_twice
+                || projected.board_b.as_ref().is_some_and(|b| b.len() >= 5);
+            let runout_revealed = (projected.board_a.len() >= 5 && board_b_complete)
+                || !projected.rabbit_hunt_cards.is_empty();
+            if !runout_revealed {
+                projected.fairness_salt = None;
+                projected.fairness_runout.clear();
+            }
 
             inner.next_share_seq += 1;
             let seq = inner.next_share_seq;
