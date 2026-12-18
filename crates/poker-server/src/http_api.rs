@@ -4179,6 +4179,10 @@ async fn submit_diagnostic_report_handler(
 
     sentry::with_scope(
         |scope| {
+            scope.set_user(Some(sentry::User {
+                id: Some(claims.sub.0.to_string()),
+                ..Default::default()
+            }));
             scope.set_tag("user_id", claims.sub.0.to_string());
             scope.set_tag("platform", &platform);
             scope.set_tag("app_version", &app_version);
