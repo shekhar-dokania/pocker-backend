@@ -40,24 +40,30 @@
     },
     {
       "id": 3,
-      "title": "Hands Completed / min (by Variant)",
+      "title": "Hands Completed (5m, by Variant)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
-      "targets": [{ "expr": "sum by (variant) (rate(poker_hands_completed_total{app=\"$app\"}[5m])) * 60", "legendFormat": "{{variant}}" }]
+      "targets": [{ "expr": "sum by (variant) (increase(poker_hands_completed_total{app=\"$app\"}[5m]))", "legendFormat": "{{variant}}" }]
     },
     {
       "id": 4,
-      "title": "Action Latency p95 (ms)",
+      "title": "Action Latency p50 / p95 (ms)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 5 },
-      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(poker_action_latency_ms_bucket{app=\"$app\"}[5m])) by (le))", "legendFormat": "p95 ms" }]
+      "targets": [
+        { "expr": "poker_action_latency_ms{app=\"$app\", quantile=\"0.95\"}", "legendFormat": "p95 ms" },
+        { "expr": "poker_action_latency_ms{app=\"$app\", quantile=\"0.5\"}", "legendFormat": "p50 ms" }
+      ]
     },
     {
       "id": 5,
-      "title": "WAL Flush Latency p95 (ms)",
+      "title": "WAL Flush Latency p50 / p95 (ms)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
-      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(poker_wal_flush_ms_bucket{app=\"$app\"}[5m])) by (le))", "legendFormat": "WAL p95 ms" }]
+      "targets": [
+        { "expr": "poker_wal_flush_ms{app=\"$app\", quantile=\"0.95\"}", "legendFormat": "WAL p95 ms" },
+        { "expr": "poker_wal_flush_ms{app=\"$app\", quantile=\"0.5\"}", "legendFormat": "WAL p50 ms" }
+      ]
     },
     {
       "id": 6,
