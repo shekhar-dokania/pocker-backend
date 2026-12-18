@@ -2546,15 +2546,21 @@ impl TableActor {
             self.user_conns.remove(&user_id);
             self.clients.remove(&conn_id);
             let t_ms = now_ms();
-            let is_seated = self
+            let seat_idx = self
                 .wal
                 .state()
                 .seats
                 .iter()
-                .flatten()
-                .any(|s| s.player_id == user_id);
-            if is_seated {
-                if self.brief_disconnect_grace_ms > 0 {
+                .position(|s| s.as_ref().is_some_and(|seat| seat.player_id == user_id));
+            let is_acting_seat = seat_idx.is_some_and(|idx| {
+                self.wal
+                    .state()
+                    .hand
+                    .as_ref()
+                    .is_some_and(|h| h.acting_seat == Some(idx as u8))
+            });
+            if seat_idx.is_some() {
+                if self.brief_disconnect_grace_ms > 0 && !is_acting_seat {
                     self.pending_disconnects
                         .insert(user_id, t_ms.saturating_add(self.brief_disconnect_grace_ms));
                     return;

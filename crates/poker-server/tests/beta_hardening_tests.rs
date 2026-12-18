@@ -207,8 +207,8 @@ fn create_verified_user(
 }
 
 #[test]
-fn ws_keepalive_default_interval_is_25s_and_axum_ws_sends_server_ping_and_handles_client_ping() {
-    assert_eq!(DEFAULT_WS_KEEPALIVE_INTERVAL, Duration::from_secs(25));
+fn ws_keepalive_default_interval_is_8s_and_axum_ws_sends_server_ping_and_handles_client_ping() {
+    assert_eq!(DEFAULT_WS_KEEPALIVE_INTERVAL, Duration::from_secs(8));
 
     // Temporarily speed up the keepalive interval for fast test verification.
     std::env::set_var("POKER_WS_PING_INTERVAL_MS", "80");

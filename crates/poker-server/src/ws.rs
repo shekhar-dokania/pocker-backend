@@ -19,9 +19,9 @@ const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Maximum accepted WebSocket payload size (`1 MiB`).
 pub const MAX_WS_PAYLOAD_BYTES: usize = 1024 * 1024;
 
-/// Default server-initiated WebSocket Ping keepalive interval (`25s`), well below
-/// Fly.io's 60s proxy idle timeout so idle/thinking/paused players stay connected.
-pub const DEFAULT_WS_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+/// Default server-initiated WebSocket Ping keepalive interval (`8s`), well below
+/// Fly.io's 60s proxy idle timeout and fast enough to detect half-open mobile drops.
+pub const DEFAULT_WS_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Resolve the active WebSocket Ping keepalive interval (defaults to [`DEFAULT_WS_KEEPALIVE_INTERVAL`]).
 ///
