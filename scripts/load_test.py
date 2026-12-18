@@ -136,14 +136,9 @@ def http_req(base_url: str, method: str, path: str, token: str | None = None, bo
             raw = resp.read()
             ms = (time.monotonic() - t0) * 1000.0
             return resp.status, json.loads(raw) if raw else {}, ms
-    except urllib.error.HTTPError as e:
+    except Exception as e:
         ms = (time.monotonic() - t0) * 1000.0
-        raw = e.read()
-        try:
-            parsed = json.loads(raw) if raw else {}
-        except Exception:
-            parsed = {"raw": raw.decode(errors="replace")}
-        return e.code, parsed, ms
+        return 0, {"error": str(e)}, ms
 
 
 def measure_fly_vm(fly_app: str) -> dict[str, str]:
