@@ -1,0 +1,84 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_POSTGRES",
+      "label": "Production Postgres",
+      "description": "Select your production PostgreSQL datasource",
+      "type": "datasource",
+      "pluginId": "postgres",
+      "pluginName": "PostgreSQL"
+    }
+  ],
+  "title": "AceKicker — CEO & Product Metrics (Production)",
+  "uid": "acekicker-ceo-product-prod",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5m",
+  "time": { "from": "now-30d", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Total Users / 18+ Verified",
+      "type": "stat",
+      "datasource": { "type": "postgres", "uid": "${DS_POSTGRES}" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "rawSql": "SELECT total_users, age_verified_users FROM v_pm_ceo_scorecard;", "format": "table" }]
+    },
+    {
+      "id": 2,
+      "title": "DAU / WAU / MAU (Active Players)",
+      "type": "stat",
+      "datasource": { "type": "postgres", "uid": "${DS_POSTGRES}" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "rawSql": "SELECT dau_players_24h, wau_players_7d, mau_players_30d FROM v_pm_ceo_scorecard;", "format": "table" }]
+    },
+    {
+      "id": 3,
+      "title": "Active Clubs (7d) & Paying Hosts",
+      "type": "stat",
+      "datasource": { "type": "postgres", "uid": "${DS_POSTGRES}" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "rawSql": "SELECT active_clubs_7d, total_clubs, paying_hosts FROM v_pm_ceo_scorecard;", "format": "table" }]
+    },
+    {
+      "id": 4,
+      "title": "IAP Purchased vs Hosting Burn (Centi)",
+      "type": "stat",
+      "datasource": { "type": "postgres", "uid": "${DS_POSTGRES}" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "rawSql": "SELECT iap_centi_purchased, hosting_centi_burned, open_grievances FROM v_pm_ceo_scorecard;", "format": "table" }]
+    },
+    {
+      "id": 5,
+      "title": "Daily Signup -> 18+ -> 24h First Hand Funnel",
+      "type": "timeseries",
+      "datasource": { "type": "postgres", "uid": "${DS_POSTGRES}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "rawSql": "SELECT day_utc AS time, signups, age_verified, activated_within_24h FROM v_pm_funnel_daily ORDER BY day_utc ASC;", "format": "time_series" }]
+    },
+    {
+      "id": 6,
+      "title": "Daily Hands Played & Active Players (by Variant)",
+      "type": "timeseries",
+      "datasource": { "type": "postgres", "uid": "${DS_POSTGRES}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [{ "rawSql": "SELECT day_utc AS time, variant, hands_played, active_players FROM v_pm_engagement_daily ORDER BY day_utc ASC;", "format": "time_series" }]
+    },
+    {
+      "id": 7,
+      "title": "Daily Credit Economy (Minted vs Burned Centi)",
+      "type": "timeseries",
+      "datasource": { "type": "postgres", "uid": "${DS_POSTGRES}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [{ "rawSql": "SELECT day_utc AS time, credits_minted_centi, credits_burned_centi FROM v_pm_credit_economy_daily ORDER BY day_utc ASC;", "format": "time_series" }]
+    },
+    {
+      "id": 8,
+      "title": "Top Clubs by Hands Dealt",
+      "type": "table",
+      "datasource": { "type": "postgres", "uid": "${DS_POSTGRES}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [{ "rawSql": "SELECT club_name, active_members, live_tables, total_hands_dealt FROM v_pm_club_liquidity LIMIT 25;", "format": "table" }]
+    }
+  ]
+}
