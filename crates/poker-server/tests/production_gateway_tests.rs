@@ -1201,3 +1201,108 @@ fn active_tables_supports_gzip_compression_and_async_actor_oneshot_commands() {
 
     handle.shutdown();
 }
+
+#[test]
+fn request_id_middleware_and_diagnostics_report_e2e() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let _ = block_on(auth.request_phone_otp("+14155550943", "127.0.0.1")).unwrap();
+    let code = sms.last_otp_for("+14155550943").unwrap();
+    let sess = auth.verify_phone_otp("+14155550943", &code, None).unwrap();
+    auth.confirm_age_18_plus(sess.account.user_id).unwrap();
+    let tok = sess.tokens.access_token;
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        clubs as Arc<dyn ClubPort>,
+        ledger,
+        billing as Arc<dyn BillingPort>,
+        wal as Arc<dyn WalStore>,
+        history,
+    );
+    let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
+    cfg.rate_limit_rpm = 500;
+    cfg.allow_dev_login = true;
+    let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
+    let addr = handle.local_addr();
+
+    // 1. Auto-generated X-Request-Id is returned on healthz.
+    let (st, head, _) = send_http(addr, "GET", "/healthz", None, None);
+    assert_eq!(st, 200);
+    assert!(
+        head.to_ascii_lowercase().contains("x-request-id: req_"),
+        "expected generated x-request-id header, got:\n{head}"
+    );
+
+    // 2. Client-supplied X-Request-Id is echoed back.
+    let (st, head, _) = send_http_headers(
+        addr,
+        "GET",
+        "/healthz",
+        None,
+        None,
+        &[("X-Request-Id", "client-trace-42")],
+    );
+    assert_eq!(st, 200);
+    assert!(
+        head.to_ascii_lowercase().contains("x-request-id: client-trace-42"),
+        "expected echoed x-request-id header, got:\n{head}"
+    );
+
+    // 3. Unauthenticated POST /v1/diagnostics/report is rejected with 401.
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/diagnostics/report",
+        None,
+        Some(r#"{"summary":"test","platform":"ios","app_version":"1.0","recent_events":[]}"#),
+    );
+    assert_eq!(st, 401);
+
+    // 4. Authenticated POST /v1/diagnostics/report accepts bundle & caps events at 100.
+    let (st, _, _) = send_http(
+        addr,
+        "POST",
+        "/v1/diagnostics/report",
+        Some(&tok),
+        Some(r#"{"summary":"   ","platform":"ios","app_version":"1.0","recent_events":[]}"#),
+    );
+    assert_eq!(st, 400);
+
+    let events: Vec<String> = (0..120).map(|i| format!("ev_{i}")).collect();
+    let payload = serde_json::json!({
+        "table_id": 7,
+        "hand_id": 47,
+        "summary": "WS stalled after resume",
+        "platform": "android",
+        "app_version": "1.0.0",
+        "recent_events": events,
+    })
+    .to_string();
+    let (st, _, body) = send_http(
+        addr,
+        "POST",
+        "/v1/diagnostics/report",
+        Some(&tok),
+        Some(&payload),
+    );
+    assert_eq!(st, 202, "body={}", String::from_utf8_lossy(&body));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["accepted"], true);
+    assert!(json["report_id"].as_str().unwrap_or("").starts_with("diag_"));
+
+    handle.shutdown();
+}

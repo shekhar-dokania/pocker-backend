@@ -18,6 +18,7 @@ where
 {
     sentry_tracing::layer().event_filter(|md| match *md.level() {
         Level::ERROR => EventFilter::Event,
+        Level::WARN => EventFilter::Breadcrumb,
         _ => EventFilter::Ignore,
     })
 }

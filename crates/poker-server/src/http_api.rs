@@ -636,7 +636,9 @@ pub fn build_router(
         .route("/v1/billing/promo-codes", post(create_promo_code_handler))
         .route("/v1/webhooks/apple", post(apple_webhook_handler))
         .route("/v1/webhooks/google", post(google_webhook_handler))
+        .route("/v1/diagnostics/report", post(submit_diagnostic_report_handler))
         .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(middleware::from_fn(request_id_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -4101,6 +4103,111 @@ async fn launch_club_table_handler(
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "table_id": tid.0, "club_id": body.club_id })),
+    ))
+}
+
+#[derive(Deserialize)]
+struct DiagnosticReportPayload {
+    table_id: Option<u64>,
+    hand_id: Option<u64>,
+    platform: String,
+    app_version: String,
+    summary: String,
+    #[serde(default)]
+    recent_events: Vec<String>,
+}
+
+async fn request_id_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    static REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let req_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.is_ascii())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let seq = REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("req_{}_{}", now_ms(), seq)
+        });
+    use tracing::Instrument;
+    let span = tracing::info_span!("http_req", request_id = %req_id);
+    let mut resp = next.run(req).instrument(span).await;
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&req_id) {
+        resp.headers_mut().insert("x-request-id", hv);
+    }
+    resp
+}
+
+async fn submit_diagnostic_report_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<DiagnosticReportPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let summary: String = body.summary.trim().chars().take(500).collect();
+    if summary.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_report",
+            "Diagnostic summary cannot be empty.",
+        ));
+    }
+    let platform: String = body.platform.trim().chars().take(32).collect();
+    let app_version: String = body.app_version.trim().chars().take(32).collect();
+    let events: Vec<String> = body
+        .recent_events
+        .into_iter()
+        .take(100)
+        .map(|s| s.chars().take(256).collect())
+        .collect();
+    let report_id = format!("diag_{}_{}", claims.sub.0, now_ms());
+
+    tracing::info!(
+        user_id = claims.sub.0,
+        table_id = ?body.table_id,
+        hand_id = ?body.hand_id,
+        platform = %platform,
+        app_version = %app_version,
+        event_count = events.len(),
+        report_id = %report_id,
+        "client diagnostic report received"
+    );
+
+    sentry::with_scope(
+        |scope| {
+            scope.set_tag("user_id", claims.sub.0.to_string());
+            scope.set_tag("platform", &platform);
+            scope.set_tag("app_version", &app_version);
+            if let Some(tid) = body.table_id {
+                scope.set_tag("table_id", tid.to_string());
+            }
+            if let Some(hid) = body.hand_id {
+                scope.set_tag("hand_id", hid.to_string());
+            }
+            let timeline: Vec<serde_json::Value> = events
+                .iter()
+                .map(|ev| serde_json::Value::String(ev.clone()))
+                .collect();
+            scope.set_extra("recent_events", serde_json::Value::Array(timeline).into());
+        },
+        || {
+            sentry::capture_message(
+                &format!("[ClientReport:{platform}] {summary}"),
+                sentry::Level::Info,
+            );
+        },
+    );
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "accepted": true,
+            "report_id": report_id,
+        })),
     ))
 }
 
