@@ -2,7 +2,7 @@ app = "club-poker-backend"
 primary_region = "sin"
 kill_signal = "SIGTERM"
 kill_timeout = "20s"
-swap_size_mb = 256
+swap_size_mb = 512
 
 [build]
   dockerfile = "Dockerfile"
@@ -16,23 +16,25 @@ swap_size_mb = 256
   POKER_LOG_JSON = "true"
   POKER_RUN_MIGRATIONS = "true"
   POKER_SHUTDOWN_GRACE_SECS = "15"
-  POKER_RATE_LIMIT_RPM = "600"
-  POKER_PG_MAX_CONNECTIONS = "6"
+  POKER_RATE_LIMIT_RPM = "2400"
+  POKER_PG_MAX_CONNECTIONS = "32"
+  POKER_PG_MIN_CONNECTIONS = "4"
+  POKER_PG_SLOW_ACQUIRE_MS = "100"
   POKER_BRIEF_DISCONNECT_GRACE_MS = "10000"
-  MALLOC_ARENA_MAX = "2"
+  MALLOC_ARENA_MAX = "4"
 
 [http_service]
   internal_port = 8443
   force_https = true
-  auto_stop_machines = "suspend"
+  auto_stop_machines = "off"
   auto_start_machines = true
-  min_machines_running = 0
+  min_machines_running = 1
   processes = ["app"]
 
   [http_service.concurrency]
     type = "connections"
-    hard_limit = 750
-    soft_limit = 500
+    hard_limit = 7500
+    soft_limit = 5000
 
   [[http_service.checks]]
     grace_period = "15s"
@@ -49,8 +51,8 @@ swap_size_mb = 256
     timeout = "5s"
 
 [[vm]]
-  size = "shared-cpu-1x"
-  memory = "256mb"
+  size = "shared-cpu-2x"
+  memory = "512mb"
 
 [[restart]]
   policy = "on-failure"
