@@ -191,6 +191,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "pm_analytics_views",
                     include_str!("../../../migrations/0019_pm_analytics_views.sql"),
                 ),
+                (
+                    20,
+                    "perf_indexes",
+                    include_str!("../../../migrations/0020_perf_indexes.sql"),
+                ),
             ];
             Ok(files
                 .iter()
