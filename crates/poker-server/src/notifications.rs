@@ -546,7 +546,8 @@ pub fn should_deliver_notification(
         "TABLE_PLAYER_KICKED"
         | "LOW_HOSTING_CREDITS"
         | "TABLE_BUYIN_REQUEST"
-        | "TABLE_BUYIN_DECISION" => prefs.table_alerts,
+        | "TABLE_BUYIN_DECISION"
+        | "TABLE_RECOVERED" => prefs.table_alerts,
         _ => true,
     }
 }
@@ -555,7 +556,7 @@ pub fn should_deliver_notification(
 #[must_use]
 pub fn channel_id_for_kind(kind: &str) -> &'static str {
     match kind {
-        "CLUB_TABLE_STARTED" | "TABLE_RESUMED" => "club_games",
+        "CLUB_TABLE_STARTED" | "TABLE_RESUMED" | "TABLE_RECOVERED" => "club_games",
         "CLUB_JOIN_REQUEST"
         | "CLUB_JOIN_DECISION"
         | "TABLE_BUYIN_REQUEST"

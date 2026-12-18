@@ -4096,31 +4096,54 @@ async fn launch_club_table_handler(
             .await;
         });
     }
-    if let (Some(pg_tables), Some(meta)) = (&state.pg_tables, state.handle.table_metadata(tid)) {
-        if let Ok(view) = state.handle.project_table_view_async(tid, None).await {
-            let _ = pg_tables
-                .save_table(&PersistedTableRecord {
-                    table_id: meta.table_id,
-                    table_name: meta.table_name,
-                    club_id: meta.club_id,
-                    owner_id: meta.owner_id,
-                    launched_by: meta.launched_by,
-                    tier: meta.tier,
-                    region: meta.region,
-                    room_code: meta.room_code,
-                    config: view.config,
-                    created_at_ms: meta.created_at_ms,
-                    status: "Active".to_owned(),
-                    terminated_at_ms: None,
-                })
-                .await;
-        }
-    }
+    persist_launched_table(&state, tid).await?;
     telemetry::record_tables_active(state.handle.active_table_count());
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "table_id": tid.0, "club_id": body.club_id })),
     ))
+}
+
+async fn persist_launched_table(state: &ApiState, tid: poker_core::TableId) -> Result<(), ApiError> {
+    let (Some(pg_tables), Some(meta)) = (&state.pg_tables, state.handle.table_metadata(tid)) else {
+        return Ok(());
+    };
+    let view = state.handle.project_table_view_async(tid, None).await?;
+    let rec = PersistedTableRecord {
+        table_id: meta.table_id,
+        table_name: meta.table_name,
+        club_id: meta.club_id,
+        owner_id: meta.owner_id,
+        launched_by: meta.launched_by,
+        tier: meta.tier,
+        region: meta.region,
+        room_code: meta.room_code,
+        config: view.config,
+        created_at_ms: meta.created_at_ms,
+        status: "Active".to_owned(),
+        terminated_at_ms: None,
+        pending_terminate: false,
+        pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
+        next_chip_request_id: 1,
+    };
+    if let Err(first_err) = pg_tables.save_table(&rec).await {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if let Err(second_err) = pg_tables.save_table(&rec).await {
+            tracing::error!(
+                table_id = tid.0,
+                first_error = %first_err,
+                second_error = %second_err,
+                "failed to persist newly launched table; terminating orphan actor"
+            );
+            let _ = state.handle.request_terminate_table_async(tid).await;
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "table_persist_failed",
+                "Failed to persist newly launched table.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn launch_standalone_table_handler(
@@ -4166,26 +4189,7 @@ async fn launch_standalone_table_handler(
         region,
     };
     let (tid, room_code) = state.handle.launch_standalone_table_async(req).await?;
-    if let (Some(pg_tables), Some(meta)) = (&state.pg_tables, state.handle.table_metadata(tid)) {
-        if let Ok(view) = state.handle.project_table_view_async(tid, None).await {
-            let _ = pg_tables
-                .save_table(&PersistedTableRecord {
-                    table_id: meta.table_id,
-                    table_name: meta.table_name,
-                    club_id: meta.club_id,
-                    owner_id: meta.owner_id,
-                    launched_by: meta.launched_by,
-                    tier: meta.tier,
-                    region: meta.region,
-                    room_code: meta.room_code,
-                    config: view.config,
-                    created_at_ms: meta.created_at_ms,
-                    status: "Active".to_owned(),
-                    terminated_at_ms: None,
-                })
-                .await;
-        }
-    }
+    persist_launched_table(&state, tid).await?;
     telemetry::record_tables_active(state.handle.active_table_count());
     Ok((
         StatusCode::CREATED,

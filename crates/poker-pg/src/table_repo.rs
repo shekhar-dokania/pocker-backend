@@ -32,6 +32,12 @@ pub struct PersistedTableRecord {
     pub status: String,
     /// Termination timestamp in milliseconds (if terminated).
     pub terminated_at_ms: Option<u64>,
+    /// Whether host/admin requested termination after the current hand finishes.
+    pub pending_terminate: bool,
+    /// Serialized `Vec<PendingChipRequest>` awaiting floor/host approval.
+    pub pending_chip_requests_json: serde_json::Value,
+    /// Next monotonic `request_id` for pending chip requests.
+    pub next_chip_request_id: u64,
 }
 
 /// Durable per-table player session accounting record.
@@ -193,7 +199,7 @@ impl PgTableRepo {
     /// List all persisted active tables ordered by creation time (used on server boot).
     pub async fn list_tables(&self) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id
              FROM active_tables
              WHERE status = 'Active'
              ORDER BY created_at_ms ASC",
@@ -208,7 +214,7 @@ impl PgTableRepo {
     /// List recently terminated tables ordered by termination time descending.
     pub async fn list_terminated_tables(&self, limit: i64) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id
              FROM active_tables
              WHERE status = 'Terminated'
              ORDER BY COALESCE(terminated_at_ms, created_at_ms) DESC
@@ -225,7 +231,7 @@ impl PgTableRepo {
     /// Fetch a single table record (active or terminated) by `table_id`.
     pub async fn get_table_record(&self, table_id: TableId) -> Result<Option<PersistedTableRecord>, String> {
         let row = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id
              FROM active_tables
              WHERE table_id = $1",
         )
@@ -257,6 +263,11 @@ impl PgTableRepo {
                 .try_get("status")
                 .unwrap_or_else(|_| "Active".to_owned());
             let terminated_at_ms: Option<i64> = row.try_get("terminated_at_ms").ok().flatten();
+            let pending_terminate: bool = row.try_get("pending_terminate").unwrap_or(false);
+            let pending_chip_requests_json: serde_json::Value = row
+                .try_get("pending_chip_requests_json")
+                .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+            let next_chip_request_id: i64 = row.try_get("next_chip_request_id").unwrap_or(1);
 
             let cfg_dto: TableConfigDto =
                 serde_json::from_value(cfg_val).map_err(|e| format!("decode config_json: {e}"))?;
@@ -277,9 +288,37 @@ impl PgTableRepo {
                 created_at_ms: created_at_ms as u64,
                 status,
                 terminated_at_ms: terminated_at_ms.map(|v| v as u64),
+                pending_terminate,
+                pending_chip_requests_json,
+                next_chip_request_id: next_chip_request_id.max(1) as u64,
             });
         }
         Ok(out)
+    }
+
+    /// Persist updated runtime table metadata (`pending_terminate`, `pending_chip_requests`).
+    pub async fn update_table_runtime_state(
+        &self,
+        table_id: TableId,
+        pending_terminate: bool,
+        pending_chip_requests_json: serde_json::Value,
+        next_chip_request_id: u64,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE active_tables
+             SET pending_terminate = $2,
+                 pending_chip_requests_json = $3,
+                 next_chip_request_id = $4
+             WHERE table_id = $1",
+        )
+        .bind(table_id.0 as i64)
+        .bind(pending_terminate)
+        .bind(pending_chip_requests_json)
+        .bind(next_chip_request_id as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg update_table_runtime_state: {e}"))?;
+        Ok(())
     }
 
     /// Mark a table as `Terminated` so it is not restored on boot while keeping its ledger queryable.

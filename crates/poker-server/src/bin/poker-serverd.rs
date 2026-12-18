@@ -118,15 +118,44 @@ async fn async_main() {
             Ok(records) => {
                 let mut restored = 0usize;
                 for rec in records {
-                    if handle.restore_persisted_table(rec).is_ok() {
-                        restored += 1;
+                    let tid = rec.table_id.0;
+                    let mut last_err = None;
+                    for attempt in 1..=3 {
+                        match handle.restore_persisted_table(rec.clone()) {
+                            Ok(()) => {
+                                restored += 1;
+                                last_err = None;
+                                break;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    table_id = tid,
+                                    attempt,
+                                    error = %e,
+                                    "retrying persisted table restore"
+                                );
+                                last_err = Some(e);
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                        }
+                    }
+                    if let Some(e) = last_err {
+                        tracing::error!(
+                            table_id = tid,
+                            error = %e,
+                            "failed to restore persisted active table after retries; aborting boot"
+                        );
+                        std::process::exit(1);
                     }
                 }
                 if restored > 0 {
                     tracing::info!(restored, "restored persisted active tables from PostgreSQL");
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "failed to load persisted active tables"),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to load persisted active tables; aborting boot");
+                std::process::exit(1);
+            }
         }
     }
 

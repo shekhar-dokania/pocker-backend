@@ -3103,3 +3103,565 @@ fn ws_heads_up_all_in_bust_clears_showdown_and_auto_deals_after_reload() {
 
     handle.shutdown();
 }
+
+#[test]
+fn restore_persisted_table_does_not_overwrite_on_wal_read_error() {
+    use poker_core::TableId;
+    use poker_pg::PersistedTableRecord;
+    use poker_server::ServerError;
+    use poker_wal::{BoxFuture, RecoveryBundle, WalEntry, WalError, WalStore};
+
+    struct FailingLoadWal;
+    impl WalStore for FailingLoadWal {
+        fn append(&self, entry: WalEntry) -> BoxFuture<'_, Result<u64, WalError>> {
+            Box::pin(async move { Ok(entry.wal_seq) })
+        }
+        fn save_snapshot(
+            &self,
+            _table_id: TableId,
+            _wal_seq: u64,
+            _snapshot: &[u8],
+        ) -> BoxFuture<'_, Result<(), WalError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn load_recovery_stream(
+            &self,
+            _table_id: TableId,
+        ) -> BoxFuture<'_, Result<RecoveryBundle, WalError>> {
+            Box::pin(async { Err(WalError::CorruptedPayload("simulated pg outage".into())) })
+        }
+        fn scrub_expired_entries(
+            &self,
+            _table_id: TableId,
+            _up_to_seq: u64,
+        ) -> BoxFuture<'_, Result<usize, WalError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    let sms = Arc::new(MockSmsProvider::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        sms,
+        Arc::new(MockOidcVerifier::default()),
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+    let services = ServerServices::from_concrete(
+        auth,
+        clubs,
+        ledger,
+        billing,
+        Arc::new(FailingLoadWal) as Arc<dyn WalStore>,
+        history,
+    );
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+
+    let res = handle.restore_persisted_table(PersistedTableRecord {
+        table_id: TableId(777),
+        table_name: "FailClosed".to_owned(),
+        club_id: None,
+        owner_id: UserId(1),
+        launched_by: UserId(1),
+        tier: TableTier::Standard,
+        region: "sin".to_owned(),
+        room_code: Some("FAIL77".to_owned()),
+        config: default_cfg(Variant::Nlh),
+        created_at_ms: 1_000,
+        status: "Active".to_owned(),
+        terminated_at_ms: None,
+        pending_terminate: false,
+        pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
+        next_chip_request_id: 1,
+    });
+    assert!(
+        matches!(res, Err(ServerError::Wal(_))),
+        "restore_persisted_table must fail closed on non-TableNotFound WAL error, got {res:?}"
+    );
+    assert!(handle.table_metadata(TableId(777)).is_none());
+
+    handle.shutdown();
+}
+
+#[test]
+fn restore_persisted_table_preserves_runtime_state_and_disconnects_seats() {
+    use poker_pg::PersistedTableRecord;
+    use poker_server::{ChipRequestKind, PendingChipRequest};
+
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let sms1 = Arc::new(MockSmsProvider::default());
+    let auth1 = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms1),
+        Arc::new(MockOidcVerifier::default()),
+        AuthServiceConfig::default(),
+    ));
+    let clubs1 = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth1),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger1 = Arc::new(InMemoryClubLedger::default());
+    let billing1 = Arc::new(InMemoryBillingService::new());
+    let history1 = Arc::new(InMemoryHistoryStore::default());
+    let services1 = ServerServices::from_concrete(
+        Arc::clone(&auth1) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs1) as Arc<dyn ClubPort>,
+        ledger1,
+        Arc::clone(&billing1) as Arc<dyn BillingPort>,
+        Arc::clone(&wal) as Arc<dyn poker_wal::WalStore>,
+        history1,
+    );
+    let h1 = PokerServer::start("127.0.0.1:0", services1).unwrap();
+
+    let (host, _) = create_verified_user(&auth1, &sms1, "+919876540001");
+    let (p2, _) = create_verified_user(&auth1, &sms1, "+919876540002");
+    billing1.seed_balance(poker_billing::UserId::from(host.0.to_string()), 1_000);
+    let tid = h1
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(host.0),
+            table_name: "RecoverRuntime".to_owned(),
+            tier: TableTier::Standard,
+            config: default_cfg(Variant::Nlh),
+            region: None,
+        })
+        .unwrap()
+        .0;
+    let meta = h1.table_metadata(tid).unwrap();
+    let cfg = h1.project_table_view(tid, None).unwrap().config;
+
+    let t0 = poker_server::now_ms();
+    h1.apply_table_command(
+        tid,
+        EngineCommand::SeatPlayer {
+            player_id: UserId(host.0),
+            display_name: "HostRec".to_owned(),
+            seat: 0,
+            buyin: 1_000,
+            now_ms: t0,
+        },
+    )
+    .unwrap();
+    h1.apply_table_command(
+        tid,
+        EngineCommand::SeatPlayer {
+            player_id: UserId(p2.0),
+            display_name: "P2Rec".to_owned(),
+            seat: 1,
+            buyin: 1_000,
+            now_ms: t0,
+        },
+    )
+    .unwrap();
+    h1.apply_table_command(
+        tid,
+        EngineCommand::StartHand {
+            rng_seed: [7u8; 32],
+            force_bomb_pot: false,
+            now_ms: t0 + 1,
+        },
+    )
+    .unwrap();
+    h1.shutdown();
+
+    // Boot a fresh server sharing the same WalStore and persisted runtime state.
+    let sms2 = Arc::new(MockSmsProvider::default());
+    let auth2 = Arc::new(InMemoryAuthService::new(
+        sms2,
+        Arc::new(MockOidcVerifier::default()),
+        AuthServiceConfig::default(),
+    ));
+    let clubs2 = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth2),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger2 = Arc::new(InMemoryClubLedger::default());
+    let billing2 = Arc::new(InMemoryBillingService::new());
+    let history2 = Arc::new(InMemoryHistoryStore::default());
+    let services2 = ServerServices::from_concrete(
+        auth2,
+        clubs2,
+        ledger2,
+        billing2,
+        wal as Arc<dyn poker_wal::WalStore>,
+        history2,
+    );
+    let h2 = PokerServer::start("127.0.0.1:0", services2).unwrap();
+
+    let saved_reqs = vec![PendingChipRequest {
+        request_id: 41,
+        kind: ChipRequestKind::Reload,
+        user_id: UserId(p2.0),
+        display_name: "P2Rec".to_owned(),
+        seat: 1,
+        amount: 500,
+        created_at_ms: t0 + 2,
+    }];
+    h2.restore_persisted_table(PersistedTableRecord {
+        table_id: tid,
+        table_name: meta.table_name,
+        club_id: meta.club_id,
+        owner_id: meta.owner_id,
+        launched_by: meta.launched_by,
+        tier: meta.tier,
+        region: meta.region,
+        room_code: meta.room_code,
+        config: cfg,
+        created_at_ms: meta.created_at_ms,
+        status: "Active".to_owned(),
+        terminated_at_ms: None,
+        pending_terminate: true,
+        pending_chip_requests_json: serde_json::to_value(&saved_reqs).unwrap(),
+        next_chip_request_id: 42,
+    })
+    .unwrap();
+
+    let view = h2.project_table_view(tid, None).unwrap();
+    assert!(view.current_hand_id.is_some());
+    assert!(
+        view.seats.iter().flatten().all(|s| !s.connected),
+        "all recovered seats must start disconnected for clean WS reconnect grace"
+    );
+    let ledger_snap = block_on(h2.snapshot_table_ledger_async(tid)).unwrap();
+    assert!(ledger_snap.terminating);
+    let restored_reqs = block_on(h2.list_chip_requests_async(tid)).unwrap();
+    assert_eq!(restored_reqs, saved_reqs);
+
+    h2.shutdown();
+}
+
+#[test]
+fn crash_during_pending_runout_recovers_last_hand_history() {
+    use poker_pg::PersistedTableRecord;
+
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let sms1 = Arc::new(MockSmsProvider::default());
+    let auth1 = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms1),
+        Arc::new(MockOidcVerifier::default()),
+        AuthServiceConfig::default(),
+    ));
+    let clubs1 = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth1),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger1 = Arc::new(InMemoryClubLedger::default());
+    let billing1 = Arc::new(InMemoryBillingService::new());
+    let history1 = Arc::new(InMemoryHistoryStore::default());
+    let services1 = ServerServices::from_concrete(
+        Arc::clone(&auth1) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs1) as Arc<dyn ClubPort>,
+        ledger1,
+        Arc::clone(&billing1) as Arc<dyn BillingPort>,
+        Arc::clone(&wal) as Arc<dyn poker_wal::WalStore>,
+        history1,
+    );
+    let h1 = PokerServer::start("127.0.0.1:0", services1).unwrap();
+
+    let (host, _) = create_verified_user(&auth1, &sms1, "+919876540003");
+    let (p2, _) = create_verified_user(&auth1, &sms1, "+919876540004");
+    billing1.seed_balance(poker_billing::UserId::from(host.0.to_string()), 1_000);
+    let mut launch_cfg = default_cfg(Variant::Nlh);
+    launch_cfg.allow_run_it_twice = false;
+    let tid = h1
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(host.0),
+            table_name: "SweatCrash".to_owned(),
+            tier: TableTier::Standard,
+            config: launch_cfg,
+            region: None,
+        })
+        .unwrap()
+        .0;
+    let meta = h1.table_metadata(tid).unwrap();
+    let cfg = h1.project_table_view(tid, None).unwrap().config;
+
+    // Delay staged runout steps long enough that we crash before `finalize_pending_runout`.
+    h1.set_table_all_in_runout_step_ms(tid, Some(30_000)).unwrap();
+    let t0 = poker_server::now_ms();
+    for (uid, name, seat) in [(host.0, "HostSweat", 0), (p2.0, "P2Sweat", 1)] {
+        h1.apply_table_command(
+            tid,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(uid),
+                display_name: name.to_owned(),
+                seat,
+                buyin: 1_000,
+                now_ms: t0,
+            },
+        )
+        .unwrap();
+    }
+    h1.apply_table_command(
+        tid,
+        EngineCommand::StartHand {
+            rng_seed: [9u8; 32],
+            force_bomb_pot: false,
+            now_ms: t0 + 1,
+        },
+    )
+    .unwrap();
+    // Both players go all-in preflop.
+    for _ in 0..2 {
+        let view = h1.project_table_view(tid, None).unwrap();
+        if let Some(acting_seat) = view.acting_seat {
+            let acting_uid = view.seats[acting_seat as usize].as_ref().unwrap().player_id;
+            let tok = view.turn_token.unwrap_or(0);
+            h1.apply_table_command(
+                tid,
+                EngineCommand::PlayerAction {
+                    player_id: acting_uid,
+                    turn_token: tok,
+                    action: BetAction::RaiseTo(1_000),
+                    now_ms: t0 + 2,
+                },
+            )
+            .or_else(|_| {
+                h1.apply_table_command(
+                    tid,
+                    EngineCommand::PlayerAction {
+                        player_id: acting_uid,
+                        turn_token: tok,
+                        action: BetAction::Call,
+                        now_ms: t0 + 2,
+                    },
+                )
+            })
+            .unwrap();
+        }
+    }
+    h1.shutdown();
+
+    // Recover onto a fresh server with an empty HistoryStore -> `recover_on_boot` must enqueue `last_hand`.
+    let sms2 = Arc::new(MockSmsProvider::default());
+    let auth2 = Arc::new(InMemoryAuthService::new(
+        sms2,
+        Arc::new(MockOidcVerifier::default()),
+        AuthServiceConfig::default(),
+    ));
+    let clubs2 = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth2),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger2 = Arc::new(InMemoryClubLedger::default());
+    let billing2 = Arc::new(InMemoryBillingService::new());
+    let history2 = Arc::new(InMemoryHistoryStore::default());
+    let services2 = ServerServices::from_concrete(
+        auth2,
+        clubs2,
+        ledger2,
+        billing2,
+        wal as Arc<dyn poker_wal::WalStore>,
+        Arc::clone(&history2),
+    );
+    let h2 = PokerServer::start("127.0.0.1:0", services2).unwrap();
+    h2.restore_persisted_table(PersistedTableRecord {
+        table_id: tid,
+        table_name: meta.table_name,
+        club_id: meta.club_id,
+        owner_id: meta.owner_id,
+        launched_by: meta.launched_by,
+        tier: meta.tier,
+        region: meta.region,
+        room_code: meta.room_code,
+        config: cfg,
+        created_at_ms: meta.created_at_ms,
+        status: "Active".to_owned(),
+        terminated_at_ms: None,
+        pending_terminate: false,
+        pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
+        next_chip_request_id: 1,
+    })
+    .unwrap();
+
+    let mut found_history = false;
+    for _ in 0..20 {
+        history2.flush();
+        if history2
+            .last_hand_for_table(tid, UserId(host.0))
+            .unwrap()
+            .is_some()
+        {
+            found_history = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        found_history,
+        "recovered table must enqueue last_hand to HistoryStore after mid-runout crash"
+    );
+
+    h2.shutdown();
+}
+
+#[test]
+fn long_outage_recovery_auto_pauses_notifies_and_resumes_when_players_return() {
+    use poker_pg::PersistedTableRecord;
+    use poker_wal::{SnapshotPolicy, WalTableSession};
+    use std::sync::Mutex;
+
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let sms = Arc::new(MockSmsProvider::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        Arc::new(MockOidcVerifier::default()),
+        AuthServiceConfig::default(),
+    ));
+    let (host, jwt1) = create_verified_user(&auth, &sms, "+919876540005");
+    let (p2, jwt2) = create_verified_user(&auth, &sms, "+919876540006");
+
+    let tid = poker_core::TableId(99_001);
+    let cfg = default_cfg(Variant::Nlh);
+    let t_past = poker_server::now_ms().saturating_sub(25_000);
+    block_on(async {
+        let mut session = WalTableSession::create(
+            poker_server::SharedWalStore(Arc::clone(&wal) as Arc<dyn poker_wal::WalStore>),
+            tid,
+            None,
+            cfg.clone(),
+            t_past,
+            SnapshotPolicy::default(),
+        )
+        .await
+        .unwrap();
+        session
+            .apply_command(
+                EngineCommand::SeatPlayer {
+                    player_id: UserId(host.0),
+                    display_name: "HostOut".to_owned(),
+                    seat: 0,
+                    buyin: 1_000,
+                    now_ms: t_past + 1,
+                },
+                t_past + 1,
+            )
+            .await
+            .unwrap();
+        session
+            .apply_command(
+                EngineCommand::SeatPlayer {
+                    player_id: UserId(p2.0),
+                    display_name: "P2Out".to_owned(),
+                    seat: 1,
+                    buyin: 1_000,
+                    now_ms: t_past + 2,
+                },
+                t_past + 2,
+            )
+            .await
+            .unwrap();
+        session
+            .apply_command(
+                EngineCommand::StartHand {
+                    rng_seed: [11u8; 32],
+                    force_bomb_pot: false,
+                    now_ms: t_past + 3,
+                },
+                t_past + 3,
+            )
+            .await
+            .unwrap();
+    });
+
+    let captured_notifs = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_notifs);
+    let clubs2 = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger2 = Arc::new(InMemoryClubLedger::default());
+    let billing2 = Arc::new(InMemoryBillingService::new());
+    let history2 = Arc::new(InMemoryHistoryStore::default());
+    let mut services2 = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        clubs2,
+        ledger2,
+        billing2,
+        wal as Arc<dyn poker_wal::WalStore>,
+        history2,
+    );
+    services2.on_notify = Some(Arc::new(move |ev| {
+        captured_clone.lock().unwrap().push(ev);
+    }));
+    let h2 = PokerServer::start("127.0.0.1:0", services2).unwrap();
+
+    h2.restore_persisted_table(PersistedTableRecord {
+        table_id: tid,
+        table_name: "OutagePause".to_owned(),
+        club_id: None,
+        owner_id: UserId(host.0),
+        launched_by: UserId(host.0),
+        tier: TableTier::Standard,
+        region: "sin".to_owned(),
+        room_code: Some("OUTG25".to_owned()),
+        config: cfg,
+        created_at_ms: t_past,
+        status: "Active".to_owned(),
+        terminated_at_ms: None,
+        pending_terminate: false,
+        pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
+        next_chip_request_id: 1,
+    })
+    .unwrap();
+
+    // 1. Table must be auto-paused on recovery and TABLE_RECOVERED notification emitted.
+    let mut paused_after_boot = false;
+    for _ in 0..20 {
+        if h2.project_table_view(tid, None).unwrap().paused {
+            paused_after_boot = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(paused_after_boot, "table must auto-pause after >= 15s mid-hand outage");
+
+    let notifs = captured_notifs.lock().unwrap();
+    let rec_notif = notifs
+        .iter()
+        .find(|n| n.kind == "TABLE_RECOVERED")
+        .expect("TABLE_RECOVERED notification must be emitted");
+    assert!(rec_notif.recipient_user_ids.contains(&host.0));
+    assert!(rec_notif.recipient_user_ids.contains(&p2.0));
+    drop(notifs);
+
+    // 2. First player reconnects -> still paused waiting for second in-hand player.
+    let mut c1 = TestWsClient::connect(h2.local_addr());
+    c1.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: tid.0.to_string(),
+        auth_jwt: jwt1.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    assert!(
+        h2.project_table_view(tid, None).unwrap().paused,
+        "table must stay paused until all in-hand players return"
+    );
+
+    // 3. Second player reconnects -> table auto-resumes!
+    let mut c2 = TestWsClient::connect(h2.local_addr());
+    c2.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: tid.0.to_string(),
+        auth_jwt: jwt2.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = c2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    let mut resumed = false;
+    for _ in 0..20 {
+        if !h2.project_table_view(tid, None).unwrap().paused {
+            resumed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(resumed, "table must auto-resume once all in-hand players reconnect");
+
+    h2.shutdown();
+}

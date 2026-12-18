@@ -29,10 +29,11 @@ use poker_proto::{ClientEnvelope, ClientPayload, ProtoMessage};
 use poker_wal::{InMemoryWalStore, WalStore};
 
 use crate::actor::{
-    spawn_new_table_actor, spawn_recovered_table_actor, ActorInput, ActorPorts, AvatarRegistry,
-    ChipRequestKind, DecidedChipRequest, PendingChipRequest, SharedWalStore, TableActorHandle,
+    spawn_new_table_actor, spawn_recovered_table_actor, spawn_recovered_table_actor_with_runtime,
+    ActorInput, ActorPorts, AvatarRegistry, ChipRequestKind, DecidedChipRequest,
+    PendingChipRequest, RecoveredRuntimeState, SharedWalStore, TableActorHandle,
     TableFinalizedHook, TableLedgerSessionEntry, TableLedgerSnapshot, TableMetadata,
-    TableNotificationHook, TableSessionClosedHook, TerminateTableOutcome,
+    TableNotificationHook, TableRuntimeStateHook, TableSessionClosedHook, TerminateTableOutcome,
 };
 use crate::executor::{block_on, now_ms, now_secs, spawn_task};
 use crate::routing::{RegionDirectory, REGION_HYDERABAD, REGION_MUMBAI};
@@ -860,13 +861,21 @@ impl ServerHandle {
             room_code: rec.room_code.clone(),
             created_at_ms: rec.created_at_ms,
         };
-        let actor_handle = match spawn_recovered_table_actor(
+        let pending_chip_requests: Vec<PendingChipRequest> =
+            serde_json::from_value(rec.pending_chip_requests_json.clone()).unwrap_or_default();
+        let runtime_state = RecoveredRuntimeState {
+            pending_terminate: rec.pending_terminate,
+            pending_chip_requests,
+            next_chip_request_id: rec.next_chip_request_id.max(1),
+        };
+        let actor_handle = match spawn_recovered_table_actor_with_runtime(
             self.services.wal.clone(),
             meta.clone(),
             self.services.primary_node_id.clone(),
             self.actor_ports(),
             t_ms,
             0,
+            Some(runtime_state),
         ) {
             Ok((recovered, downtime_ms)) => {
                 tracing::info!(
@@ -876,14 +885,29 @@ impl ServerHandle {
                 );
                 recovered
             }
-            Err(_) => spawn_new_table_actor(
-                self.services.wal.clone(),
-                meta.clone(),
-                rec.config,
-                self.services.primary_node_id.clone(),
-                self.actor_ports(),
-            )
-            .map_err(ServerError::Wal)?,
+            Err(err) if err.contains("no WAL entries found for table") => {
+                tracing::warn!(
+                    table_id = rec.table_id.0,
+                    error = %err,
+                    "no WAL entries found for persisted table; initializing fresh WAL state"
+                );
+                spawn_new_table_actor(
+                    self.services.wal.clone(),
+                    meta.clone(),
+                    rec.config,
+                    self.services.primary_node_id.clone(),
+                    self.actor_ports(),
+                )
+                .map_err(ServerError::Wal)?
+            }
+            Err(err) => {
+                tracing::error!(
+                    table_id = rec.table_id.0,
+                    error = %err,
+                    "WAL recovery failed for persisted table"
+                );
+                return Err(ServerError::Wal(err));
+            }
         };
 
         let mut guard = self.registry.write().expect("registry rwlock poisoned");
@@ -1401,6 +1425,34 @@ impl ServerHandle {
                 });
                 hook
             });
+        let on_runtime_state_changed: Option<TableRuntimeStateHook> =
+            self.pg_tables.as_ref().map(|pg| {
+                let pg = Arc::clone(pg);
+                let hook: TableRuntimeStateHook = Arc::new(
+                    move |tid, pending_terminate, pending_requests, next_request_id| {
+                        let pg = Arc::clone(&pg);
+                        Box::pin(async move {
+                            let reqs_json = serde_json::to_value(&pending_requests)
+                                .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+                            if let Err(err) = pg
+                                .update_table_runtime_state(
+                                    tid,
+                                    pending_terminate,
+                                    reqs_json,
+                                    next_request_id,
+                                )
+                                .await
+                            {
+                                eprintln!(
+                                    "[poker-server] failed to persist table runtime state table={}: {}",
+                                    tid.0, err
+                                );
+                            }
+                        })
+                    },
+                );
+                hook
+            });
         ActorPorts {
             clubs: Arc::clone(&self.services.clubs),
             ledger: Arc::clone(&self.services.ledger),
@@ -1409,6 +1461,7 @@ impl ServerHandle {
             directory: Arc::clone(&self.services.directory),
             moderation: self.services.moderation.clone(),
             on_session_closed,
+            on_runtime_state_changed,
             on_notify: self.services.on_notify.clone(),
             avatars: Arc::clone(&self.services.avatars),
         }

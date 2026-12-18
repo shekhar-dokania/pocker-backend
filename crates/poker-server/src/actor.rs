@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use poker_auth::{ConnId, ModerationContext, ModerationFilter};
@@ -164,7 +165,7 @@ pub type TableFinalizedHook = Arc<
 pub type AvatarRegistry = Arc<std::sync::RwLock<HashMap<UserId, String>>>;
 
 /// Kind of pending chip request awaiting floor/host approval.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ChipRequestKind {
     /// Initial table buy-in / seat request.
     BuyIn,
@@ -183,14 +184,28 @@ impl ChipRequestKind {
     }
 }
 
+mod serde_user_id {
+    use poker_core::UserId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(uid: &UserId, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(uid.0)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<UserId, D::Error> {
+        u64::deserialize(d).map(UserId)
+    }
+}
+
 /// Pending buy-in or reload request queued on a [`TableActor`] when `require_buyin_approval` is enabled.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PendingChipRequest {
     /// Monotonic per-table request identifier.
     pub request_id: u64,
     /// Buy-in or reload.
     pub kind: ChipRequestKind,
     /// Requesting player user ID.
+    #[serde(with = "serde_user_id")]
     pub user_id: UserId,
     /// Display name snapshot.
     pub display_name: String,
@@ -239,6 +254,27 @@ pub struct TableNotificationEvent {
 /// Optional callback invoked by [`TableActor`] to fan out out-of-band notifications.
 pub type TableNotificationHook = Arc<dyn Fn(TableNotificationEvent) + Send + Sync>;
 
+/// Optional callback invoked when `pending_terminate` or `pending_chip_requests` changes.
+pub type TableRuntimeStateHook = Arc<
+    dyn Fn(TableId, bool, Vec<PendingChipRequest>, u64) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Runtime actor state restored from `active_tables` alongside WAL replay.
+#[derive(Clone, Debug, Default)]
+pub struct RecoveredRuntimeState {
+    /// Whether host/admin requested termination after the current hand finishes.
+    pub pending_terminate: bool,
+    /// Pending buy-in / reload requests awaiting floor/host approval.
+    pub pending_chip_requests: Vec<PendingChipRequest>,
+    /// Next monotonic `request_id` for pending chip requests.
+    pub next_chip_request_id: u64,
+}
+
+/// Minimum outage downtime (ms) that triggers automatic mid-hand pause + recovery push notification.
+const RECOVERY_AUTO_PAUSE_DOWNTIME_MS: u64 = 15_000;
+
 /// Port bundle injected into every [`TableActor`].
 #[derive(Clone)]
 pub struct ActorPorts {
@@ -256,6 +292,8 @@ pub struct ActorPorts {
     pub moderation: ModerationFilter,
     /// Optional hook to persist closed per-table player sessions.
     pub on_session_closed: Option<TableSessionClosedHook>,
+    /// Optional hook to persist lightweight actor runtime state (`pending_terminate`, `pending_chip_requests`).
+    pub on_runtime_state_changed: Option<TableRuntimeStateHook>,
     /// Optional hook to emit out-of-band table/billing notifications.
     pub on_notify: Option<TableNotificationHook>,
     /// Live user avatar lookup (`UserId -> avatar_id`).
@@ -709,7 +747,15 @@ pub fn spawn_new_table_actor(
     ))
     .map_err(|e| format!("wal create failed: {e}"))?;
 
-    Ok(spawn_actor_loop(wal_session, metadata, node_id, ports, 0))
+    Ok(spawn_actor_loop(
+        wal_session,
+        metadata,
+        node_id,
+        ports,
+        0,
+        None,
+        None,
+    ))
 }
 
 /// Recover a [`TableActor`] from `WalStore` on a standby node after failover.
@@ -721,6 +767,27 @@ pub fn spawn_recovered_table_actor(
     recovery_now_ms: u64,
     initial_server_seq: u64,
 ) -> Result<(TableActorHandle, u64), String> {
+    spawn_recovered_table_actor_with_runtime(
+        wal_store,
+        metadata,
+        node_id,
+        ports,
+        recovery_now_ms,
+        initial_server_seq,
+        None,
+    )
+}
+
+/// Recover a [`TableActor`] from `WalStore` along with persisted runtime metadata.
+pub fn spawn_recovered_table_actor_with_runtime(
+    wal_store: SharedWalStore,
+    metadata: TableMetadata,
+    node_id: String,
+    ports: ActorPorts,
+    recovery_now_ms: u64,
+    initial_server_seq: u64,
+    runtime_state: Option<RecoveredRuntimeState>,
+) -> Result<(TableActorHandle, u64), String> {
     let (wal_session, downtime_ms) = block_on(WalTableSession::recover(
         wal_store,
         metadata.table_id,
@@ -730,7 +797,15 @@ pub fn spawn_recovered_table_actor(
     ))
     .map_err(|e| format!("wal recover failed: {e}"))?;
 
-    let handle = spawn_actor_loop(wal_session, metadata, node_id, ports, initial_server_seq);
+    let handle = spawn_actor_loop(
+        wal_session,
+        metadata,
+        node_id,
+        ports,
+        initial_server_seq,
+        Some((recovery_now_ms, downtime_ms)),
+        runtime_state,
+    );
     Ok((handle, downtime_ms))
 }
 
@@ -740,6 +815,8 @@ fn spawn_actor_loop(
     node_id: String,
     ports: ActorPorts,
     initial_server_seq: u64,
+    recovery_info: Option<(u64, u64)>,
+    runtime_state: Option<RecoveredRuntimeState>,
 ) -> TableActorHandle {
     let (tx, mut rx) = tokio_mpsc::unbounded_channel();
     let alive = Arc::new(AtomicBool::new(true));
@@ -750,6 +827,17 @@ fn spawn_actor_loop(
     spawn_task(async move {
         let mut actor =
             TableActor::new(wal_session, meta_clone, node_id, ports, initial_server_seq);
+        let mark_seats_disconnected = runtime_state.is_some();
+        if let Some(rt) = runtime_state {
+            actor.pending_terminate = rt.pending_terminate;
+            actor.pending_chip_requests = rt.pending_chip_requests;
+            actor.next_chip_request_id = rt.next_chip_request_id.max(1);
+        }
+        if let Some((rec_ms, downtime_ms)) = recovery_info {
+            actor
+                .recover_on_boot(rec_ms, mark_seats_disconnected, downtime_ms)
+                .await;
+        }
         let mut last_lease_renew_ms = now_ms();
         let mut last_wake_was_timer = false;
 
@@ -784,9 +872,21 @@ fn spawn_actor_loop(
                         }
                         Some(ActorInput::FlushAndShutdown { reply }) => {
                             alive_clone.store(false, Ordering::SeqCst);
-                            actor.flush_pending_runout_now(now_ms()).await;
-                            let _ = actor.wal.save_snapshot(now_ms(), None).await;
+                            let cur_ms = now_ms();
+                            actor.flush_pending_runout_now(cur_ms).await;
+                            let _ = actor.wal.save_snapshot(cur_ms, None).await;
+                            let notice = ServerEnvelope::new(
+                                actor.server_seq,
+                                cur_ms,
+                                ServerPayload::Notice(SessionNotice {
+                                    notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
+                                        message: "Server is restarting — we'll notify you as soon as your table is back."
+                                            .to_owned(),
+                                    })),
+                                }),
+                            );
                             for c in actor.clients.values() {
+                                c.outbound.push_envelope(&notice);
                                 c.outbound.close();
                             }
                             let _ = reply.send(());
@@ -889,6 +989,8 @@ struct TableActor {
     seed_ceremony_timeout_ms: u64,
     /// Authoritative seed ceremony proofs held server-side until each hand completes.
     active_seed_proofs: HashMap<HandId, HandSeedProof>,
+    /// Whether the table was auto-paused on boot recovery so it auto-resumes when players return.
+    recovery_auto_paused: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1104,6 +1206,123 @@ impl TableActor {
             pending_seed_ceremony: None,
             seed_ceremony_timeout_ms: configured_seed_ceremony_timeout_ms(),
             active_seed_proofs,
+            recovery_auto_paused: false,
+        }
+    }
+
+    /// Reconcile in-memory actor state immediately after WAL recovery on boot/failover.
+    async fn recover_on_boot(
+        &mut self,
+        recovery_now_ms: u64,
+        mark_seats_disconnected: bool,
+        downtime_ms: u64,
+    ) {
+        // If the server crashed mid-`pending_runout`, the hand was already committed to WAL
+        // (`last_hand`), but `finalize_pending_runout` never enqueued it to `history_sink`.
+        if self.wal.state().hand.is_none() {
+            if let Some(last) = self.wal.state().last_hand.as_ref() {
+                self.ports
+                    .history_sink
+                    .enqueue_hand_record(last.record.clone());
+            }
+        }
+
+        // On full server boot, no WebSocket clients are attached yet; transition previously
+        // connected seats into `connected = false` so active turns enter `disconnect_grace_ms`
+        // instead of timing out before mobile clients reconnect.
+        if mark_seats_disconnected {
+            let connected_uids: Vec<UserId> = self
+                .wal
+                .state()
+                .seats
+                .iter()
+                .flatten()
+                .filter(|s| s.connected)
+                .map(|s| s.player_id)
+                .collect();
+            for uid in connected_uids {
+                let _ = self
+                    .wal
+                    .apply_command(
+                        EngineCommand::SetConnectionState {
+                            player_id: uid,
+                            connected: false,
+                            now_ms: recovery_now_ms,
+                        },
+                        recovery_now_ms,
+                    )
+                    .await;
+            }
+        }
+
+        if self.wal.state().hand.is_some()
+            && !self.wal.state().paused
+            && downtime_ms >= RECOVERY_AUTO_PAUSE_DOWNTIME_MS
+        {
+            if self
+                .wal
+                .apply_command(
+                    EngineCommand::PauseTable {
+                        reason: "Server recovered from outage — waiting for players to return"
+                            .to_owned(),
+                        now_ms: recovery_now_ms,
+                    },
+                    recovery_now_ms,
+                )
+                .await
+                .is_ok()
+            {
+                self.recovery_auto_paused = true;
+                if let Some(hook) = &self.ports.on_notify {
+                    let mut recipients: Vec<u64> = self
+                        .wal
+                        .state()
+                        .seats
+                        .iter()
+                        .flatten()
+                        .map(|s| s.player_id.0)
+                        .collect();
+                    recipients.push(self.metadata.owner_id.0);
+                    recipients.push(self.metadata.launched_by.0);
+                    recipients.sort_unstable();
+                    recipients.dedup();
+                    hook(TableNotificationEvent {
+                        recipient_user_ids: recipients,
+                        kind: "TABLE_RECOVERED".to_owned(),
+                        club_id: self.metadata.club_id.map(|c| c.0),
+                        table_id: Some(self.metadata.table_id.0),
+                        title: format!("{} is back online", self.metadata.table_name),
+                        body: "Table paused after server recovery. Tap to return to your seat."
+                            .to_owned(),
+                        exclude_user_id: None,
+                    });
+                }
+            }
+        }
+
+        if self.pending_terminate {
+            if self.wal.state().hand.is_none() && self.pending_runout.is_none() {
+                self.terminate_deadline_ms = Some(recovery_now_ms);
+            }
+        } else if self.wal.state().hand.is_none() && !self.wal.state().paused {
+            self.maybe_arm_auto_deal(recovery_now_ms);
+            if self.auto_deal_deadline_ms.is_none()
+                && self.wal.state().phase == TablePhase::BetweenHands
+            {
+                self.demote_auto_deal_to_cleanup(recovery_now_ms);
+            }
+        }
+    }
+
+    fn persist_runtime_state(&self) {
+        if let Some(hook) = &self.ports.on_runtime_state_changed {
+            let fut = hook(
+                self.metadata.table_id,
+                self.pending_terminate,
+                self.pending_chip_requests.clone(),
+                self.next_chip_request_id,
+            );
+            spawn_task(fut);
         }
     }
 
@@ -1682,6 +1901,7 @@ impl TableActor {
         self.pending_terminate = true;
         self.auto_deal_deadline_ms = None;
         self.post_hand_cleanup_deadline_ms = None;
+        self.persist_runtime_state();
         let notice = ServerEnvelope::new(
             self.server_seq,
             t_ms,
@@ -2010,6 +2230,7 @@ impl TableActor {
             created_at_ms: now_ms,
         };
         self.pending_chip_requests.push(req.clone());
+        self.persist_runtime_state();
         self.broadcast_snapshots_to_all(now_ms);
 
         if let Some(hook) = &self.ports.on_notify {
@@ -2054,6 +2275,7 @@ impl TableActor {
             .position(|r| r.request_id == request_id)
             .ok_or_else(|| "chip request not found".to_owned())?;
         let req = self.pending_chip_requests.remove(pos);
+        self.persist_runtime_state();
 
         if approve {
             let apply_res = match req.kind {
@@ -2222,6 +2444,22 @@ impl TableActor {
                 .await;
             if self.wal.state().hand.is_none() {
                 self.maybe_arm_auto_deal(t_ms);
+            }
+            if self.recovery_auto_paused && self.wal.state().paused {
+                let all_in_hand_connected = self.wal.state().hand.is_some()
+                    && self
+                        .wal
+                        .state()
+                        .seats
+                        .iter()
+                        .flatten()
+                        .filter(|s| s.in_hand && !s.folded)
+                        .all(|s| s.connected);
+                if all_in_hand_connected {
+                    let _ = self
+                        .apply_and_broadcast(EngineCommand::ResumeTable { now_ms: t_ms }, t_ms)
+                        .await;
+                }
             }
             self.broadcast_snapshots_to_all(t_ms);
         }
@@ -4047,6 +4285,7 @@ impl TableActor {
                 }
             }
             EngineEvent::TableResumed => {
+                self.recovery_auto_paused = false;
                 self.meter.paused_zero_balance = false;
                 self.meter.idle_elapsed_ms = 0;
                 self.post_hand_cleanup_deadline_ms = None;
