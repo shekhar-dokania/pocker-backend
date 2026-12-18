@@ -2,57 +2,76 @@
   "title": "AceKicker / Club Poker — Product & CTO Dashboard",
   "uid": "acekicker-prod-cto",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "10s",
+  "templating": {
+    "list": [
+      {
+        "name": "app",
+        "label": "Environment",
+        "type": "custom",
+        "query": "club-poker-backend,club-poker-sandbox",
+        "current": {
+          "selected": true,
+          "text": "club-poker-backend",
+          "value": "club-poker-backend"
+        },
+        "options": [
+          { "selected": true, "text": "club-poker-backend", "value": "club-poker-backend" },
+          { "selected": false, "text": "club-poker-sandbox", "value": "club-poker-sandbox" }
+        ]
+      }
+    ]
+  },
   "panels": [
     {
       "id": 1,
       "title": "Active Poker Tables (Live)",
       "type": "stat",
       "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
-      "targets": [{ "expr": "poker_tables_active{app=\"club-poker-backend\"}", "legendFormat": "Tables" }]
+      "targets": [{ "expr": "poker_tables_active{app=\"$app\"}", "legendFormat": "Tables" }]
     },
     {
       "id": 2,
       "title": "Live WebSocket Connections",
       "type": "stat",
       "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
-      "targets": [{ "expr": "poker_ws_connections{app=\"club-poker-backend\"}", "legendFormat": "WS Conns" }]
+      "targets": [{ "expr": "poker_ws_connections{app=\"$app\"}", "legendFormat": "WS Conns" }]
     },
     {
       "id": 3,
       "title": "Hands Completed / min (by Variant)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
-      "targets": [{ "expr": "sum by (variant) (rate(poker_hands_completed_total{app=\"club-poker-backend\"}[5m])) * 60", "legendFormat": "{{variant}}" }]
+      "targets": [{ "expr": "sum by (variant) (rate(poker_hands_completed_total{app=\"$app\"}[5m])) * 60", "legendFormat": "{{variant}}" }]
     },
     {
       "id": 4,
       "title": "Action Latency p95 (ms)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 5 },
-      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(poker_action_latency_ms_bucket{app=\"club-poker-backend\"}[5m])) by (le))", "legendFormat": "p95 ms" }]
+      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(poker_action_latency_ms_bucket{app=\"$app\"}[5m])) by (le))", "legendFormat": "p95 ms" }]
     },
     {
       "id": 5,
       "title": "WAL Flush Latency p95 (ms)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
-      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(poker_wal_flush_ms_bucket{app=\"club-poker-backend\"}[5m])) by (le))", "legendFormat": "WAL p95 ms" }]
+      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(poker_wal_flush_ms_bucket{app=\"$app\"}[5m])) by (le))", "legendFormat": "WAL p95 ms" }]
     },
     {
       "id": 6,
       "title": "WebSocket Drops / min (by Reason)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
-      "targets": [{ "expr": "sum by (reason) (rate(poker_ws_drops_total{app=\"club-poker-backend\"}[5m])) * 60", "legendFormat": "{{reason}}" }]
+      "targets": [{ "expr": "sum by (reason) (rate(poker_ws_drops_total{app=\"$app\"}[5m])) * 60", "legendFormat": "{{reason}}" }]
     },
     {
       "id": 7,
       "title": "Billing Tick Failures / min",
       "type": "timeseries",
       "gridPos": { "h": 6, "w": 12, "x": 0, "y": 16 },
-      "targets": [{ "expr": "rate(poker_billing_tick_failures_total{app=\"club-poker-backend\"}[5m]) * 60", "legendFormat": "failures/min" }]
+      "targets": [{ "expr": "rate(poker_billing_tick_failures_total{app=\"$app\"}[5m]) * 60", "legendFormat": "failures/min" }]
     }
   ]
 }
