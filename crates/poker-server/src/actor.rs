@@ -3513,11 +3513,13 @@ impl TableActor {
 
         let is_explicit_sit_out = matches!(cmd, EngineCommand::SetSitOut { .. });
         let is_tick_cmd = matches!(cmd, EngineCommand::Tick { .. });
+        let wal_t0 = std::time::Instant::now();
         let mut events = self
             .wal
             .apply_command(cmd, timestamp_ms)
             .await
             .map_err(|e| format!("{e}"))?;
+        crate::telemetry::observe_wal_flush_ms(wal_t0.elapsed().as_secs_f64() * 1000.0);
         self.sync_active_fairness_hash();
         for ev in &mut events {
             if let EngineEvent::HandCompleted(rec) = ev {
@@ -4236,6 +4238,9 @@ impl TableActor {
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::HandCompleted(record) => {
+                crate::telemetry::inc_hands_completed(
+                    &format!("{:?}", record.variant).to_ascii_lowercase(),
+                );
                 self.active_seed_proofs.remove(&record.hand_id);
                 self.ports.history_sink.enqueue_hand_record(record.clone());
                 if !self.hand_had_human_action {
