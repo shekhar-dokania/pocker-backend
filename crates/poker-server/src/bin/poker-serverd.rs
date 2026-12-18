@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -137,7 +140,25 @@ async fn async_main() {
 
     tracing::info!(http = %handle.http_url(), ws = %handle.ws_url(), "poker-serverd listening");
 
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let watchdog_path = if std::env::var("POKER_PG_MIN_CONNECTIONS")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some("0")
+    {
+        "/healthz"
+    } else {
+        "/readyz"
+    };
+    let _watchdog = spawn_health_watchdog(
+        &handle.http_url(),
+        watchdog_path,
+        Arc::clone(&shutdown_flag),
+    );
+
     wait_for_shutdown_signal().await;
+    shutdown_flag.store(true, Ordering::Release);
     tracing::info!(grace_secs, "shutdown signal received; draining tables");
     handle
         .shutdown_gracefully(Duration::from_secs(grace_secs))
@@ -381,5 +402,155 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+const WATCHDOG_GRACE_SECS: u64 = 30;
+const WATCHDOG_INTERVAL_SECS: u64 = 15;
+const WATCHDOG_TIMEOUT_SECS: u64 = 3;
+const WATCHDOG_MAX_FAILURES: u32 = 8;
+
+fn parse_loopback_target(http_url: &str) -> Option<SocketAddr> {
+    let rest = http_url.strip_prefix("http://")?;
+    let host_port = rest.split('/').next()?;
+    let addr: SocketAddr = host_port.parse().ok()?;
+    let ip = if addr.ip().is_unspecified() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        addr.ip()
+    };
+    Some(SocketAddr::new(ip, addr.port()))
+}
+
+fn probe_local_http(addr: SocketAddr, path: &str, timeout: Duration) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let status_line = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")
+}
+
+fn evaluate_probe(consecutive_failures: &mut u32, max_failures: u32, ok: bool) -> bool {
+    if ok {
+        *consecutive_failures = 0;
+        false
+    } else {
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        *consecutive_failures >= max_failures
+    }
+}
+
+fn spawn_health_watchdog(
+    http_url: &str,
+    path: &'static str,
+    shutdown_flag: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let addr = parse_loopback_target(http_url)?;
+    std::thread::Builder::new()
+        .name("health-watchdog".to_owned())
+        .spawn(move || {
+            for _ in 0..WATCHDOG_GRACE_SECS {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let mut consecutive_failures = 0u32;
+            let timeout = Duration::from_secs(WATCHDOG_TIMEOUT_SECS);
+            loop {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let ok = probe_local_http(addr, path, timeout);
+                if evaluate_probe(&mut consecutive_failures, WATCHDOG_MAX_FAILURES, ok) {
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tracing::error!(
+                        %addr,
+                        path,
+                        consecutive_failures,
+                        "health watchdog detected sustained failure; exiting for Fly restart"
+                    );
+                    if let Some(client) = sentry::Hub::current().client() {
+                        client.flush(Some(Duration::from_secs(2)));
+                    }
+                    std::process::exit(1);
+                } else if !ok {
+                    tracing::warn!(
+                        %addr,
+                        path,
+                        consecutive_failures,
+                        max_failures = WATCHDOG_MAX_FAILURES,
+                        "health watchdog probe failed"
+                    );
+                }
+                for _ in 0..WATCHDOG_INTERVAL_SECS {
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        })
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn parse_loopback_target_maps_unspecified_and_skips_https() {
+        assert_eq!(
+            parse_loopback_target("http://0.0.0.0:8443"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443))
+        );
+        assert_eq!(parse_loopback_target("https://0.0.0.0:8443"), None);
+    }
+
+    #[test]
+    fn evaluate_probe_resets_on_success_and_triggers_at_threshold() {
+        let mut failures = 0;
+        for _ in 0..7 {
+            assert!(!evaluate_probe(&mut failures, 8, false));
+        }
+        assert_eq!(failures, 7);
+        assert!(!evaluate_probe(&mut failures, 8, true));
+        assert_eq!(failures, 0);
+        for _ in 0..7 {
+            assert!(!evaluate_probe(&mut failures, 8, false));
+        }
+        assert!(evaluate_probe(&mut failures, 8, false));
+    }
+
+    #[test]
+    fn probe_local_http_checks_200_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            for status in ["200 OK", "503 Service Unavailable"] {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut req = [0u8; 256];
+                let _ = sock.read(&mut req);
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                sock.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+
+        assert!(probe_local_http(addr, "/readyz", Duration::from_secs(2)));
+        assert!(!probe_local_http(addr, "/readyz", Duration::from_secs(2)));
+        server.join().expect("join");
     }
 }

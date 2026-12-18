@@ -51,6 +51,11 @@ swap_size_mb = 256
   size = "shared-cpu-1x"
   memory = "256mb"
 
+[[restart]]
+  policy = "on-failure"
+  retries = 10
+  processes = ["app"]
+
 [metrics]
   port = 8443
   path = "/metrics"
