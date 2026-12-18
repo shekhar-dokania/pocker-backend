@@ -9,7 +9,7 @@
     "list": [
       {
         "name": "pg",
-        "label": "Postgres Datasource",
+        "label": "Environment (Postgres)",
         "type": "datasource",
         "query": "postgres"
       }
