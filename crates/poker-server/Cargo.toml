@@ -31,6 +31,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
+sentry = { version = "0.35", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
+sentry-tracing = "0.35"
 
 [lints]
 workspace = true

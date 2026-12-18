@@ -3,29 +3,49 @@
 use std::sync::{Once, OnceLock};
 
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use sentry_tracing::EventFilter;
+use tracing::Level;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 static TRACING_INIT: Once = Once::new();
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 
+fn sentry_error_layer<S>() -> impl tracing_subscriber::Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    sentry_tracing::layer().event_filter(|md| match *md.level() {
+        Level::ERROR => EventFilter::Event,
+        _ => EventFilter::Ignore,
+    })
+}
+
 /// Initialize global structured `tracing` subscriber once per process.
 ///
 /// Respects `RUST_LOG`, defaulting to `info,poker_server=info,poker_pg=info,poker_infra=info`.
+/// Forwards `ERROR`-level events to Sentry when `SENTRY_DSN` is configured.
 pub fn init_tracing(json: bool) {
     TRACING_INIT.call_once(|| {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             EnvFilter::new("info,poker_server=info,poker_pg=info,poker_infra=info")
         });
         if json {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .json()
-                .with_current_span(true)
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .json()
+                        .with_current_span(true),
+                )
+                .with(sentry_error_layer())
                 .try_init();
         } else {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .compact()
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().compact())
+                .with(sentry_error_layer())
                 .try_init();
         }
     });

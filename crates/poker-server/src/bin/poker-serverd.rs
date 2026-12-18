@@ -26,11 +26,12 @@ use poker_server::{
 use poker_wal::{InMemoryWalStore, KeyId, WalStore};
 
 fn main() {
+    let _sentry_guard = init_sentry();
+
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder
         .enable_all()
-        .max_blocking_threads(32)
-        .thread_stack_size(1024 * 1024);
+        .max_blocking_threads(32);
     if let Ok(raw) = std::env::var("POKER_TOKIO_WORKER_THREADS") {
         if let Ok(n) = raw.trim().parse::<usize>() {
             rt_builder.worker_threads(n.clamp(1, 32));
@@ -38,6 +39,35 @@ fn main() {
     }
     let rt = rt_builder.build().expect("failed to build Tokio runtime");
     rt.block_on(async_main());
+}
+
+fn init_sentry() -> sentry::ClientInitGuard {
+    let dsn = std::env::var("SENTRY_DSN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let environment = std::env::var("SENTRY_ENVIRONMENT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let dev_login = std::env::var("POKER_ALLOW_DEV_LOGIN")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            if dev_login {
+                "sandbox".to_owned()
+            } else {
+                "production".to_owned()
+            }
+        });
+    sentry::init(sentry::ClientOptions {
+        dsn: dsn.and_then(|raw| raw.parse().ok()),
+        environment: Some(environment.into()),
+        release: sentry::release_name!(),
+        traces_sample_rate: 0.0,
+        send_default_pii: false,
+        ..Default::default()
+    })
 }
 
 async fn async_main() {

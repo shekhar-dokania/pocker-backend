@@ -1157,30 +1157,34 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
                 break;
             }
             _ = ping_interval.tick() => {
-                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                if !send_ws_or_drop(&mut socket, Message::Ping(Bytes::new()), conn_id.0, bound_table.as_ref()).await {
                     break;
                 }
             }
             outbound_item = outbound.pop_async() => {
                 match outbound_item {
                     OutboundItem::Frame(WsOpcode::Binary, bytes) => {
-                        if socket.send(Message::Binary(bytes.into())).await.is_err() {
+                        if !send_ws_or_drop(&mut socket, Message::Binary(bytes.into()), conn_id.0, bound_table.as_ref()).await {
                             break;
                         }
                     }
                     OutboundItem::Frame(WsOpcode::Ping, data) => {
-                        if socket.send(Message::Ping(data.into())).await.is_err() {
+                        if !send_ws_or_drop(&mut socket, Message::Ping(data.into()), conn_id.0, bound_table.as_ref()).await {
                             break;
                         }
                     }
                     OutboundItem::Frame(WsOpcode::Pong, data) => {
-                        if socket.send(Message::Pong(data.into())).await.is_err() {
+                        if !send_ws_or_drop(&mut socket, Message::Pong(data.into()), conn_id.0, bound_table.as_ref()).await {
                             break;
                         }
                     }
                     OutboundItem::Frame(_, _) => {}
                     OutboundItem::Close => {
-                        let _ = socket.send(Message::Close(None)).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            socket.send(Message::Close(None)),
+                        )
+                        .await;
                         break;
                     }
                 }
@@ -1243,13 +1247,55 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
         }
     }
 
+    outbound.close();
     if let Some((actor, uid)) = bound_table {
         let _ = actor.tx.send(ActorInput::ClientDisconnected {
             conn_id,
             user_id: uid,
         });
     }
-    outbound.close();
+}
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn send_ws_or_drop(
+    socket: &mut WebSocket,
+    msg: Message,
+    conn_id: u64,
+    bound_table: Option<&(TableActorHandle, UserId)>,
+) -> bool {
+    match tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            if msg.contains("WriteBufferFull") || msg.contains("Send queue is full") {
+                let (table_id, user_id) = bound_table
+                    .map(|(a, u)| (Some(a.table_id.0), Some(u.0)))
+                    .unwrap_or((None, None));
+                tracing::warn!(
+                    conn_id,
+                    table_id,
+                    user_id,
+                    error = %msg,
+                    "dropping slow WebSocket consumer (WriteBufferFull)"
+                );
+            }
+            false
+        }
+        Err(_) => {
+            let (table_id, user_id) = bound_table
+                .map(|(a, u)| (Some(a.table_id.0), Some(u.0)))
+                .unwrap_or((None, None));
+            tracing::warn!(
+                conn_id,
+                table_id,
+                user_id,
+                timeout_secs = WS_SEND_TIMEOUT.as_secs(),
+                "dropping slow WebSocket consumer (send timeout)"
+            );
+            false
+        }
+    }
 }
 
 fn escape_html(raw: &str) -> String {

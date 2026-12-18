@@ -28,6 +28,7 @@ EXPOSE 8443
 ENV POKER_BIND_ADDR=0.0.0.0:8443 \
     POKER_LOG_JSON=true \
     POKER_RUN_MIGRATIONS=true \
+    MALLOC_ARENA_MAX=2 \
     RUST_LOG=warn,poker_server=info,poker_serverd=info,poker_infra=info
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \

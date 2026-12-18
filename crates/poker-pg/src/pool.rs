@@ -20,6 +20,8 @@ pub struct PgPoolConfig {
     pub idle_timeout_secs: u64,
     /// Maximum connection lifetime in seconds before clean recycling.
     pub max_lifetime_secs: u64,
+    /// Threshold in milliseconds above which pool connection acquisition logs a warning.
+    pub acquire_slow_threshold_ms: u64,
 }
 
 impl PgPoolConfig {
@@ -32,11 +34,12 @@ impl PgPoolConfig {
             acquire_timeout_secs: 5,
             idle_timeout_secs: 120,
             max_lifetime_secs: 1800,
+            acquire_slow_threshold_ms: 200,
         }
     }
 
     /// Create configuration from environment overrides (`POKER_PG_MAX_CONNECTIONS` clamped `2..=64`,
-    /// `POKER_PG_MIN_CONNECTIONS` clamped `0..=max_connections`).
+    /// `POKER_PG_MIN_CONNECTIONS` clamped `0..=max_connections`, `POKER_PG_SLOW_ACQUIRE_MS` clamped `50..=10_000`).
     pub fn from_env_with_url(database_url: impl Into<String>) -> Self {
         let mut cfg = Self::new(database_url);
         if let Ok(raw) = std::env::var("POKER_PG_MAX_CONNECTIONS") {
@@ -48,6 +51,11 @@ impl PgPoolConfig {
         if let Ok(raw) = std::env::var("POKER_PG_MIN_CONNECTIONS") {
             if let Ok(parsed) = raw.trim().parse::<u32>() {
                 cfg.min_connections = parsed.min(cfg.max_connections);
+            }
+        }
+        if let Ok(raw) = std::env::var("POKER_PG_SLOW_ACQUIRE_MS") {
+            if let Ok(parsed) = raw.trim().parse::<u64>() {
+                cfg.acquire_slow_threshold_ms = parsed.clamp(50, 10_000);
             }
         }
         cfg
@@ -62,6 +70,8 @@ pub async fn connect_and_migrate(cfg: &PgPoolConfig) -> Result<PgPool, sqlx::Err
         .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs))
         .idle_timeout(Some(Duration::from_secs(cfg.idle_timeout_secs)))
         .max_lifetime(Some(Duration::from_secs(cfg.max_lifetime_secs)))
+        .acquire_time_level(log::LevelFilter::Warn)
+        .acquire_slow_threshold(Duration::from_millis(cfg.acquire_slow_threshold_ms))
         .connect(&cfg.database_url)
         .await?;
     run_migrations(&pool).await?;
