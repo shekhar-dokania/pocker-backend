@@ -181,6 +181,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "leaderboard_index",
                     include_str!("../../../migrations/0017_leaderboard_index.sql"),
                 ),
+                (
+                    18,
+                    "table_recovery_state",
+                    include_str!("../../../migrations/0018_table_recovery_state.sql"),
+                ),
             ];
             Ok(files
                 .iter()
