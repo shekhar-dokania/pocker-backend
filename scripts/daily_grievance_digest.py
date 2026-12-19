@@ -489,6 +489,53 @@ def build_html(
 </html>"""
 
 
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
+
+
+def _discover_gemini_models() -> list[str]:
+    if GEMINI_MODEL:
+        return [GEMINI_MODEL]
+    fallback = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(GEMINI_API_KEY)}"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = data.get("models") or []
+    except Exception as exc:
+        print(f"Gemini model discovery failed, using fallback list: {exc}", file=sys.stderr)
+        return fallback
+
+    skip_tokens = ("image", "audio", "tts", "embedding", "live", "native", "computer", "robotics", "veo", "imagen", "gemma")
+    candidates: list[tuple[tuple[int, int, int, int], str]] = []
+    for m in models:
+        methods = m.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        raw_name = str(m.get("name") or "")
+        model_id = raw_name.removeprefix("models/")
+        low = model_id.lower()
+        if "gemini" not in low or "flash" not in low:
+            continue
+        if any(tok in low for tok in skip_tokens):
+            continue
+        is_preview = 1 if ("preview" in low or "exp" in low) else 0
+        is_lite = 1 if "lite" in low else 0
+        match = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+        if match:
+            major = int(match.group(1))
+            minor = int(match.group(2) or 0)
+            score = (major, minor, 0 if not is_lite else -1, 0 if not is_preview else -1)
+        elif low == "gemini-flash-latest":
+            score = (999, 0, 0, 0)
+        else:
+            score = (0, 0, -is_lite, -is_preview)
+        candidates.append((score, model_id))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    ordered = [mid for _, mid in candidates[:5]]
+    return ordered or fallback
+
+
 def maybe_generate_rca_with_gemini(
     issues: list[dict],
     tickets: list[dict],
@@ -541,29 +588,44 @@ def maybe_generate_rca_with_gemini(
         f"GRIEVANCE_TICKETS:\n{json.dumps(ticket_payload, ensure_ascii=False)}"
     )
 
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
-    )
     payload = json.dumps(
         {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
         }
     ).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=35) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        parsed = json.loads(raw_text)
-        bullets = [str(b).strip() for b in (parsed.get("summary_bullets") or []) if str(b).strip()]
-        summary_md = "\n".join(f"- {b}" for b in bullets) if bullets else None
-        rca_map = parsed.get("issues") if isinstance(parsed.get("issues"), dict) else {}
-        return summary_md, rca_map, None
-    except Exception as exc:
-        print(f"Gemini RCA skipped: {exc}", file=sys.stderr)
-        return None, {}, f"AI RCA skipped ({exc})."
+
+    last_err = "No compatible Gemini Flash model found."
+    for model_id in _discover_gemini_models():
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{urllib.parse.quote(model_id)}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
+        )
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=35) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            parsed = json.loads(raw_text)
+            bullets = [str(b).strip() for b in (parsed.get("summary_bullets") or []) if str(b).strip()]
+            summary_md = "\n".join(f"- {b}" for b in bullets) if bullets else None
+            rca_map = parsed.get("issues") if isinstance(parsed.get("issues"), dict) else {}
+            print(f"Gemini RCA succeeded using model: {model_id}")
+            return summary_md, rca_map, None
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:260]
+            last_err = f"{model_id} HTTP {exc.code}: {body}"
+            print(f"Gemini attempt failed ({last_err})", file=sys.stderr)
+            if exc.code in (404, 400):
+                continue
+            break
+        except Exception as exc:
+            last_err = f"{model_id}: {exc}"
+            print(f"Gemini RCA skipped ({last_err})", file=sys.stderr)
+            break
+
+    print(f"Gemini RCA skipped: {last_err}", file=sys.stderr)
+    return None, {}, f"AI RCA skipped ({last_err})."
 
 
 def send_email(subject: str, body_md: str, body_html: str) -> str:
