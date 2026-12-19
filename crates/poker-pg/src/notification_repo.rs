@@ -184,9 +184,7 @@ impl PgNotificationRepo {
             let uid: i64 = row
                 .try_get("user_id")
                 .map_err(|e| format!("user_id col: {e}"))?;
-            let kind: String = row
-                .try_get("kind")
-                .map_err(|e| format!("kind col: {e}"))?;
+            let kind: String = row.try_get("kind").map_err(|e| format!("kind col: {e}"))?;
             let club_id: Option<i64> = row
                 .try_get("club_id")
                 .map_err(|e| format!("club_id col: {e}"))?;
@@ -196,9 +194,7 @@ impl PgNotificationRepo {
             let title: String = row
                 .try_get("title")
                 .map_err(|e| format!("title col: {e}"))?;
-            let body: String = row
-                .try_get("body")
-                .map_err(|e| format!("body col: {e}"))?;
+            let body: String = row.try_get("body").map_err(|e| format!("body col: {e}"))?;
             let payload_json: serde_json::Value = row
                 .try_get("payload_json")
                 .map_err(|e| format!("payload_json col: {e}"))?;
@@ -379,11 +375,7 @@ impl PgNotificationRepo {
     }
 
     /// Delete a specific push token owned by `user_id` (e.g. on logout).
-    pub async fn delete_user_device_token(
-        &self,
-        user_id: u64,
-        token: &str,
-    ) -> Result<(), String> {
+    pub async fn delete_user_device_token(&self, user_id: u64, token: &str) -> Result<(), String> {
         sqlx::query("DELETE FROM user_device_tokens WHERE user_id = $1 AND token = $2")
             .bind(user_id as i64)
             .bind(token)

@@ -11,7 +11,7 @@ use poker_auth::{
 };
 use poker_billing::{BillingPort, InMemoryBillingService, TableTier};
 use poker_clubs::{ClubLimitsConfig, InMemoryClubService};
-use poker_core::{EngineCommand, UserId, Variant, TableConfig};
+use poker_core::{EngineCommand, TableConfig, UserId, Variant};
 use poker_eval::hex_encode;
 use poker_history::InMemoryHistoryStore;
 use poker_ledger::InMemoryClubLedger;
@@ -57,7 +57,9 @@ impl RawWsClient {
             if line.trim().is_empty() {
                 break;
             }
-            if line.to_ascii_lowercase().starts_with("sec-websocket-accept:")
+            if line
+                .to_ascii_lowercase()
+                .starts_with("sec-websocket-accept:")
                 && line.contains(&expected_accept)
             {
                 got_accept = true;
@@ -207,10 +209,9 @@ fn setup_two_player_table() -> (
 
     let (u1, jwt1) = create_verified_user(&auth, &sms, "+15552000001", "Alice");
     let (u2, jwt2) = create_verified_user(&auth, &sms, "+15552000002", "Bob");
-    block_on(billing.grant_starter_credits(
-        poker_billing::UserId::from(u1.0.to_string()),
-        1_700_000_000,
-    ))
+    block_on(
+        billing.grant_starter_credits(poker_billing::UserId::from(u1.0.to_string()), 1_700_000_000),
+    )
     .unwrap();
 
     let (table_id, _code) = handle
@@ -328,7 +329,9 @@ fn full_commit_reveal_ceremony_produces_verified_replay_without_leaking_server_s
     assert!(!events.is_empty());
 
     // Live snapshots must NOT expose server_seed yet, only fairness_hash.
-    let snap_env = c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == 1));
+    let snap_env = c1.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == 1),
+    );
     let snap = match snap_env.payload {
         Some(ServerPayload::Snapshot(s)) => s,
         _ => unreachable!(),
@@ -362,7 +365,10 @@ fn full_commit_reveal_ceremony_produces_verified_replay_without_leaking_server_s
     assert!(sc.get("final_seed").is_none(), "final_seed leaked: {sc}");
     let raw = replay_json.to_string();
     for forbidden in ["\"server_seed\":", "\"final_seed\":", "\"client_secret\":"] {
-        assert!(!raw.contains(forbidden), "`{forbidden}` leaked in replay: {raw}");
+        assert!(
+            !raw.contains(forbidden),
+            "`{forbidden}` leaked in replay: {raw}"
+        );
     }
     for secret in [s1, s2] {
         assert!(
@@ -372,7 +378,10 @@ fn full_commit_reveal_ceremony_produces_verified_replay_without_leaking_server_s
     }
 
     // Public commitments and the server-side verification verdict are still exposed.
-    assert_eq!(sc["server_commit"].as_str().unwrap(), hex_encode(&ev1.server_commit));
+    assert_eq!(
+        sc["server_commit"].as_str().unwrap(),
+        hex_encode(&ev1.server_commit)
+    );
     assert_eq!(sc["contributions"].as_array().unwrap().len(), 2);
     assert_eq!(sc["verification"]["verified"], true);
     assert_eq!(sc["verification"]["server_commit_valid"], true);

@@ -18,8 +18,8 @@ use poker_clubs::{ClubPort, FloorPermission};
 use poker_core::{
     project_view, BetAction, ClubId, EngineCommand, EngineEvent, GrantId, HandId, HandSeedProof,
     PlayerView, PreAction, ProjectedHoleCards, SeedContribution, ShowMask as CoreShowMask,
-    Street as CoreStreet, TableConfig, TableId, TablePhase, TableState, TimelineEventKind,
-    UserId, Variant,
+    Street as CoreStreet, TableConfig, TableId, TablePhase, TableState, TimelineEventKind, UserId,
+    Variant,
 };
 use poker_eval::{compute_all_in_equity_bps, hex_encode, Card, EquityVariant};
 use poker_history::HistorySink;
@@ -30,11 +30,10 @@ use poker_proto::{
     FloorControlKind, GameVariant, HydrationPlan, JoinOrResume, LowCreditsWarning,
     ModerationNotice, Pong, PotView, PreActionKind, RabbitHuntEvent, RevealedHand, RitChoiceKind,
     RitDecisionKind, RitOfferEvent, RitSeatChoice, SeatSeedCommit, SeatSignal, SeatStatus,
-    SeatView, SeedCeremonyEvent, SeedCeremonyPhase,
-    SeedCommitCmd, SeedRevealCmd, ServerEnvelope, ServerPayload, SessionNotice, SessionNoticeKind,
-    ShowMask as ProtoShowMask, SignalMapUpdate, SignalQuality, Street as ProtoStreet, TableDelta,
-    TableDeltaKind, TablePausedNotice, TableSnapshot, TakenOverByNewDevice,
-    DELTA_RING_BUFFER_CAPACITY,
+    SeatView, SeedCeremonyEvent, SeedCeremonyPhase, SeedCommitCmd, SeedRevealCmd, ServerEnvelope,
+    ServerPayload, SessionNotice, SessionNoticeKind, ShowMask as ProtoShowMask, SignalMapUpdate,
+    SignalQuality, Street as ProtoStreet, TableDelta, TableDeltaKind, TablePausedNotice,
+    TableSnapshot, TakenOverByNewDevice, DELTA_RING_BUFFER_CAPACITY,
 };
 use poker_wal::{
     BoxFuture as WalBoxFuture, SnapshotPolicy, WalEntry, WalError, WalSnapshotRecord, WalStore,
@@ -143,7 +142,11 @@ pub enum TerminateTableOutcome {
 
 /// Async callback invoked whenever a player stands up and closes a table session.
 pub type TableSessionClosedHook = Arc<
-    dyn Fn(TableId, Option<ClubId>, TableLedgerSessionEntry) -> Pin<Box<dyn Future<Output = ()> + Send>>
+    dyn Fn(
+            TableId,
+            Option<ClubId>,
+            TableLedgerSessionEntry,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>>
         + Send
         + Sync,
 >;
@@ -584,8 +587,7 @@ impl TableActorHandle {
         self.tx
             .send(ActorInput::ProjectViewAsync { viewer, reply })
             .map_err(|_| "table actor offline".to_owned())?;
-        rx.await
-            .map_err(|_| "table actor dropped reply".to_owned())
+        rx.await.map_err(|_| "table actor dropped reply".to_owned())
     }
 
     /// Trigger a 15-minute billing tick on this table.
@@ -644,9 +646,7 @@ impl TableActorHandle {
 
     /// Override per-step all-in runout pacing for this actor (`Some(0)` disables staging).
     pub fn set_all_in_runout_step_ms(&self, step_ms: Option<u64>) {
-        let _ = self
-            .tx
-            .send(ActorInput::SetAllInRunoutStepMs { step_ms });
+        let _ = self.tx.send(ActorInput::SetAllInRunoutStepMs { step_ms });
     }
 
     /// Submit a pending buy-in or reload request awaiting floor approval.
@@ -1390,12 +1390,10 @@ impl TableActor {
         {
             let prev_cleanup = self.post_hand_cleanup_deadline_ms.take();
             if self.wal.state().last_hand.is_none() {
-                self.auto_deal_deadline_ms =
-                    Some(t_ms.saturating_add(AUTO_DEAL_AFTER_SIT_BACK_MS));
+                self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_AFTER_SIT_BACK_MS));
             } else if self.auto_deal_deadline_ms.is_none() {
-                self.auto_deal_deadline_ms = Some(
-                    prev_cleanup.unwrap_or_else(|| t_ms.saturating_add(AUTO_DEAL_DELAY_MS)),
-                );
+                self.auto_deal_deadline_ms =
+                    Some(prev_cleanup.unwrap_or_else(|| t_ms.saturating_add(AUTO_DEAL_DELAY_MS)));
             }
         }
     }
@@ -1621,29 +1619,26 @@ impl TableActor {
         match ceremony_stage {
             SeedCeremonyStage::Commit => {
                 let state = self.wal.state();
-                let all_committed = self
-                    .pending_seed_ceremony
-                    .as_ref()
-                    .is_some_and(|c| {
-                        c.slots.iter().all(|slot| {
-                            if slot.commit.is_some() {
-                                return true;
-                            }
-                            let still_connected = self.user_conns.contains_key(&slot.player_id);
-                            let still_eligible = state
-                                .seats
-                                .get(slot.seat as usize)
-                                .and_then(|s| s.as_ref())
-                                .is_some_and(|s| {
-                                    s.player_id == slot.player_id
-                                        && s.stack > 0
-                                        && s.connected
-                                        && !s.sitting_out
-                                        && !s.leaving_after_hand
-                                });
-                            !still_connected || !still_eligible
-                        })
-                    });
+                let all_committed = self.pending_seed_ceremony.as_ref().is_some_and(|c| {
+                    c.slots.iter().all(|slot| {
+                        if slot.commit.is_some() {
+                            return true;
+                        }
+                        let still_connected = self.user_conns.contains_key(&slot.player_id);
+                        let still_eligible = state
+                            .seats
+                            .get(slot.seat as usize)
+                            .and_then(|s| s.as_ref())
+                            .is_some_and(|s| {
+                                s.player_id == slot.player_id
+                                    && s.stack > 0
+                                    && s.connected
+                                    && !s.sitting_out
+                                    && !s.leaving_after_hand
+                            });
+                        !still_connected || !still_eligible
+                    })
+                });
                 let expired = self
                     .pending_seed_ceremony
                     .as_ref()
@@ -1866,8 +1861,12 @@ impl TableActor {
             } else if !s.sitting_out && s.consecutive_timeouts > 0 {
                 let limit = poker_core::CONSECUTIVE_TIMEOUTS_FOR_SITOUT;
                 let msg = match s.consecutive_timeouts {
-                    1 => format!("You timed out (1/{limit}). {limit} consecutive timeouts will sit you out."),
-                    n if n + 1 == limit => format!("You timed out ({n}/{limit}). One more timeout will sit you out."),
+                    1 => format!(
+                        "You timed out (1/{limit}). {limit} consecutive timeouts will sit you out."
+                    ),
+                    n if n + 1 == limit => {
+                        format!("You timed out ({n}/{limit}). One more timeout will sit you out.")
+                    }
                     n => format!("You timed out ({n}/{limit})."),
                 };
                 self.send_moderation_notice_to_user(s.player_id, &msg, t_ms);
@@ -2133,7 +2132,8 @@ impl TableActor {
                 now_ms,
                 reply,
             } => {
-                let res = self.submit_chip_request(kind, user_id, display_name, seat, amount, now_ms);
+                let res =
+                    self.submit_chip_request(kind, user_id, display_name, seat, amount, now_ms);
                 let _ = reply.send(res);
             }
             ActorInput::ListChipRequests { reply } => {
@@ -2173,12 +2173,7 @@ impl TableActor {
                 if (seat as usize) >= state.seats.len() {
                     return Err(format!("InvalidSeat({seat})"));
                 }
-                if state
-                    .seats
-                    .iter()
-                    .flatten()
-                    .any(|s| s.player_id == user_id)
-                {
+                if state.seats.iter().flatten().any(|s| s.player_id == user_id) {
                     return Err(format!("PlayerAlreadySeated({})", user_id.0));
                 }
                 if state.seats[seat as usize].is_some() {
@@ -3279,17 +3274,17 @@ impl TableActor {
                     );
                     return;
                 };
-                let actual_seat = self
-                    .wal
-                    .state()
-                    .seats
-                    .iter()
-                    .enumerate()
-                    .find_map(|(idx, slot)| {
-                        slot.as_ref()
-                            .filter(|s| s.player_id == target_uid)
-                            .map(|_| idx as u8)
-                    });
+                let actual_seat =
+                    self.wal
+                        .state()
+                        .seats
+                        .iter()
+                        .enumerate()
+                        .find_map(|(idx, slot)| {
+                            slot.as_ref()
+                                .filter(|s| s.player_id == target_uid)
+                                .map(|_| idx as u8)
+                        });
                 match actual_seat {
                     None => {
                         self.send_moderation_notice_to_conn(
@@ -3621,8 +3616,13 @@ impl TableActor {
                     };
                     self.push_and_broadcast_delta(delta, HashMap::new(), timestamp_ms);
                 } else {
-                    self.process_engine_event(ev, &timed_out_sitout_seats, is_tick_cmd, timestamp_ms)
-                        .await;
+                    self.process_engine_event(
+                        ev,
+                        &timed_out_sitout_seats,
+                        is_tick_cmd,
+                        timestamp_ms,
+                    )
+                    .await;
                 }
             }
             self.pending_runout = Some(runout);
@@ -3768,9 +3768,7 @@ impl TableActor {
 
         match ev {
             EngineEvent::PlayerSeated {
-                player_id,
-                seat,
-                ..
+                player_id, seat, ..
             } => {
                 self.session_started_ms.entry(*player_id).or_insert(t_ms);
                 if let Some(seat_state) = self
@@ -4088,7 +4086,12 @@ impl TableActor {
                     .hand
                     .as_ref()
                     .map(|h| h.board_a.as_slice())
-                    .or_else(|| state.last_hand.as_ref().map(|l| l.record.board_a.as_slice()))
+                    .or_else(|| {
+                        state
+                            .last_hand
+                            .as_ref()
+                            .map(|l| l.record.board_a.as_slice())
+                    })
                     .unwrap_or(&[]);
                 let board_b_slice: &[poker_eval::Card] = state
                     .hand
@@ -4594,7 +4597,11 @@ impl TableActor {
             },
             pots,
             seats,
-            current_bet: if clear_finished_hand { 0 } else { pv.current_bet },
+            current_bet: if clear_finished_hand {
+                0
+            } else {
+                pv.current_bet
+            },
             min_raise_to: if clear_finished_hand {
                 0
             } else {
@@ -4708,7 +4715,10 @@ impl TableActor {
             && !self.pending_terminate
             && (state.seats.iter().any(Option::is_some) || state.hand_counter > 0)
         {
-            wake_at = wake_at.min(self.last_human_activity_ms.saturating_add(self.inactivity_pause_ms));
+            wake_at = wake_at.min(
+                self.last_human_activity_ms
+                    .saturating_add(self.inactivity_pause_ms),
+            );
         }
         wake_at
     }
@@ -5632,12 +5642,15 @@ fn rit_decision_from_state(state: &TableState) -> RitDecisionKind {
     if last.record.is_run_it_twice {
         return RitDecisionKind::Twice;
     }
-    if last
-        .record
-        .timeline
-        .iter()
-        .any(|t| matches!(t.kind, TimelineEventKind::RitConsent { accepted: false, .. }))
-    {
+    if last.record.timeline.iter().any(|t| {
+        matches!(
+            t.kind,
+            TimelineEventKind::RitConsent {
+                accepted: false,
+                ..
+            }
+        )
+    }) {
         return RitDecisionKind::Once;
     }
     RitDecisionKind::None

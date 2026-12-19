@@ -17,9 +17,7 @@ use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
 use poker_history::InMemoryHistoryStore;
 use poker_ledger::InMemoryClubLedger;
 use poker_pg::{connect_and_migrate, PgAuthRepo, PgPoolConfig};
-use poker_server::{
-    ConfigError, PokerServer, ProductionExtras, ServerConfig, ServerServices,
-};
+use poker_server::{ConfigError, PokerServer, ProductionExtras, ServerConfig, ServerServices};
 use poker_wal::{InMemoryWalStore, WalStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -92,8 +90,7 @@ async fn send_json(
         Some(v) => (Some("application/json"), v.to_string()),
         None => (None, String::new()),
     };
-    let (status, _headers, resp_bytes) =
-        send_http_raw(addr, method, path, bearer, ct, &body).await;
+    let (status, _headers, resp_bytes) = send_http_raw(addr, method, path, bearer, ct, &body).await;
     let json = serde_json::from_slice(&resp_bytes).unwrap_or(serde_json::Value::Null);
     (status, json)
 }
@@ -163,7 +160,10 @@ fn server_config_loads_social_auth_env_redacts_secrets_and_validates_ttls() {
     assert!(!dbg.contains("fb-app-secret-value"));
     assert!(!dbg.contains("fb-client-tok-value"));
 
-    assert_eq!(cfg.primary_google_web_client_id().as_deref(), Some("web-g-id"));
+    assert_eq!(
+        cfg.primary_google_web_client_id().as_deref(),
+        Some("web-g-id")
+    );
     assert_eq!(
         cfg.effective_google_client_ids(),
         vec!["web-g-id", "extra-g-id", "ios-g-id", "android-g-id"]
@@ -260,7 +260,10 @@ async fn auth_providers_discovery_and_oauth_callback_relays() {
     .await;
     assert_eq!(st, 303);
     let loc = hdrs.get("location").expect("Location header");
-    assert_eq!(loc, "clubpoker://auth/apple?code=a_code&id_token=a_id&state=st_a");
+    assert_eq!(
+        loc,
+        "clubpoker://auth/apple?code=a_code&id_token=a_id&state=st_a"
+    );
 
     let (st, hdrs, _) = send_http_raw(
         addr,
@@ -546,7 +549,10 @@ async fn social_login_age_refresh_reuse_logout_dev_and_apple_revocation_e2e() {
     assert_eq!(st, 200);
     assert_eq!(dev_auth["provider"], "dev");
     assert_eq!(dev_auth["age_verified_18_plus"], true);
-    assert!(dev_auth["refresh_token"].as_str().unwrap().starts_with("rt_"));
+    assert!(dev_auth["refresh_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("rt_"));
 
     // 5. Globally suspended user gets 403 account_suspended on login.
     let fb_uid = fb_auth["user_id"].as_u64().unwrap();

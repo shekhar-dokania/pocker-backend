@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD};
+use base64::engine::general_purpose::{
+    STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD,
+};
 use base64::Engine as _;
 use poker_auth::{
-    hex_encode, hmac_sha256, sha256, AppleRevocationEventType, AuthError,
-    OAuthCodeExchangeRequest, OidcProvider, SocialAuthVerifierPort,
+    hex_encode, hmac_sha256, sha256, AppleRevocationEventType, AuthError, OAuthCodeExchangeRequest,
+    OidcProvider, SocialAuthVerifierPort,
 };
 use poker_infra::{JwksOidcVerifier, OidcVerifierConfig};
 use ring::rand::SystemRandom;
@@ -86,8 +88,8 @@ fn sign_rsa_jwt(header: &serde_json::Value, claims: &serde_json::Value) -> Strin
 fn generate_ec_p256_jwk_and_key(kid: &str) -> (serde_json::Value, Vec<u8>, String) {
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-        .unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
     let pub_bytes = kp.public_key().as_ref();
     assert_eq!(pub_bytes.len(), 65);
     assert_eq!(pub_bytes[0], 0x04);
@@ -279,8 +281,14 @@ async fn google_jwks_caching_rotation_multi_audience_nonce_and_rejections() {
             let client_id = form.get("client_id").cloned().unwrap_or_default();
             let now = now_secs();
             if client_id == "web-client-1" {
-                assert_eq!(form.get("client_secret").map(String::as_str), Some("web-secret"));
-                assert_eq!(form.get("code_verifier").map(String::as_str), Some("verifier-web"));
+                assert_eq!(
+                    form.get("client_secret").map(String::as_str),
+                    Some("web-secret")
+                );
+                assert_eq!(
+                    form.get("code_verifier").map(String::as_str),
+                    Some("verifier-web")
+                );
             } else if client_id == "ios-client-1" {
                 // Public native client ID must NOT receive web client_secret.
                 assert!(!form.contains_key("client_secret"));
@@ -371,7 +379,9 @@ async fn google_jwks_caching_rotation_multi_audience_nonce_and_rejections() {
         B64_URL_NO_PAD.encode(b"sig")
     );
     assert!(matches!(
-        verifier.verify_oidc_id_token(OidcProvider::Google, &alg_none, None).await,
+        verifier
+            .verify_oidc_id_token(OidcProvider::Google, &alg_none, None)
+            .await,
         Err(AuthError::InvalidOidcToken(_))
     ));
     assert!(matches!(
@@ -390,7 +400,9 @@ async fn google_jwks_caching_rotation_multi_audience_nonce_and_rejections() {
         }),
     );
     assert!(matches!(
-        verifier.verify_oidc_id_token(OidcProvider::Google, &expired_tok, None).await,
+        verifier
+            .verify_oidc_id_token(OidcProvider::Google, &expired_tok, None)
+            .await,
         Err(AuthError::InvalidOidcToken(_))
     ));
     let future_nbf = sign_rsa_jwt(
@@ -404,7 +416,9 @@ async fn google_jwks_caching_rotation_multi_audience_nonce_and_rejections() {
         }),
     );
     assert!(matches!(
-        verifier.verify_oidc_id_token(OidcProvider::Google, &future_nbf, None).await,
+        verifier
+            .verify_oidc_id_token(OidcProvider::Google, &future_nbf, None)
+            .await,
         Err(AuthError::InvalidOidcToken(_))
     ));
 
@@ -704,7 +718,10 @@ async fn facebook_limited_login_oidc_graph_api_and_pkce_code_exchange() {
             assert_eq!(q.get("client_id").map(String::as_str), Some(app_id));
             assert_eq!(q.get("client_secret").map(String::as_str), Some(app_secret));
             assert_eq!(q.get("code").map(String::as_str), Some("fb-code-1"));
-            assert_eq!(q.get("code_verifier").map(String::as_str), Some("fb-pkce-ver"));
+            assert_eq!(
+                q.get("code_verifier").map(String::as_str),
+                Some("fb-pkce-ver")
+            );
             return MockResp {
                 status: 200,
                 body: serde_json::json!({ "access_token": "fb-user-tok-1" }).to_string(),
@@ -742,8 +759,12 @@ async fn facebook_limited_login_oidc_graph_api_and_pkce_code_exchange() {
             };
         }
         if method == "GET" && path == "/graph/me" {
-            let user_tok = q.get("access_token").map(String::as_str).unwrap_or_default();
-            let expected_proof = hex_encode(&hmac_sha256(app_secret.as_bytes(), user_tok.as_bytes()));
+            let user_tok = q
+                .get("access_token")
+                .map(String::as_str)
+                .unwrap_or_default();
+            let expected_proof =
+                hex_encode(&hmac_sha256(app_secret.as_bytes(), user_tok.as_bytes()));
             assert_eq!(
                 q.get("appsecret_proof").map(String::as_str),
                 Some(expected_proof.as_str())
@@ -790,7 +811,9 @@ async fn facebook_limited_login_oidc_graph_api_and_pkce_code_exchange() {
         .expect("Facebook Limited Login OIDC");
     assert_eq!(lim_claims.subject, "fb-limited-sub-1");
     assert!(matches!(
-        limited_only.verify_facebook_access_token("fb-user-tok-1").await,
+        limited_only
+            .verify_facebook_access_token("fb-user-tok-1")
+            .await,
         Err(AuthError::InvalidOidcToken(_))
     ));
 
@@ -829,11 +852,9 @@ async fn facebook_limited_login_oidc_graph_api_and_pkce_code_exchange() {
 async fn ecdsa_p256_short_coordinate_left_padding_and_rsa_leading_zero_jwk() {
     let rng = SystemRandom::new();
     let (short_x_b64, short_y_b64, ec_pkcs8) = loop {
-        let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let kp =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-                .unwrap();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
         let pub_bytes = kp.public_key().as_ref();
         let x = &pub_bytes[1..33];
         let y = &pub_bytes[33..65];
@@ -993,7 +1014,10 @@ async fn float_nbf_rejection_and_cold_start_jwks_coalescing() {
         }));
     }
     for task in tasks {
-        let c = task.await.unwrap().expect("coalesced verification succeeds");
+        let c = task
+            .await
+            .unwrap()
+            .expect("coalesced verification succeeds");
         assert_eq!(c.subject, "coalesce-user");
     }
     assert_eq!(jwks_hits.load(Ordering::SeqCst), 1);

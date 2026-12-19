@@ -60,7 +60,9 @@ impl RawWsClient {
             if line.trim().is_empty() {
                 break;
             }
-            if line.to_ascii_lowercase().starts_with("sec-websocket-accept:")
+            if line
+                .to_ascii_lowercase()
+                .starts_with("sec-websocket-accept:")
                 && line.contains(&expected_accept)
             {
                 got_accept = true;
@@ -293,10 +295,9 @@ fn mid_hand_disconnect_reconnect_gets_fresh_snapshot_and_active_ws_survives_jwt_
     let (u1, jwt1_short) = create_verified_user(&auth, &sms, "+919900010001", "Alice");
     let (u2, jwt2_short) = create_verified_user(&auth, &sms, "+919900010002", "Bob");
 
-    block_on(billing.grant_starter_credits(
-        poker_billing::UserId::from(u1.0.to_string()),
-        1_700_000_000,
-    ))
+    block_on(
+        billing.grant_starter_credits(poker_billing::UserId::from(u1.0.to_string()), 1_700_000_000),
+    )
     .unwrap();
 
     let tcfg = base_table_config();
@@ -423,19 +424,33 @@ fn mid_hand_disconnect_reconnect_gets_fresh_snapshot_and_active_ws_survives_jwt_
 
     // Reconnecting client MUST immediately receive a fresh TableSnapshot with their 2 hole cards,
     // acting_seat = Some(1), and live turn_remaining_ms > 0!
-    let reconn_snap = c2_reconn.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    let reconn_snap =
+        c2_reconn.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
     let snap = match reconn_snap.payload {
         Some(ServerPayload::Snapshot(s)) => s,
         _ => unreachable!(),
     };
     assert_eq!(snap.hand_id, 1);
     assert_eq!(snap.acting_seat, Some(1));
-    assert!(snap.turn_remaining_ms > 0, "expected live remaining turn timer");
-    assert!(!snap.is_disconnect_grace, "grace timer should be cancelled on reconnect");
+    assert!(
+        snap.turn_remaining_ms > 0,
+        "expected live remaining turn timer"
+    );
+    assert!(
+        !snap.is_disconnect_grace,
+        "grace timer should be cancelled on reconnect"
+    );
     let bob_seat = snap.seats.iter().find(|s| s.user_id == u2.0).unwrap();
-    assert_eq!(bob_seat.hole_cards.len(), 2, "reconnected player must see their hole cards");
+    assert_eq!(
+        bob_seat.hole_cards.len(),
+        2,
+        "reconnected player must see their hole cards"
+    );
     let alice_seat = snap.seats.iter().find(|s| s.user_id == u1.0).unwrap();
-    assert!(alice_seat.hole_cards.is_empty(), "opponent hole cards must remain redacted");
+    assert!(
+        alice_seat.hole_cards.is_empty(),
+        "opponent hole cards must remain redacted"
+    );
 
     handle.shutdown();
 }
@@ -476,10 +491,9 @@ fn short_stack_all_in_call_and_auto_deal_recovery_after_bust_topup_and_pause_res
     let u1 = u1_auth.0;
     let u2 = u2_auth.0;
 
-    block_on(billing.grant_starter_credits(
-        poker_billing::UserId::from(u1.to_string()),
-        1_700_000_000,
-    ))
+    block_on(
+        billing.grant_starter_credits(poker_billing::UserId::from(u1.to_string()), 1_700_000_000),
+    )
     .unwrap();
 
     let tcfg = base_table_config();
@@ -603,9 +617,8 @@ fn short_stack_all_in_call_and_auto_deal_recovery_after_bust_topup_and_pause_res
             reason: "Break".into(),
         })),
     }));
-    let _ = c1.recv_until(|e| {
-        matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.is_paused)
-    });
+    let _ =
+        c1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.is_paused));
 
     // If ShortStack busted to 0, top them up before resuming.
     let view = handle.project_table_view(table_id, None).unwrap();
@@ -626,9 +639,8 @@ fn short_stack_all_in_call_and_auto_deal_recovery_after_bust_topup_and_pause_res
             reason: String::new(),
         })),
     }));
-    let resumed = c1.recv_until(|e| {
-        matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if !s.is_paused)
-    });
+    let resumed = c1
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if !s.is_paused));
     assert!(matches!(
         resumed.payload,
         Some(ServerPayload::Snapshot(ref s)) if !s.is_paused
@@ -696,21 +708,49 @@ fn club_table_access_control_blocks_non_members_on_all_endpoints_and_ws() {
 
     // Owner (member) CAN access table view, hands, ledger.
     assert_eq!(
-        send_http(addr, "GET", &format!("/v1/tables/{tid}"), Some(&owner_jwt), None).0,
+        send_http(
+            addr,
+            "GET",
+            &format!("/v1/tables/{tid}"),
+            Some(&owner_jwt),
+            None
+        )
+        .0,
         200
     );
     assert_eq!(
-        send_http(addr, "GET", &format!("/v1/tables/{tid}/hands"), Some(&owner_jwt), None).0,
+        send_http(
+            addr,
+            "GET",
+            &format!("/v1/tables/{tid}/hands"),
+            Some(&owner_jwt),
+            None
+        )
+        .0,
         200
     );
     assert_eq!(
-        send_http(addr, "GET", &format!("/v1/tables/{tid}/ledger"), Some(&owner_jwt), None).0,
+        send_http(
+            addr,
+            "GET",
+            &format!("/v1/tables/{tid}/ledger"),
+            Some(&owner_jwt),
+            None
+        )
+        .0,
         200
     );
 
     // Outsider (non-member) MUST receive 403 on EVERY /v1/tables/{tid}/* endpoint!
     assert_eq!(
-        send_http(addr, "GET", &format!("/v1/tables/{tid}"), Some(&outsider_jwt), None).0,
+        send_http(
+            addr,
+            "GET",
+            &format!("/v1/tables/{tid}"),
+            Some(&outsider_jwt),
+            None
+        )
+        .0,
         403
     );
     assert_eq!(
@@ -725,7 +765,14 @@ fn club_table_access_control_blocks_non_members_on_all_endpoints_and_ws() {
         403
     );
     assert_eq!(
-        send_http(addr, "POST", &format!("/v1/tables/{tid}/stand"), Some(&outsider_jwt), Some("{}")).0,
+        send_http(
+            addr,
+            "POST",
+            &format!("/v1/tables/{tid}/stand"),
+            Some(&outsider_jwt),
+            Some("{}")
+        )
+        .0,
         403
     );
     assert_eq!(
@@ -762,11 +809,25 @@ fn club_table_access_control_blocks_non_members_on_all_endpoints_and_ws() {
         403
     );
     assert_eq!(
-        send_http(addr, "GET", &format!("/v1/tables/{tid}/hands"), Some(&outsider_jwt), None).0,
+        send_http(
+            addr,
+            "GET",
+            &format!("/v1/tables/{tid}/hands"),
+            Some(&outsider_jwt),
+            None
+        )
+        .0,
         403
     );
     assert_eq!(
-        send_http(addr, "GET", &format!("/v1/tables/{tid}/ledger"), Some(&outsider_jwt), None).0,
+        send_http(
+            addr,
+            "GET",
+            &format!("/v1/tables/{tid}/ledger"),
+            Some(&outsider_jwt),
+            None
+        )
+        .0,
         403
     );
 
@@ -806,19 +867,43 @@ fn club_table_access_control_blocks_non_members_on_all_endpoints_and_ws() {
         u16::from_be_bytes([bad_close.payload[0], bad_close.payload[1]]),
         1008
     );
-    assert_eq!(String::from_utf8_lossy(&bad_close.payload[2..]), "unauthorized");
+    assert_eq!(
+        String::from_utf8_lossy(&bad_close.payload[2..]),
+        "unauthorized"
+    );
 
     // Terminate the table and verify outsider is STILL blocked on /hands and /ledger!
     assert_eq!(
-        send_http(addr, "DELETE", &format!("/v1/tables/{tid}"), Some(&owner_jwt), None).0,
+        send_http(
+            addr,
+            "DELETE",
+            &format!("/v1/tables/{tid}"),
+            Some(&owner_jwt),
+            None
+        )
+        .0,
         200
     );
     assert_eq!(
-        send_http(addr, "GET", &format!("/v1/tables/{tid}/hands"), Some(&outsider_jwt), None).0,
+        send_http(
+            addr,
+            "GET",
+            &format!("/v1/tables/{tid}/hands"),
+            Some(&outsider_jwt),
+            None
+        )
+        .0,
         403
     );
     assert_eq!(
-        send_http(addr, "GET", &format!("/v1/tables/{tid}/ledger"), Some(&outsider_jwt), None).0,
+        send_http(
+            addr,
+            "GET",
+            &format!("/v1/tables/{tid}/ledger"),
+            Some(&outsider_jwt),
+            None
+        )
+        .0,
         403
     );
 
@@ -954,8 +1039,7 @@ fn close_table_and_close_club_tables_remove_tables_from_billing_active_tables() 
     .unwrap();
 
     // Create a club + club table and a standalone table.
-    let (club, _invite) =
-        block_on(clubs.create_club(owner_id, "Ephemeral Club", "Host")).unwrap();
+    let (club, _invite) = block_on(clubs.create_club(owner_id, "Ephemeral Club", "Host")).unwrap();
     let club_tid = handle
         .launch_club_table(LaunchClubTableRequest {
             club_id: poker_core::ClubId(club.club_id.0),
@@ -1004,7 +1088,11 @@ fn close_table_and_close_club_tables_remove_tables_from_billing_active_tables() 
     let (st2, w2) = send_http(addr, "GET", "/v1/billing/wallet", Some(&owner_jwt), None);
     assert_eq!(st2, 200);
     let active2 = w2["active_tables"].as_array().expect("active_tables array");
-    assert_eq!(active2.len(), 1, "club table leaked in billing wallet: {w2}");
+    assert_eq!(
+        active2.len(),
+        1,
+        "club table leaked in billing wallet: {w2}"
+    );
     assert_ne!(
         active2[0]["table_id"].as_str(),
         Some(club_tid.0.to_string().as_str())
@@ -1015,7 +1103,10 @@ fn close_table_and_close_club_tables_remove_tables_from_billing_active_tables() 
     let (st3, w3) = send_http(addr, "GET", "/v1/billing/wallet", Some(&owner_jwt), None);
     assert_eq!(st3, 200);
     let active3 = w3["active_tables"].as_array().expect("active_tables array");
-    assert!(active3.is_empty(), "standalone table leaked in billing wallet: {w3}");
+    assert!(
+        active3.is_empty(),
+        "standalone table leaked in billing wallet: {w3}"
+    );
 
     handle.shutdown();
 }

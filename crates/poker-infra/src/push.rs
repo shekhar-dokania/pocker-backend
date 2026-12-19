@@ -302,9 +302,15 @@ impl ApnsFcmPushDispatcher {
         };
 
         let mut data = serde_json::Map::new();
-        data.insert("kind".to_owned(), serde_json::Value::String(msg.kind.clone()));
+        data.insert(
+            "kind".to_owned(),
+            serde_json::Value::String(msg.kind.clone()),
+        );
         if let Some(cid) = msg.club_id {
-            data.insert("club_id".to_owned(), serde_json::Value::String(cid.to_string()));
+            data.insert(
+                "club_id".to_owned(),
+                serde_json::Value::String(cid.to_string()),
+            );
         }
         if let Some(tid) = msg.table_id {
             data.insert(
@@ -407,7 +413,8 @@ impl ApnsFcmPushDispatcher {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_GOOGLE_TOKEN_URL);
-        let assertion = mint_fcm_oauth_assertion(&sa.client_email, &sa.private_key, token_uri, now)?;
+        let assertion =
+            mint_fcm_oauth_assertion(&sa.client_email, &sa.private_key, token_uri, now)?;
 
         let resp = self
             .http
@@ -492,7 +499,10 @@ pub fn mint_apns_jwt(
     let sig = key_pair
         .sign(&rng, signing_input.as_bytes())
         .map_err(|e| format!("apns jwt sign error: {e}"))?;
-    Ok(format!("{signing_input}.{}", B64_URL_NO_PAD.encode(sig.as_ref())))
+    Ok(format!(
+        "{signing_input}.{}",
+        B64_URL_NO_PAD.encode(sig.as_ref())
+    ))
 }
 
 /// Sign an RS256 Google OAuth2 assertion JWT for FCM HTTP v1.
@@ -590,8 +600,8 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref());
         let pem = format!("-----BEGIN PRIVATE KEY-----\\n{b64}\\n-----END PRIVATE KEY-----");
 
-        let jwt = mint_apns_jwt("KEY1234567", "TEAM123456", &pem, 1_700_000_000)
-            .expect("mint_apns_jwt");
+        let jwt =
+            mint_apns_jwt("KEY1234567", "TEAM123456", &pem, 1_700_000_000).expect("mint_apns_jwt");
         let parts: Vec<&str> = jwt.split('.').collect();
         assert_eq!(parts.len(), 3);
         let header_json: serde_json::Value =

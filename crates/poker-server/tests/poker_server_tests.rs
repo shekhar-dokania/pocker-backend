@@ -10,7 +10,9 @@ use std::time::Duration;
 use poker_auth::{
     AuthPort, AuthServiceConfig, InMemoryAuthService, MockOidcVerifier, MockSmsProvider,
 };
-use poker_billing::{BillingNotification, BillingPort, InMemoryBillingService, TableTier, TickOutcome};
+use poker_billing::{
+    BillingNotification, BillingPort, InMemoryBillingService, TableTier, TickOutcome,
+};
 use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
 use poker_core::{
     BetAction, BombPotRule, ClubId, EngineCommand, ProjectedHoleCards, TableConfig, UserId, Variant,
@@ -1232,12 +1234,7 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
         )
         .unwrap();
     handle
-        .apply_table_command(
-            table_id,
-            EngineCommand::Tick {
-                now_ms: 120_000,
-            },
-        )
+        .apply_table_command(table_id, EngineCommand::Tick { now_ms: 120_000 })
         .unwrap();
     assert!(
         !handle.project_table_view(table_id, None).unwrap().paused,
@@ -1256,12 +1253,7 @@ fn inactivity_auto_pause_after_consecutive_afk_hands_and_resume_permissions() {
         )
         .unwrap();
     handle
-        .apply_table_command(
-            table_id,
-            EngineCommand::Tick {
-                now_ms: 200_000,
-            },
-        )
+        .apply_table_command(table_id, EngineCommand::Tick { now_ms: 200_000 })
         .unwrap();
 
     let pause_notice = c2.recv_until(|e| {
@@ -1497,10 +1489,7 @@ fn zero_balance_pause_reconnect_topup_resume_and_unpaid_tick_retry() {
                 if matches!(n.notice, Some(SessionNoticeKind::Moderation(_)))
         )
     });
-    assert!(matches!(
-        mod_notice.payload,
-        Some(ServerPayload::Notice(_))
-    ));
+    assert!(matches!(mod_notice.payload, Some(ServerPayload::Notice(_))));
     assert!(handle.project_table_view(table_id, None).unwrap().paused);
 
     // Top up within the 10-minute grace window via promo redemption (+1000 centi-credits).
@@ -1802,7 +1791,8 @@ fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
     cfg.disconnect_grace_ms = 5_000;
     let mut srv_cfg = ServerConfig::local_dev("127.0.0.1:0");
     srv_cfg.rate_limit_rpm = 500;
-    let handle = PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
+    let handle =
+        PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
     let (table_id, _) = handle
         .launch_standalone_table(LaunchStandaloneTableRequest {
             host_id: UserId(u1.0),
@@ -1976,7 +1966,10 @@ fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
                 if s.seats.iter().any(|st| st.user_id == u1.0 && st.status == SeatStatus::Active)
         )
     });
-    assert!(matches!(snap_back.payload, Some(ServerPayload::Snapshot(_))));
+    assert!(matches!(
+        snap_back.payload,
+        Some(ServerPayload::Snapshot(_))
+    ));
 
     // Disconnect c2 between hands -> u2 shows Disconnected while offline, and on immediate reconnect
     // without missing a hand or timing out, u2 stays SeatStatus::Active!
@@ -2052,7 +2045,10 @@ fn ws_auto_sitout_on_timeout_and_disconnect_preserves_on_reconnect() {
     let v_after_one_offline = handle.project_table_view(table_id, None).unwrap();
     assert!(!v_after_one_offline.seats[1].as_ref().unwrap().sitting_out);
     if let Some(aseat) = v_after_one_offline.acting_seat {
-        let apid = v_after_one_offline.seats[aseat as usize].as_ref().unwrap().player_id;
+        let apid = v_after_one_offline.seats[aseat as usize]
+            .as_ref()
+            .unwrap()
+            .player_id;
         handle
             .apply_table_command(
                 table_id,
@@ -2127,7 +2123,8 @@ fn ws_manager_kick_validates_rejects_ban_and_allows_rejoin() {
 
     let mut srv_cfg = ServerConfig::local_dev("127.0.0.1:0");
     srv_cfg.rate_limit_rpm = 500;
-    let handle = PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
+    let handle =
+        PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
     let (table_id, _) = handle
         .launch_standalone_table(LaunchStandaloneTableRequest {
             host_id: UserId(u1.0),
@@ -2217,7 +2214,10 @@ fn ws_manager_kick_validates_rejects_ban_and_allows_rejoin() {
                 if matches!(n.notice, Some(SessionNoticeKind::Moderation(ref m)) if m.message.contains("seat does not match"))
         )
     });
-    assert!(matches!(mismatch_notice.payload, Some(ServerPayload::Notice(_))));
+    assert!(matches!(
+        mismatch_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
 
     // 3. Start hand, u1 calls so u2 is acting, then manager kicks u2 mid-hand -> auto-folds, ends hand, vacates seat, notifies u2!
     handle
@@ -2255,7 +2255,10 @@ fn ws_manager_kick_validates_rejects_ban_and_allows_rejoin() {
                 if matches!(n.notice, Some(SessionNoticeKind::Moderation(ref m)) if m.message.contains("removed from Seat 2") && m.message.contains("Slow play"))
         )
     });
-    assert!(matches!(kicked_notice.payload, Some(ServerPayload::Notice(_))));
+    assert!(matches!(
+        kicked_notice.payload,
+        Some(ServerPayload::Notice(_))
+    ));
 
     let vacated_snap = c1.recv_until(|e| {
         matches!(
@@ -2264,7 +2267,10 @@ fn ws_manager_kick_validates_rejects_ban_and_allows_rejoin() {
                 if !s.seats.iter().any(|st| st.user_id == u2.0)
         )
     });
-    assert!(matches!(vacated_snap.payload, Some(ServerPayload::Snapshot(_))));
+    assert!(matches!(
+        vacated_snap.payload,
+        Some(ServerPayload::Snapshot(_))
+    ));
 
     // 4. Kicked player can immediately rejoin via HTTP POST /v1/tables/{id}/seat!
     let (status, _) = http_post_json(
@@ -2444,7 +2450,10 @@ fn ws_fold_when_check_available_and_post_hand_timers_and_muck_sync() {
                 if s.post_hand_remaining_ms > 0 && s.post_hand_remaining_ms <= 1_500
         )
     });
-    assert!(matches!(muck_snap.payload, Some(ServerPayload::Snapshot(_))));
+    assert!(matches!(
+        muck_snap.payload,
+        Some(ServerPayload::Snapshot(_))
+    ));
 
     // Winner (c1) sends RabbitHuntCmd -> snapshot broadcast with extended post_hand_remaining_ms > 1_500!
     c1.pending.clear();
@@ -2492,7 +2501,8 @@ fn ws_manual_timebank_and_http_validation() {
 
     let mut srv_cfg = ServerConfig::local_dev("127.0.0.1:0");
     srv_cfg.rate_limit_rpm = 500;
-    let handle = PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
+    let handle =
+        PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
 
     // HTTP validation: timebank_initial_ms > 120_000 rejected with 400!
     let (bad_status, _) = http_post_json(
@@ -2511,7 +2521,8 @@ fn ws_manual_timebank_and_http_validation() {
         r#"{"table_name":"NoTB","max_seats":6,"small_blind":10,"big_blind":20,"min_buyin":200,"max_buyin":2000,"action_clock_ms":15000,"timebank_initial_ms":0}"#,
     );
     assert_eq!(zero_status, 201);
-    let zero_tid: u64 = serde_json::from_slice::<serde_json::Value>(&zero_body).unwrap()["table_id"]
+    let zero_tid: u64 = serde_json::from_slice::<serde_json::Value>(&zero_body).unwrap()
+        ["table_id"]
         .as_u64()
         .unwrap();
     let zero_view = handle
@@ -2645,7 +2656,11 @@ fn ws_manual_timebank_and_http_validation() {
     assert!(ts.turn_remaining_ms > 15_000);
     assert_eq!(ts.timebank_chip_ms, 30_000);
     assert_eq!(
-        ts.seats.iter().find(|s| s.seat == 0).unwrap().timebank_chips,
+        ts.seats
+            .iter()
+            .find(|s| s.seat == 0)
+            .unwrap()
+            .timebank_chips,
         2
     );
 
@@ -2671,7 +2686,10 @@ fn ws_manual_timebank_and_http_validation() {
                     if s.seats.iter().any(|st| st.seat == 0 && st.timebank_chips == expected_remaining_chips)
             )
         });
-        assert!(matches!(snap_stack.payload, Some(ServerPayload::Snapshot(_))));
+        assert!(matches!(
+            snap_stack.payload,
+            Some(ServerPayload::Snapshot(_))
+        ));
     }
 
     // 4th ActivateTimebank when 0 chips remain -> rejected with IllegalAction.
@@ -2725,7 +2743,8 @@ fn ws_kicked_player_cannot_clear_sitout_and_midhand_reconnect_stays_active() {
 
     let mut srv_cfg = ServerConfig::local_dev("127.0.0.1:0");
     srv_cfg.rate_limit_rpm = 500;
-    let handle = PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
+    let handle =
+        PokerServer::start_production(srv_cfg, services, ProductionExtras::default()).unwrap();
     let (table_id, _) = handle
         .launch_standalone_table(LaunchStandaloneTableRequest {
             host_id: UserId(u1.0),
@@ -2736,7 +2755,10 @@ fn ws_kicked_player_cannot_clear_sitout_and_midhand_reconnect_stays_active() {
         })
         .unwrap();
 
-    for (idx, (uid, name)) in [(u1, "Mgr"), (u2, "Reconn"), (u3, "Kicked")].into_iter().enumerate() {
+    for (idx, (uid, name)) in [(u1, "Mgr"), (u2, "Reconn"), (u3, "Kicked")]
+        .into_iter()
+        .enumerate()
+    {
         handle
             .apply_table_command(
                 table_id,
@@ -2887,7 +2909,10 @@ fn ws_kicked_player_cannot_clear_sitout_and_midhand_reconnect_stays_active() {
                     && s.seats.iter().any(|st| st.user_id == u2.0 && st.status == SeatStatus::Folded)
         )
     });
-    assert!(matches!(post_snap.payload, Some(ServerPayload::Snapshot(_))));
+    assert!(matches!(
+        post_snap.payload,
+        Some(ServerPayload::Snapshot(_))
+    ));
 
     handle.shutdown();
 }
@@ -3064,7 +3089,10 @@ fn ws_heads_up_all_in_bust_clears_showdown_and_auto_deals_after_reload() {
                     && s.seats.iter().all(|st| st.hole_cards.is_empty() && st.hole_card_count == 0)
         )
     });
-    assert!(matches!(c1_waiting.payload, Some(ServerPayload::Snapshot(_))));
+    assert!(matches!(
+        c1_waiting.payload,
+        Some(ServerPayload::Snapshot(_))
+    ));
     let c2_waiting = c2.recv_until(|e| {
         matches!(
             e.payload,
@@ -3075,7 +3103,10 @@ fn ws_heads_up_all_in_bust_clears_showdown_and_auto_deals_after_reload() {
                     && s.seats.iter().all(|st| st.hole_cards.is_empty() && st.hole_card_count == 0)
         )
     });
-    assert!(matches!(c2_waiting.payload, Some(ServerPayload::Snapshot(_))));
+    assert!(matches!(
+        c2_waiting.payload,
+        Some(ServerPayload::Snapshot(_))
+    ));
 
     // Busted player reloads chips -> next hand auto-deals cleanly!
     handle
@@ -3099,7 +3130,10 @@ fn ws_heads_up_all_in_bust_clears_showdown_and_auto_deals_after_reload() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    assert!(dealt_hand_2, "table should auto-deal hand 2 after busted player reloads");
+    assert!(
+        dealt_hand_2,
+        "table should auto-deal hand 2 after busted player reloads"
+    );
 
     handle.shutdown();
 }
@@ -3380,7 +3414,8 @@ fn crash_during_pending_runout_recovers_last_hand_history() {
     let cfg = h1.project_table_view(tid, None).unwrap().config;
 
     // Delay staged runout steps long enough that we crash before `finalize_pending_runout`.
-    h1.set_table_all_in_runout_step_ms(tid, Some(30_000)).unwrap();
+    h1.set_table_all_in_runout_step_ms(tid, Some(30_000))
+        .unwrap();
     let t0 = poker_server::now_ms();
     for (uid, name, seat) in [(host.0, "HostSweat", 0), (p2.0, "P2Sweat", 1)] {
         h1.apply_table_command(
@@ -3617,7 +3652,10 @@ fn long_outage_recovery_auto_pauses_notifies_and_resumes_when_players_return() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(paused_after_boot, "table must auto-pause after >= 15s mid-hand outage");
+    assert!(
+        paused_after_boot,
+        "table must auto-pause after >= 15s mid-hand outage"
+    );
 
     let notifs = captured_notifs.lock().unwrap();
     let rec_notif = notifs
@@ -3661,7 +3699,10 @@ fn long_outage_recovery_auto_pauses_notifies_and_resumes_when_players_return() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(resumed, "table must auto-resume once all in-hand players reconnect");
+    assert!(
+        resumed,
+        "table must auto-resume once all in-hand players reconnect"
+    );
 
     h2.shutdown();
 }

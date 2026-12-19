@@ -247,9 +247,9 @@ impl PgAuthRepo {
                         AuthError::InvalidComplianceInput(format!("pg insert linked binding: {e}"))
                     })?;
 
-                    tx.commit()
-                        .await
-                        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit: {e}")))?;
+                    tx.commit().await.map_err(|e| {
+                        AuthError::InvalidComplianceInput(format!("pg commit: {e}"))
+                    })?;
                     return Ok((UserId(existing_uid as u64), false));
                 }
             }
@@ -356,13 +356,12 @@ impl PgAuthRepo {
 
     /// Fetch `(display_name, age_verified_18_plus)` for an existing user.
     pub async fn get_user_profile(&self, user_id: UserId) -> Result<(String, bool), AuthError> {
-        let row = sqlx::query(
-            "SELECT display_name, age_verified_18_plus FROM users WHERE user_id = $1",
-        )
-        .bind(user_id.0 as i64)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get profile: {e}")))?;
+        let row =
+            sqlx::query("SELECT display_name, age_verified_18_plus FROM users WHERE user_id = $1")
+                .bind(user_id.0 as i64)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get profile: {e}")))?;
 
         let Some(row) = row else {
             return Err(AuthError::UserNotFound(user_id));
@@ -438,15 +437,16 @@ impl PgAuthRepo {
             prev_avatar
         };
 
-        let res = sqlx::query(
-            "UPDATE users SET display_name = $2, avatar_id = $3 WHERE user_id = $1",
-        )
-        .bind(user_id.0 as i64)
-        .bind(&next_name)
-        .bind(next_avatar.as_deref())
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg update profile: {e}")))?;
+        let res =
+            sqlx::query("UPDATE users SET display_name = $2, avatar_id = $3 WHERE user_id = $1")
+                .bind(user_id.0 as i64)
+                .bind(&next_name)
+                .bind(next_avatar.as_deref())
+                .execute(&self.pool)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg update profile: {e}"))
+                })?;
         if res.rows_affected() == 0 {
             return Err(AuthError::UserNotFound(user_id));
         }
@@ -692,7 +692,8 @@ impl PgAuthRepo {
         if used || revoked || replaced_by_hash.is_some() || session_revoked {
             let mut allow_grace_retry = false;
             if used && !revoked && !session_revoked {
-                if let (Some(used_at), Some(child_hash)) = (used_at_secs, replaced_by_hash.as_ref()) {
+                if let (Some(used_at), Some(child_hash)) = (used_at_secs, replaced_by_hash.as_ref())
+                {
                     if now_i64 <= used_at.saturating_add(REFRESH_ROTATION_GRACE_SECS) {
                         let child_row = sqlx::query(
                             "SELECT used, revoked
@@ -703,15 +704,20 @@ impl PgAuthRepo {
                         .bind(child_hash.as_slice())
                         .fetch_optional(&mut *tx)
                         .await
-                        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg select child rt: {e}")))?;
+                        .map_err(|e| {
+                            AuthError::InvalidComplianceInput(format!("pg select child rt: {e}"))
+                        })?;
 
                         if let Some(child_row) = child_row {
-                            let child_used: bool = child_row
-                                .try_get("used")
-                                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg child rt used: {e}")))?;
-                            let child_revoked: bool = child_row
-                                .try_get("revoked")
-                                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg child rt revoked: {e}")))?;
+                            let child_used: bool = child_row.try_get("used").map_err(|e| {
+                                AuthError::InvalidComplianceInput(format!("pg child rt used: {e}"))
+                            })?;
+                            let child_revoked: bool =
+                                child_row.try_get("revoked").map_err(|e| {
+                                    AuthError::InvalidComplianceInput(format!(
+                                        "pg child rt revoked: {e}"
+                                    ))
+                                })?;
                             if !child_used && !child_revoked {
                                 allow_grace_retry = true;
                                 active_token_hash = child_hash.clone();
@@ -743,11 +749,13 @@ impl PgAuthRepo {
                 .bind(now_i64)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert revoked_sid: {e}")))?;
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg insert revoked_sid: {e}"))
+                })?;
 
-                tx.commit()
-                    .await
-                    .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit reuse: {e}")))?;
+                tx.commit().await.map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg commit reuse: {e}"))
+                })?;
                 return Err(AuthError::RefreshTokenReused);
             }
         }
@@ -782,7 +790,8 @@ impl PgAuthRepo {
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg suspended: {e}")))?;
 
         if globally_suspended {
-            Self::revoke_all_user_sessions_tx(&mut tx, uid_i64, now_i64, "account_suspended").await?;
+            Self::revoke_all_user_sessions_tx(&mut tx, uid_i64, now_i64, "account_suspended")
+                .await?;
             tx.commit().await.map_err(|e| {
                 AuthError::InvalidComplianceInput(format!("pg commit suspended: {e}"))
             })?;
@@ -884,7 +893,9 @@ impl PgAuthRepo {
 
         if all_sessions {
             let claims = bearer_claims.ok_or_else(|| {
-                AuthError::Unauthenticated("all_sessions logout requires valid Bearer token".to_owned())
+                AuthError::Unauthenticated(
+                    "all_sessions logout requires valid Bearer token".to_owned(),
+                )
             })?;
             let uid_i64 = claims.sub.0 as i64;
             let mut revoked_count =
@@ -914,13 +925,14 @@ impl PgAuthRepo {
 
         if let Some(rt) = trimmed_rt {
             let token_hash = sha256(rt.as_bytes());
-            let row = sqlx::query(
-                "SELECT user_id, session_id FROM refresh_tokens WHERE token_hash = $1",
-            )
-            .bind(token_hash.as_slice())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg logout rt lookup: {e}")))?;
+            let row =
+                sqlx::query("SELECT user_id, session_id FROM refresh_tokens WHERE token_hash = $1")
+                    .bind(token_hash.as_slice())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        AuthError::InvalidComplianceInput(format!("pg logout rt lookup: {e}"))
+                    })?;
 
             let Some(row) = row else {
                 return Err(AuthError::InvalidRefreshToken);
@@ -940,7 +952,8 @@ impl PgAuthRepo {
                 }
             }
 
-            revoked_count += Self::revoke_single_session_tx(&mut tx, &rt_sid, rt_uid, now_i64, "logout").await?;
+            revoked_count +=
+                Self::revoke_single_session_tx(&mut tx, &rt_sid, rt_uid, now_i64, "logout").await?;
 
             if let Some(claims) = bearer_claims {
                 if claims.session_id != rt_sid {
@@ -982,11 +995,10 @@ impl PgAuthRepo {
         now_secs: Timestamp,
     ) -> Result<Option<UserId>, AuthError> {
         let now_i64 = now_secs.as_secs() as i64;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin apple rev: {e}")))?;
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg begin apple rev: {e}"))
+            })?;
 
         let row = sqlx::query(
             "SELECT user_id FROM auth_bindings WHERE provider = 'apple' AND provider_subject = $1",
@@ -997,9 +1009,9 @@ impl PgAuthRepo {
         .map_err(|e| AuthError::InvalidComplianceInput(format!("pg select apple sub: {e}")))?;
 
         let Some(row) = row else {
-            tx.commit()
-                .await
-                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit apple rev: {e}")))?;
+            tx.commit().await.map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg commit apple rev: {e}"))
+            })?;
             return Ok(None);
         };
 
@@ -1056,27 +1068,24 @@ impl PgAuthRepo {
     ) -> Result<u64, AuthError> {
         let uid_i64 = user_id.0 as i64;
         let now_i64 = now_secs.as_secs() as i64;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin delete user: {e}")))?;
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg begin delete user: {e}"))
+            })?;
 
-        let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT user_id FROM users WHERE user_id = $1 FOR UPDATE",
-        )
-        .bind(uid_i64)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg lock user: {e}")))?;
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT user_id FROM users WHERE user_id = $1 FOR UPDATE")
+                .bind(uid_i64)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| AuthError::InvalidComplianceInput(format!("pg lock user: {e}")))?;
 
         if exists.is_none() {
             return Err(AuthError::UserNotFound(user_id));
         }
 
         let mut revoked_count =
-            Self::revoke_all_user_sessions_tx(&mut tx, uid_i64, now_i64, "account_deleted")
-                .await?;
+            Self::revoke_all_user_sessions_tx(&mut tx, uid_i64, now_i64, "account_deleted").await?;
 
         if let Some(sid) = current_session_id.map(str::trim).filter(|s| !s.is_empty()) {
             let inserted = sqlx::query(
@@ -1089,9 +1098,7 @@ impl PgAuthRepo {
             .bind(now_i64)
             .execute(&mut *tx)
             .await
-            .map_err(|e| {
-                AuthError::InvalidComplianceInput(format!("pg revoke current sid: {e}"))
-            })?
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoke current sid: {e}")))?
             .rows_affected();
             revoked_count += inserted;
         }
@@ -1119,7 +1126,9 @@ impl PgAuthRepo {
             .bind(uid_i64)
             .execute(&mut *tx)
             .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg delete push tokens: {e}")))?;
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg delete push tokens: {e}"))
+            })?;
 
         sqlx::query("DELETE FROM user_notifications WHERE user_id = $1")
             .bind(uid_i64)
@@ -1148,9 +1157,9 @@ impl PgAuthRepo {
         .await
         .map_err(|e| AuthError::InvalidComplianceInput(format!("pg deactivate user: {e}")))?;
 
-        tx.commit()
-            .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit delete user: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg commit delete user: {e}"))
+        })?;
         Ok(revoked_count)
     }
 
@@ -1209,7 +1218,10 @@ impl PgAuthRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AuthError::InvalidComplianceInput(format!("pg list blocks: {e}")))?;
-        Ok(rows.into_iter().filter_map(|id| u64::try_from(id).ok()).collect())
+        Ok(rows
+            .into_iter()
+            .filter_map(|id| u64::try_from(id).ok())
+            .collect())
     }
 
     /// Record a UGC/player abuse report in `abuse_reports` and return its `report_id`.
@@ -1285,13 +1297,14 @@ impl PgAuthRepo {
         now_i64: i64,
         reason: &str,
     ) -> Result<u64, AuthError> {
-        let sids: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT session_id FROM refresh_tokens WHERE user_id = $1",
-        )
-        .bind(user_id)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg list user sids: {e}")))?;
+        let sids: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT session_id FROM refresh_tokens WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg list user sids: {e}"))
+                })?;
 
         sqlx::query(
             "UPDATE refresh_tokens
@@ -1361,23 +1374,25 @@ impl AuthPort for PgAuthRepo {
                     "anonymous user_id 0 is prohibited".to_owned(),
                 ));
             }
-            let is_revoked: Option<i32> = sqlx::query_scalar(
-                "SELECT 1 FROM revoked_sessions WHERE session_id = $1 LIMIT 1",
-            )
-            .bind(&claims.session_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg revoked check: {e}")))?;
+            let is_revoked: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM revoked_sessions WHERE session_id = $1 LIMIT 1")
+                    .bind(&claims.session_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        AuthError::InvalidComplianceInput(format!("pg revoked check: {e}"))
+                    })?;
             if is_revoked.is_some() {
                 return Err(AuthError::InvalidToken("session revoked".to_owned()));
             }
-            let globally_suspended: Option<bool> = sqlx::query_scalar(
-                "SELECT globally_suspended FROM users WHERE user_id = $1",
-            )
-            .bind(claims.sub.0 as i64)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg suspended check: {e}")))?;
+            let globally_suspended: Option<bool> =
+                sqlx::query_scalar("SELECT globally_suspended FROM users WHERE user_id = $1")
+                    .bind(claims.sub.0 as i64)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        AuthError::InvalidComplianceInput(format!("pg suspended check: {e}"))
+                    })?;
             if globally_suspended == Some(true) {
                 return Err(AuthError::AccountSuspended {
                     reason: "account globally suspended".to_owned(),

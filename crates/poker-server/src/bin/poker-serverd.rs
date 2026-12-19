@@ -32,9 +32,7 @@ fn main() {
     let _sentry_guard = init_sentry();
 
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
-    rt_builder
-        .enable_all()
-        .max_blocking_threads(32);
+    rt_builder.enable_all().max_blocking_threads(32);
     if let Ok(raw) = std::env::var("POKER_TOKIO_WORKER_THREADS") {
         if let Ok(n) = raw.trim().parse::<usize>() {
             rt_builder.worker_threads(n.clamp(1, 32));
@@ -291,9 +289,8 @@ async fn build_production_services(
                     }
                 } else if ev.kind == "TABLE_BUYIN_REQUEST" {
                     if let Some(cid) = ev.club_id {
-                        if let Ok(admins) = pg_club
-                            .list_club_admin_ids(poker_auth::ClubId(cid))
-                            .await
+                        if let Ok(admins) =
+                            pg_club.list_club_admin_ids(poker_auth::ClubId(cid)).await
                         {
                             recipients.extend(admins.into_iter().map(|u| u.0));
                         }
@@ -357,7 +354,8 @@ async fn build_production_services(
         };
         Ok((services, extras))
     } else {
-        let wal: Arc<dyn WalStore> = nats_wal_opt.unwrap_or_else(|| Arc::new(InMemoryWalStore::new()));
+        let wal: Arc<dyn WalStore> =
+            nats_wal_opt.unwrap_or_else(|| Arc::new(InMemoryWalStore::new()));
         let (mut services, _, _, _, _, _, _) = ServerServices::in_memory();
         let notification_hub = Arc::new(NotificationHub::new(
             Arc::new(InMemoryNotificationStore::default()),
@@ -385,7 +383,7 @@ async fn build_production_services(
         }));
         services.wal = poker_server::SharedWalStore(wal);
         services.billing = Arc::new(InMemoryBillingService::with_verifier(
-            Arc::clone(&verifier) as _,
+            Arc::clone(&verifier) as _
         ));
         services.default_region = config.region.clone();
         services.primary_node_id = config.node_id.clone();

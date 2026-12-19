@@ -118,13 +118,9 @@ impl From<&TableConfig> for TableConfigDto {
 
 impl From<TableConfigDto> for TableConfig {
     fn from(d: TableConfigDto) -> Self {
-        let timebank_max_chips = d.timebank_max_chips.unwrap_or_else(|| {
-            if d.timebank_initial_ms > 0 {
-                3
-            } else {
-                0
-            }
-        });
+        let timebank_max_chips =
+            d.timebank_max_chips
+                .unwrap_or_else(|| if d.timebank_initial_ms > 0 { 3 } else { 0 });
         Self {
             variant: if d.variant.eq_ignore_ascii_case("plo4") {
                 Variant::Plo4
@@ -212,7 +208,10 @@ impl PgTableRepo {
     }
 
     /// List recently terminated tables ordered by termination time descending.
-    pub async fn list_terminated_tables(&self, limit: i64) -> Result<Vec<PersistedTableRecord>, String> {
+    pub async fn list_terminated_tables(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
             "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id
              FROM active_tables
@@ -229,7 +228,10 @@ impl PgTableRepo {
     }
 
     /// Fetch a single table record (active or terminated) by `table_id`.
-    pub async fn get_table_record(&self, table_id: TableId) -> Result<Option<PersistedTableRecord>, String> {
+    pub async fn get_table_record(
+        &self,
+        table_id: TableId,
+    ) -> Result<Option<PersistedTableRecord>, String> {
         let row = sqlx::query(
             "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id
              FROM active_tables
@@ -246,7 +248,9 @@ impl PgTableRepo {
         }
     }
 
-    fn decode_table_rows(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<PersistedTableRecord>, String> {
+    fn decode_table_rows(
+        rows: Vec<sqlx::postgres::PgRow>,
+    ) -> Result<Vec<PersistedTableRecord>, String> {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let tid: i64 = row.try_get("table_id").map_err(|e| format!("{e}"))?;
@@ -257,7 +261,8 @@ impl PgTableRepo {
             let tier_str: String = row.try_get("tier").map_err(|e| format!("{e}"))?;
             let region: String = row.try_get("region").map_err(|e| format!("{e}"))?;
             let room_code: Option<String> = row.try_get("room_code").map_err(|e| format!("{e}"))?;
-            let cfg_val: serde_json::Value = row.try_get("config_json").map_err(|e| format!("{e}"))?;
+            let cfg_val: serde_json::Value =
+                row.try_get("config_json").map_err(|e| format!("{e}"))?;
             let created_at_ms: i64 = row.try_get("created_at_ms").map_err(|e| format!("{e}"))?;
             let status: String = row
                 .try_get("status")

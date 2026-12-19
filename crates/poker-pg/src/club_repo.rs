@@ -160,7 +160,9 @@ impl PgClubRepo {
             ));
         }
         let trimmed_nick = poker_auth::normalize_player_name(owner_nickname).ok_or_else(|| {
-            ClubError::InvalidOperation("owner_nickname must be 1..=32 letters or numbers".to_owned())
+            ClubError::InvalidOperation(
+                "owner_nickname must be 1..=32 letters or numbers".to_owned(),
+            )
         })?;
 
         let mut guardrails = ClubGuardrails::default();
@@ -222,7 +224,9 @@ impl PgClubRepo {
         .bind(opened_at_ms)
         .execute(&mut *tx)
         .await
-        .map_err(|e| ClubError::InvalidOperation(format!("pg insert initial ledger period: {e}")))?;
+        .map_err(|e| {
+            ClubError::InvalidOperation(format!("pg insert initial ledger period: {e}"))
+        })?;
 
         tx.commit()
             .await
@@ -231,7 +235,10 @@ impl PgClubRepo {
     }
 
     /// List all clubs where `user_id` holds an `Active` or `Pending` membership.
-    pub async fn list_user_clubs(&self, user_id: UserId) -> Result<Vec<UserClubSummary>, ClubError> {
+    pub async fn list_user_clubs(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<UserClubSummary>, ClubError> {
         let rows = sqlx::query(
             "SELECT c.club_id, c.name, c.owner_id, c.guardrails_json, m.role, m.club_nickname, m.status
              FROM club_memberships m
@@ -323,12 +330,13 @@ impl PgClubRepo {
             .await
             .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
 
-        let club_row = sqlx::query("SELECT name, owner_id, guardrails_json FROM clubs WHERE club_id = $1")
-            .bind(club_id.0 as i64)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club: {e}")))?
-            .ok_or(ClubError::ClubNotFound(club_id))?;
+        let club_row =
+            sqlx::query("SELECT name, owner_id, guardrails_json FROM clubs WHERE club_id = $1")
+                .bind(club_id.0 as i64)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club: {e}")))?
+                .ok_or(ClubError::ClubNotFound(club_id))?;
 
         let club_name: String = club_row
             .try_get("name")
@@ -405,7 +413,9 @@ impl PgClubRepo {
             .bind(next_status)
             .execute(&mut *tx)
             .await
-            .map_err(|e| ClubError::InvalidOperation(format!("pg update pending membership: {e}")))?;
+            .map_err(|e| {
+                ClubError::InvalidOperation(format!("pg update pending membership: {e}"))
+            })?;
 
             tx.commit()
                 .await
@@ -436,7 +446,9 @@ impl PgClubRepo {
                 let candidate = db_name
                     .as_deref()
                     .and_then(poker_auth::normalize_player_name)
-                    .unwrap_or_else(|| poker_auth::random_poker_alias(user_id.0 ^ now_secs.as_secs()));
+                    .unwrap_or_else(|| {
+                        poker_auth::random_poker_alias(user_id.0 ^ now_secs.as_secs())
+                    });
                 candidate
             }
         };
@@ -541,12 +553,14 @@ impl PgClubRepo {
             .begin()
             .await
             .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
-        let row = sqlx::query("SELECT owner_id, guardrails_json FROM clubs WHERE club_id = $1 FOR UPDATE")
-            .bind(club_id.0 as i64)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club: {e}")))?
-            .ok_or(ClubError::ClubNotFound(club_id))?;
+        let row = sqlx::query(
+            "SELECT owner_id, guardrails_json FROM clubs WHERE club_id = $1 FOR UPDATE",
+        )
+        .bind(club_id.0 as i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club: {e}")))?
+        .ok_or(ClubError::ClubNotFound(club_id))?;
         let owner_id = UserId(
             row.try_get::<i64, _>("owner_id")
                 .map_err(|e| ClubError::InvalidOperation(format!("owner_id col: {e}")))?
@@ -605,7 +619,9 @@ impl PgClubRepo {
                 "only active club members can view the club ledger".to_owned(),
             ));
         }
-        if check_floor_permission(&membership, perms.as_ref(), FloorPermission::ViewFullLedger).is_ok() {
+        if check_floor_permission(&membership, perms.as_ref(), FloorPermission::ViewFullLedger)
+            .is_ok()
+        {
             return Ok(());
         }
         let guardrails_val: serde_json::Value =
@@ -835,10 +851,11 @@ impl PgClubRepo {
         }
 
         let summary = self.join_club(club_id, user_id, nickname, now_secs).await?;
-        let _ = sqlx::query("UPDATE club_invites SET uses_count = uses_count + 1 WHERE invite_id = $1")
-            .bind(invite_id)
-            .execute(&self.pool)
-            .await;
+        let _ =
+            sqlx::query("UPDATE club_invites SET uses_count = uses_count + 1 WHERE invite_id = $1")
+                .bind(invite_id)
+                .execute(&self.pool)
+                .await;
         Ok(summary)
     }
 
@@ -857,14 +874,18 @@ impl PgClubRepo {
                 "only active club members can view club members".to_owned(),
             ));
         }
-        let can_manage = check_floor_permission(&membership, perms.as_ref(), FloorPermission::ManageMembers).is_ok();
+        let can_manage =
+            check_floor_permission(&membership, perms.as_ref(), FloorPermission::ManageMembers)
+                .is_ok();
         if !can_manage {
             let guardrails_val: serde_json::Value =
                 sqlx::query_scalar("SELECT guardrails_json FROM clubs WHERE club_id = $1")
                     .bind(club_id.0 as i64)
                     .fetch_optional(&self.pool)
                     .await
-                    .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club settings: {e}")))?
+                    .map_err(|e| {
+                        ClubError::InvalidOperation(format!("pg fetch club settings: {e}"))
+                    })?
                     .ok_or(ClubError::ClubNotFound(club_id))?;
             let guardrails: ClubGuardrails =
                 serde_json::from_value::<ClubGuardrailsDto>(guardrails_val)
@@ -981,7 +1002,11 @@ impl PgClubRepo {
             ));
         }
         let (actor_m, actor_perms) = self.fetch_membership(club_id, actor_id).await?;
-        check_floor_permission(&actor_m, actor_perms.as_ref(), FloorPermission::ManageMembers)?;
+        check_floor_permission(
+            &actor_m,
+            actor_perms.as_ref(),
+            FloorPermission::ManageMembers,
+        )?;
 
         let (target_m, _) = self.fetch_membership(club_id, target_user_id).await?;
         if target_m.role == ClubRole::Owner {
@@ -1099,12 +1124,11 @@ impl PgClubRepo {
 
     /// Fetch the display name for `club_id`, if present.
     pub async fn get_club_name(&self, club_id: ClubId) -> Result<Option<String>, ClubError> {
-        let name: Option<String> =
-            sqlx::query_scalar("SELECT name FROM clubs WHERE club_id = $1")
-                .bind(club_id.0 as i64)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| ClubError::InvalidOperation(format!("pg get club name: {e}")))?;
+        let name: Option<String> = sqlx::query_scalar("SELECT name FROM clubs WHERE club_id = $1")
+            .bind(club_id.0 as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg get club name: {e}")))?;
         Ok(name)
     }
 
@@ -1276,7 +1300,11 @@ impl ClubPort for PgClubRepo {
             Ok(ClubLaunchPermit {
                 club_id,
                 launched_by: actor,
-                funding_owner_id: if member_hosting_allowed { actor } else { owner_id },
+                funding_owner_id: if member_hosting_allowed {
+                    actor
+                } else {
+                    owner_id
+                },
                 manager_daily_credit_cap: if membership.role == ClubRole::Manager {
                     perms.as_ref().and_then(|p| p.daily_credit_spend_cap)
                 } else {

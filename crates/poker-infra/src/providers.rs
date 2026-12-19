@@ -4,7 +4,9 @@ use std::fmt;
 use std::io::BufReader;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD};
+use base64::engine::general_purpose::{
+    STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD,
+};
 use base64::Engine as _;
 use poker_auth::{
     hex_encode, hmac_sha256, sha256, AppleRevocationEvent, AppleRevocationEventType, AuthError,
@@ -106,7 +108,10 @@ impl fmt::Debug for OidcVerifierConfig {
             .field("apple_auth_key_id", &self.apple_auth_key_id)
             .field(
                 "apple_auth_private_key_pem",
-                &self.apple_auth_private_key_pem.as_ref().map(|_| "[REDACTED]"),
+                &self
+                    .apple_auth_private_key_pem
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
             )
             .field("apple_jwks_url", &self.apple_jwks_url)
             .field("apple_token_url", &self.apple_token_url)
@@ -278,12 +283,9 @@ impl JwksOidcVerifier {
             }
         };
 
-        let resp = self
-            .http
-            .get(jwks_url)
-            .send()
-            .await
-            .map_err(|e| AuthError::InvalidOidcToken(format!("{provider_label} jwks fetch: {e}")))?;
+        let resp = self.http.get(jwks_url).send().await.map_err(|e| {
+            AuthError::InvalidOidcToken(format!("{provider_label} jwks fetch: {e}"))
+        })?;
         if !resp.status().is_success() {
             return Err(AuthError::InvalidOidcToken(format!(
                 "{provider_label} jwks returned HTTP {}",
@@ -437,9 +439,12 @@ impl JwksOidcVerifier {
 
         let header_bytes = B64_URL_NO_PAD
             .decode(parts[0].trim_end_matches('='))
-            .map_err(|e| AuthError::InvalidOidcToken(format!("{provider_label} header b64: {e}")))?;
-        let header: serde_json::Value = serde_json::from_slice(&header_bytes)
-            .map_err(|e| AuthError::InvalidOidcToken(format!("{provider_label} header json: {e}")))?;
+            .map_err(|e| {
+                AuthError::InvalidOidcToken(format!("{provider_label} header b64: {e}"))
+            })?;
+        let header: serde_json::Value = serde_json::from_slice(&header_bytes).map_err(|e| {
+            AuthError::InvalidOidcToken(format!("{provider_label} header json: {e}"))
+        })?;
 
         let alg = header["alg"]
             .as_str()
@@ -485,7 +490,11 @@ impl JwksOidcVerifier {
                     n: n.as_slice(),
                     e: e.as_slice(),
                 }
-                .verify(&RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &sig_bytes)
+                .verify(
+                    &RSA_PKCS1_2048_8192_SHA256,
+                    signing_input.as_bytes(),
+                    &sig_bytes,
+                )
                 .map_err(|_| {
                     AuthError::InvalidOidcToken(format!(
                         "{provider_label} RS256 signature verification failed"
@@ -497,7 +506,11 @@ impl JwksOidcVerifier {
                     n: n.as_slice(),
                     e: e.as_slice(),
                 }
-                .verify(&RSA_PKCS1_2048_8192_SHA384, signing_input.as_bytes(), &sig_bytes)
+                .verify(
+                    &RSA_PKCS1_2048_8192_SHA384,
+                    signing_input.as_bytes(),
+                    &sig_bytes,
+                )
                 .map_err(|_| {
                     AuthError::InvalidOidcToken(format!(
                         "{provider_label} RS384 signature verification failed"
@@ -509,7 +522,11 @@ impl JwksOidcVerifier {
                     n: n.as_slice(),
                     e: e.as_slice(),
                 }
-                .verify(&RSA_PKCS1_2048_8192_SHA512, signing_input.as_bytes(), &sig_bytes)
+                .verify(
+                    &RSA_PKCS1_2048_8192_SHA512,
+                    signing_input.as_bytes(),
+                    &sig_bytes,
+                )
                 .map_err(|_| {
                     AuthError::InvalidOidcToken(format!(
                         "{provider_label} RS512 signature verification failed"
@@ -534,10 +551,11 @@ impl JwksOidcVerifier {
 
         let payload_bytes = B64_URL_NO_PAD
             .decode(parts[1].trim_end_matches('='))
-            .map_err(|e| AuthError::InvalidOidcToken(format!("{provider_label} payload b64: {e}")))?;
-        serde_json::from_slice(&payload_bytes).map_err(|e| {
-            AuthError::InvalidOidcToken(format!("{provider_label} payload json: {e}"))
-        })
+            .map_err(|e| {
+                AuthError::InvalidOidcToken(format!("{provider_label} payload b64: {e}"))
+            })?;
+        serde_json::from_slice(&payload_bytes)
+            .map_err(|e| AuthError::InvalidOidcToken(format!("{provider_label} payload json: {e}")))
     }
 
     fn validate_aud_claim(claims: &serde_json::Value, allowed_auds: &[String]) -> bool {
@@ -592,19 +610,19 @@ impl JwksOidcVerifier {
         let key_id = non_empty_opt(self.cfg.apple_auth_key_id.as_deref()).ok_or_else(|| {
             AuthError::InvalidOidcToken("POKER_APPLE_AUTH_KEY_ID is not configured".to_owned())
         })?;
-        let pem = non_empty_opt(self.cfg.apple_auth_private_key_pem.as_deref()).ok_or_else(|| {
-            AuthError::InvalidOidcToken(
-                "POKER_APPLE_AUTH_PRIVATE_KEY_PEM is not configured".to_owned(),
-            )
-        })?;
+        let pem =
+            non_empty_opt(self.cfg.apple_auth_private_key_pem.as_deref()).ok_or_else(|| {
+                AuthError::InvalidOidcToken(
+                    "POKER_APPLE_AUTH_PRIVATE_KEY_PEM is not configured".to_owned(),
+                )
+            })?;
 
         let pkcs8_der = parse_pkcs8_pem(pem).map_err(|e| {
             AuthError::InvalidOidcToken(format!("invalid Apple auth private key: {e}"))
         })?;
         let rng = SystemRandom::new();
-        let key_pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_der, &rng)
-                .map_err(|e| AuthError::InvalidOidcToken(format!("Apple ES256 key error: {e}")))?;
+        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_der, &rng)
+            .map_err(|e| AuthError::InvalidOidcToken(format!("Apple ES256 key error: {e}")))?;
 
         let now = Self::now_secs();
         let header = serde_json::json!({
@@ -666,7 +684,9 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
         Box::pin(async move {
             let trimmed = id_token.trim();
             if trimmed.is_empty() {
-                return Err(AuthError::InvalidOidcToken("empty OIDC id_token".to_owned()));
+                return Err(AuthError::InvalidOidcToken(
+                    "empty OIDC id_token".to_owned(),
+                ));
             }
 
             let (provider_label, jwks_url, slot, allowed_auds) = match provider {
@@ -773,8 +793,12 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let email_verified = match provider {
-                OidcProvider::Facebook => parse_boolish(&claims["email_verified"]) || email.is_some(),
-                OidcProvider::Google | OidcProvider::Apple => parse_boolish(&claims["email_verified"]),
+                OidcProvider::Facebook => {
+                    parse_boolish(&claims["email_verified"]) || email.is_some()
+                }
+                OidcProvider::Google | OidcProvider::Apple => {
+                    parse_boolish(&claims["email_verified"])
+                }
             };
             let display_name = claims["name"]
                 .as_str()
@@ -835,31 +859,42 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
                         })
                         .unwrap_or_else(|| effective_ids[0].as_str());
 
-                    let exchange_client_id = match request.client_id.map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(cid) => {
-                            if !effective_ids.iter().any(|allowed| allowed == cid) {
-                                return Err(AuthError::InvalidOidcToken(format!(
-                                    "unknown Google OAuth client_id '{cid}'"
-                                )));
+                    let exchange_client_id =
+                        match request.client_id.map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(cid) => {
+                                if !effective_ids.iter().any(|allowed| allowed == cid) {
+                                    return Err(AuthError::InvalidOidcToken(format!(
+                                        "unknown Google OAuth client_id '{cid}'"
+                                    )));
+                                }
+                                cid.to_owned()
                             }
-                            cid.to_owned()
-                        }
-                        None => primary_web_id.to_owned(),
-                    };
+                            None => primary_web_id.to_owned(),
+                        };
 
                     let mut form: Vec<(&str, &str)> = vec![
                         ("grant_type", "authorization_code"),
                         ("code", code),
                         ("client_id", exchange_client_id.as_str()),
                     ];
-                    if let Some(verifier) = request.code_verifier.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(verifier) = request
+                        .code_verifier
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         form.push(("code_verifier", verifier));
                     }
-                    if let Some(redirect) = request.redirect_uri.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(redirect) = request
+                        .redirect_uri
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         form.push(("redirect_uri", redirect));
                     }
                     if exchange_client_id == primary_web_id {
-                        if let Some(secret) = non_empty_opt(self.cfg.google_client_secret.as_deref()) {
+                        if let Some(secret) =
+                            non_empty_opt(self.cfg.google_client_secret.as_deref())
+                        {
                             form.push(("client_secret", secret));
                         }
                     }
@@ -901,17 +936,18 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
                             "Apple client ID is not configured".to_owned(),
                         ));
                     }
-                    let exchange_client_id = match request.client_id.map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(cid) => {
-                            if !effective_ids.iter().any(|allowed| allowed == cid) {
-                                return Err(AuthError::InvalidOidcToken(format!(
-                                    "unknown Apple OAuth client_id '{cid}'"
-                                )));
+                    let exchange_client_id =
+                        match request.client_id.map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(cid) => {
+                                if !effective_ids.iter().any(|allowed| allowed == cid) {
+                                    return Err(AuthError::InvalidOidcToken(format!(
+                                        "unknown Apple OAuth client_id '{cid}'"
+                                    )));
+                                }
+                                cid.to_owned()
                             }
-                            cid.to_owned()
-                        }
-                        None => effective_ids[0].clone(),
-                    };
+                            None => effective_ids[0].clone(),
+                        };
 
                     let client_secret = self.mint_apple_client_secret_jwt(&exchange_client_id)?;
                     let mut form: Vec<(&str, &str)> = vec![
@@ -920,10 +956,18 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
                         ("client_id", exchange_client_id.as_str()),
                         ("client_secret", client_secret.as_str()),
                     ];
-                    if let Some(verifier) = request.code_verifier.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(verifier) = request
+                        .code_verifier
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         form.push(("code_verifier", verifier));
                     }
-                    if let Some(redirect) = request.redirect_uri.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(redirect) = request
+                        .redirect_uri
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         form.push(("redirect_uri", redirect));
                     }
 
@@ -958,11 +1002,12 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
                         .await
                 }
                 OidcProvider::Facebook => {
-                    let app_id = non_empty_opt(self.cfg.facebook_app_id.as_deref()).ok_or_else(|| {
-                        AuthError::InvalidOidcToken(
-                            "Facebook App ID is not configured".to_owned(),
-                        )
-                    })?;
+                    let app_id =
+                        non_empty_opt(self.cfg.facebook_app_id.as_deref()).ok_or_else(|| {
+                            AuthError::InvalidOidcToken(
+                                "Facebook App ID is not configured".to_owned(),
+                            )
+                        })?;
                     let app_secret = non_empty_opt(self.cfg.facebook_app_secret.as_deref())
                         .ok_or_else(|| {
                             AuthError::InvalidOidcToken(
@@ -977,10 +1022,18 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
                         ("client_secret", app_secret),
                         ("code", code),
                     ];
-                    if let Some(redirect) = request.redirect_uri.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(redirect) = request
+                        .redirect_uri
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         query.push(("redirect_uri", redirect));
                     }
-                    if let Some(verifier) = request.code_verifier.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(verifier) = request
+                        .code_verifier
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         query.push(("code_verifier", verifier));
                     }
 
@@ -1031,9 +1084,10 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
             let app_id = non_empty_opt(self.cfg.facebook_app_id.as_deref()).ok_or_else(|| {
                 AuthError::InvalidOidcToken("Facebook App ID is not configured".to_owned())
             })?;
-            let app_secret = non_empty_opt(self.cfg.facebook_app_secret.as_deref()).ok_or_else(|| {
-                AuthError::InvalidOidcToken("Facebook App Secret is not configured".to_owned())
-            })?;
+            let app_secret =
+                non_empty_opt(self.cfg.facebook_app_secret.as_deref()).ok_or_else(|| {
+                    AuthError::InvalidOidcToken("Facebook App Secret is not configured".to_owned())
+                })?;
 
             let base = self.cfg.facebook_graph_base_url.trim_end_matches('/');
             let app_access_token = format!("{app_id}|{app_secret}");
@@ -1112,9 +1166,7 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AuthError::InvalidOidcToken("facebook /me missing id".to_owned())
-                })?;
+                .ok_or_else(|| AuthError::InvalidOidcToken("facebook /me missing id".to_owned()))?;
             if me_id != debug_uid {
                 return Err(AuthError::InvalidOidcToken(
                     "facebook /me id does not match debug_token user_id".to_owned(),
@@ -1184,9 +1236,13 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
             self.validate_exp_and_nbf("apple-revocation", &claims, false)?;
 
             let events_val: serde_json::Value = match &claims["events"] {
-                serde_json::Value::String(raw_json) => serde_json::from_str(raw_json).map_err(|e| {
-                    AuthError::InvalidOidcToken(format!("invalid Apple events JSON string: {e}"))
-                })?,
+                serde_json::Value::String(raw_json) => {
+                    serde_json::from_str(raw_json).map_err(|e| {
+                        AuthError::InvalidOidcToken(format!(
+                            "invalid Apple events JSON string: {e}"
+                        ))
+                    })?
+                }
                 obj @ serde_json::Value::Object(_) => obj.clone(),
                 _ => {
                     return Err(AuthError::InvalidOidcToken(
@@ -1366,7 +1422,10 @@ impl fmt::Debug for ReceiptVerifierConfig {
                 &self.apple_private_key_pem.as_ref().map(|_| "[REDACTED]"),
             )
             .field("apple_api_base_url", &self.apple_api_base_url)
-            .field("apple_root_ca_pem", &self.apple_root_ca_pem.as_ref().map(|_| "[PEM]"))
+            .field(
+                "apple_root_ca_pem",
+                &self.apple_root_ca_pem.as_ref().map(|_| "[PEM]"),
+            )
             .field(
                 "apple_allowed_environments",
                 &self.apple_allowed_environments,
@@ -1665,9 +1724,8 @@ impl ProductionReceiptVerifier {
     ) -> Result<String, String> {
         let pkcs8_der = parse_pkcs8_pem(private_key_pem)?;
         let rng = SystemRandom::new();
-        let key_pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_der, &rng)
-                .map_err(|e| format!("invalid Apple ES256 PKCS#8 private key: {e}"))?;
+        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_der, &rng)
+            .map_err(|e| format!("invalid Apple ES256 PKCS#8 private key: {e}"))?;
 
         let header = serde_json::json!({
             "alg": "ES256",
@@ -1692,7 +1750,10 @@ impl ProductionReceiptVerifier {
         Ok(format!("{signing_input}.{sig_b64}"))
     }
 
-    async fn fetch_google_pubsub_jwks(&self, force_refresh: bool) -> Result<Vec<CachedJwkRsa>, String> {
+    async fn fetch_google_pubsub_jwks(
+        &self,
+        force_refresh: bool,
+    ) -> Result<Vec<CachedJwkRsa>, String> {
         let now = Self::now_secs();
         if !force_refresh {
             let guard = self.google_jwks_cache.lock().await;
@@ -1749,7 +1810,8 @@ impl ProductionReceiptVerifier {
             let e_raw = B64_URL_NO_PAD
                 .decode(e_str.trim_end_matches('='))
                 .map_err(|e| format!("invalid JWK e: {e}"))?;
-            let (Some(n), Some(e)) = (strip_leading_zeros(&n_raw), strip_leading_zeros(&e_raw)) else {
+            let (Some(n), Some(e)) = (strip_leading_zeros(&n_raw), strip_leading_zeros(&e_raw))
+            else {
                 continue;
             };
             parsed.push(CachedJwkRsa {
@@ -1796,7 +1858,9 @@ impl ProductionReceiptVerifier {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                WebhookVerifyError::Unauthorized("missing notificationType in Apple payload".to_owned())
+                WebhookVerifyError::Unauthorized(
+                    "missing notificationType in Apple payload".to_owned(),
+                )
             })?
             .to_owned();
         let notification_uuid = outer["notificationUUID"]
@@ -1817,7 +1881,9 @@ impl ProductionReceiptVerifier {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                WebhookVerifyError::Unauthorized("missing data.bundleId in Apple payload".to_owned())
+                WebhookVerifyError::Unauthorized(
+                    "missing data.bundleId in Apple payload".to_owned(),
+                )
             })?
             .to_owned();
         if let Some(expected) = expected_bundle {
@@ -1948,9 +2014,7 @@ impl ProductionReceiptVerifier {
             .or_else(|| raw_header.strip_prefix("bearer "))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                WebhookVerifyError::Unauthorized("expected Bearer token".to_owned())
-            })?;
+            .ok_or_else(|| WebhookVerifyError::Unauthorized("expected Bearer token".to_owned()))?;
 
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
@@ -1959,12 +2023,13 @@ impl ProductionReceiptVerifier {
             ));
         }
 
-        let header_bytes = B64_URL_NO_PAD
-            .decode(parts[0])
-            .map_err(|e| WebhookVerifyError::Unauthorized(format!("invalid JWT header b64: {e}")))?;
-        let header_json: serde_json::Value = serde_json::from_slice(&header_bytes).map_err(|e| {
-            WebhookVerifyError::Unauthorized(format!("invalid JWT header json: {e}"))
+        let header_bytes = B64_URL_NO_PAD.decode(parts[0]).map_err(|e| {
+            WebhookVerifyError::Unauthorized(format!("invalid JWT header b64: {e}"))
         })?;
+        let header_json: serde_json::Value =
+            serde_json::from_slice(&header_bytes).map_err(|e| {
+                WebhookVerifyError::Unauthorized(format!("invalid JWT header json: {e}"))
+            })?;
         if header_json["alg"].as_str() != Some("RS256") {
             return Err(WebhookVerifyError::Unauthorized(
                 "Pub/Sub OIDC JWT alg must be RS256".to_owned(),
@@ -2239,10 +2304,12 @@ impl ProductionReceiptVerifier {
             }
 
             let json: serde_json::Value =
-                resp.json().await.map_err(|e| BillingError::InvalidReceipt {
-                    provider: raw.provider,
-                    reason: format!("google play response json error: {e}"),
-                })?;
+                resp.json()
+                    .await
+                    .map_err(|e| BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason: format!("google play response json error: {e}"),
+                    })?;
 
             if json["purchaseState"].as_i64() != Some(0) {
                 return Err(BillingError::InvalidReceipt {
@@ -2273,8 +2340,9 @@ impl ProductionReceiptVerifier {
                     if raw.external_tx_id != oid && raw.external_tx_id != raw.payload_token {
                         return Err(BillingError::InvalidReceipt {
                             provider: raw.provider,
-                            reason: "google play external_tx_id does not match orderId or purchaseToken"
-                                .to_owned(),
+                            reason:
+                                "google play external_tx_id does not match orderId or purchaseToken"
+                                    .to_owned(),
                         });
                     }
                     oid.to_owned()
@@ -2330,22 +2398,24 @@ impl ProductionReceiptVerifier {
         if let (Some(bid), Some(iss), Some(kid), Some(pem)) =
             (bundle_id, issuer_id, key_id, priv_pem)
         {
-            let anchors = self
-                .trust_anchors_der()
-                .map_err(|reason| BillingError::InvalidReceipt {
-                    provider: raw.provider,
-                    reason,
+            let anchors =
+                self.trust_anchors_der()
+                    .map_err(|reason| BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason,
+                    })?;
+
+            let jwt =
+                Self::mint_apple_server_api_jwt(iss, kid, bid, pem, now).map_err(|reason| {
+                    BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason,
+                    }
                 })?;
 
-            let jwt = Self::mint_apple_server_api_jwt(iss, kid, bid, pem, now).map_err(
-                |reason| BillingError::InvalidReceipt {
-                    provider: raw.provider,
-                    reason,
-                },
-            )?;
-
             let encoded_tx = url_encode_segment(&raw.external_tx_id);
-            let resp = if let Some(override_url) = non_empty_opt(self.cfg.apple_verify_url.as_deref())
+            let resp = if let Some(override_url) =
+                non_empty_opt(self.cfg.apple_verify_url.as_deref())
             {
                 let url = format!(
                     "{}/inApps/v1/transactions/{encoded_tx}",
@@ -2407,15 +2477,20 @@ impl ProductionReceiptVerifier {
             if !resp.status().is_success() {
                 return Err(BillingError::InvalidReceipt {
                     provider: raw.provider,
-                    reason: format!("apple store api rejected transaction (HTTP {})", resp.status()),
+                    reason: format!(
+                        "apple store api rejected transaction (HTTP {})",
+                        resp.status()
+                    ),
                 });
             }
 
             let body: serde_json::Value =
-                resp.json().await.map_err(|e| BillingError::InvalidReceipt {
-                    provider: raw.provider,
-                    reason: format!("apple store api json error: {e}"),
-                })?;
+                resp.json()
+                    .await
+                    .map_err(|e| BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason: format!("apple store api json error: {e}"),
+                    })?;
             let signed_tx_info = body["signedTransactionInfo"]
                 .as_str()
                 .map(str::trim)
@@ -2511,10 +2586,8 @@ impl ProductionReceiptVerifier {
             });
         }
         let product_id = claims["productId"].as_str().unwrap_or_default();
-        let expected_canonical =
-            Self::canonicalize_sku(&raw.product_sku, Some(expected_bundle_id));
-        let claimed_canonical =
-            Self::canonicalize_sku(product_id, Some(expected_bundle_id));
+        let expected_canonical = Self::canonicalize_sku(&raw.product_sku, Some(expected_bundle_id));
+        let claimed_canonical = Self::canonicalize_sku(product_id, Some(expected_bundle_id));
         if product_id.is_empty() || claimed_canonical != expected_canonical {
             return Err(BillingError::InvalidReceipt {
                 provider: raw.provider,
@@ -2693,9 +2766,7 @@ fn parse_cache_control_max_age(header_val: &str) -> Option<u64> {
 
 fn select_jwk<'a>(jwks: &'a [CachedJwkRsa], kid: Option<&str>) -> Option<&'a CachedJwkRsa> {
     match kid {
-        Some(expected_kid) => jwks
-            .iter()
-            .find(|k| k.kid.as_deref() == Some(expected_kid)),
+        Some(expected_kid) => jwks.iter().find(|k| k.kid.as_deref() == Some(expected_kid)),
         None => {
             if jwks.len() == 1 {
                 jwks.first()
@@ -2762,7 +2833,9 @@ fn verify_apple_jws(
             return Err("Apple JWS x5c certificate chain issuer/subject mismatch".to_owned());
         }
         if !parent.is_ca {
-            return Err("Apple JWS x5c intermediate/root cert lacks BasicConstraints cA=true".to_owned());
+            return Err(
+                "Apple JWS x5c intermediate/root cert lacks BasicConstraints cA=true".to_owned(),
+            );
         }
         verify_x509_signature(child, parent)?;
     }
@@ -2990,9 +3063,8 @@ fn parse_alg_identifier(seq_value: &[u8]) -> Result<(String, Option<String>), St
 
 fn parse_x509_time(elem: DerElem<'_>) -> Result<u64, String> {
     let bytes = elem.value;
-    let parse_two = |pair: &[u8]| -> u32 {
-        u32::from(pair[0] - b'0') * 10 + u32::from(pair[1] - b'0')
-    };
+    let parse_two =
+        |pair: &[u8]| -> u32 { u32::from(pair[0] - b'0') * 10 + u32::from(pair[1] - b'0') };
 
     let (year, rest): (i64, &[u8]) = match elem.tag {
         0x17 => {
@@ -3009,7 +3081,8 @@ fn parse_x509_time(elem: DerElem<'_>) -> Result<u64, String> {
             {
                 return Err("invalid GeneralizedTime".to_owned());
             }
-            let year = i64::from(parse_two(&bytes[0..2])) * 100 + i64::from(parse_two(&bytes[2..4]));
+            let year =
+                i64::from(parse_two(&bytes[0..2])) * 100 + i64::from(parse_two(&bytes[2..4]));
             (year, &bytes[4..14])
         }
         other => return Err(format!("invalid X.509 time tag 0x{other:02x}")),

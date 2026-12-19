@@ -141,11 +141,7 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "table_ledger",
                     include_str!("../../../migrations/0008_table_ledger.sql"),
                 ),
-                (
-                    9,
-                    "wal",
-                    include_str!("../../../migrations/0009_wal.sql"),
-                ),
+                (9, "wal", include_str!("../../../migrations/0009_wal.sql")),
                 (
                     10,
                     "user_avatars",

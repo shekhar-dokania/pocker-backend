@@ -125,7 +125,15 @@ fn build_x509_cert_custom_validity(
     let subject = der_utf8_name(subject_cn);
     let spki = p256_spki(subject_pub);
 
-    let mut tbs_items = vec![version, serial, sig_alg.clone(), issuer, validity, subject, spki];
+    let mut tbs_items = vec![
+        version,
+        serial,
+        sig_alg.clone(),
+        issuer,
+        validity,
+        subject,
+        spki,
+    ];
     if let Some(is_ca) = basic_constraints_ca {
         let bc_val = if is_ca {
             der_seq(&[der_tlv(0x01, &[0xff])])

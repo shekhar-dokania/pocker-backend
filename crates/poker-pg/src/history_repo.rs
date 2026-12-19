@@ -170,9 +170,7 @@ impl HistoryQueryPort for PgHistoryRepo {
         cursor: Option<u64>,
     ) -> BoxFuture<'_, Result<Vec<HandSummary>, HistoryError>> {
         Box::pin(async move {
-            let cursor_val = cursor
-                .unwrap_or(i64::MAX as u64)
-                .min(i64::MAX as u64) as i64;
+            let cursor_val = cursor.unwrap_or(i64::MAX as u64).min(i64::MAX as u64) as i64;
             let rows = sqlx::query(
                 "SELECT h.hand_id, h.record_json, h.total_pot, h.went_to_showdown, h.has_rabbit_hunt,
                         EXISTS(SELECT 1 FROM hand_bookmarks b WHERE b.user_id = $3 AND b.hand_id = h.hand_id) AS bookmarked

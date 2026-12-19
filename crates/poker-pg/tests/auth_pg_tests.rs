@@ -125,7 +125,15 @@ async fn concurrent_first_time_social_logins_do_not_collide() {
 
     // Subsequent login does not overwrite existing display_name.
     let (uid_again, is_new_again) = repo
-        .upsert_social_binding("apple", &shared_sub, "AttemptOverwrite", None, false, false, now)
+        .upsert_social_binding(
+            "apple",
+            &shared_sub,
+            "AttemptOverwrite",
+            None,
+            false,
+            false,
+            now,
+        )
         .await
         .unwrap();
     assert_eq!(uid_again, seen_uid.unwrap());
@@ -235,7 +243,9 @@ async fn logout_single_and_all_sessions_revocation() {
         Err(AuthError::InvalidToken(_))
     ));
     assert_eq!(
-        repo.refresh_session(&sess1.refresh_token, now).await.unwrap_err(),
+        repo.refresh_session(&sess1.refresh_token, now)
+            .await
+            .unwrap_err(),
         AuthError::RefreshTokenReused
     );
     // sess2 remains active.
@@ -349,7 +359,10 @@ async fn apple_revocation_and_suspended_refresh_revoke_sessions() {
         .execute(&pool)
         .await
         .unwrap();
-    let susp_err = repo.refresh_session(&sess2.refresh_token, now).await.unwrap_err();
+    let susp_err = repo
+        .refresh_session(&sess2.refresh_token, now)
+        .await
+        .unwrap_err();
     assert!(matches!(susp_err, AuthError::AccountSuspended { .. }));
     assert!(matches!(
         repo.verify_jwt(&sess2.access_token).await,
@@ -395,7 +408,9 @@ async fn set_user_suspended_immediately_revokes_active_sessions_and_jwts() {
         Err(AuthError::InvalidToken(_))
     ));
     assert_eq!(
-        repo.refresh_session(&sess1.refresh_token, now).await.unwrap_err(),
+        repo.refresh_session(&sess1.refresh_token, now)
+            .await
+            .unwrap_err(),
         AuthError::RefreshTokenReused
     );
     // Even a standalone JWT without a refresh_tokens row is rejected while suspended.

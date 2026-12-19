@@ -22,8 +22,8 @@ use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use metrics_exporter_prometheus::PrometheusHandle;
 use poker_auth::{
-    AuthError, ClubId as AuthClubId, OAuthCodeExchangeRequest, OidcProvider, SocialAuthVerifierPort,
-    Timestamp, UserId as AuthUserId,
+    AuthError, ClubId as AuthClubId, OAuthCodeExchangeRequest, OidcProvider,
+    SocialAuthVerifierPort, Timestamp, UserId as AuthUserId,
 };
 use poker_billing::{
     BillingError, CatalogPack, CreditHistoryQuery, CreditLedgerFilter, CreditLedgerKind,
@@ -214,8 +214,7 @@ impl RedeemRateLimiter {
         let ip_q = ips.entry(ip).or_default();
         Self::prune_queue(ip_q, now, window);
 
-        if owner_q.len() >= self.limit_per_min as usize
-            || ip_q.len() >= self.limit_per_min as usize
+        if owner_q.len() >= self.limit_per_min as usize || ip_q.len() >= self.limit_per_min as usize
         {
             return false;
         }
@@ -396,7 +395,11 @@ impl From<BillingError> for ApiError {
                 Self::new(StatusCode::NOT_FOUND, "promo_not_found", err.to_string())
             }
             BillingError::PromoCodeInvalid { .. } | BillingError::PromoCodeExpired { .. } => {
-                Self::new(StatusCode::BAD_REQUEST, "invalid_promo_code", err.to_string())
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_promo_code",
+                    err.to_string(),
+                )
             }
             BillingError::PromoAlreadyRedeemed { .. } => Self::new(
                 StatusCode::CONFLICT,
@@ -454,7 +457,10 @@ pub fn build_router(
         .route("/", get(public_home_page_handler))
         .route("/styles.css", get(public_styles_handler))
         .route("/assets/icon.png", get(public_icon_handler))
-        .route("/assets/feature-banner.png", get(public_feature_banner_handler))
+        .route(
+            "/assets/feature-banner.png",
+            get(public_feature_banner_handler),
+        )
         .route("/privacy", get(public_privacy_policy_handler))
         .route("/terms", get(public_terms_handler))
         .route("/data-deletion", get(public_data_deletion_handler))
@@ -543,7 +549,10 @@ pub fn build_router(
             "/v1/clubs/{club_id}/invites",
             post(create_club_invite_handler),
         )
-        .route("/v1/clubs/{club_id}/members", get(list_club_members_handler))
+        .route(
+            "/v1/clubs/{club_id}/members",
+            get(list_club_members_handler),
+        )
         .route(
             "/v1/clubs/{club_id}/members/{user_id}",
             delete(remove_club_member_handler),
@@ -636,7 +645,10 @@ pub fn build_router(
         .route("/v1/billing/promo-codes", post(create_promo_code_handler))
         .route("/v1/webhooks/apple", post(apple_webhook_handler))
         .route("/v1/webhooks/google", post(google_webhook_handler))
-        .route("/v1/diagnostics/report", post(submit_diagnostic_report_handler))
+        .route(
+            "/v1/diagnostics/report",
+            post(submit_diagnostic_report_handler),
+        )
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(middleware::from_fn_with_state(
@@ -703,7 +715,8 @@ pub(crate) async fn serve_production(
     extras: ProductionExtras,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let app = build_router(handle, config, extras).into_make_service_with_connect_info::<SocketAddr>();
+    let app =
+        build_router(handle, config, extras).into_make_service_with_connect_info::<SocketAddr>();
     let shutdown_signal = async move {
         while !*shutdown_rx.borrow() {
             if shutdown_rx.changed().await.is_err() {
@@ -1786,7 +1799,13 @@ async fn get_club_leaderboard_handler(
         pg_ledger
             .get_club_leaderboard(poker_ledger::ClubId(club_id), window, now_ms())
             .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ledger_error", format!("{e:?}")))?
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ledger_error",
+                    format!("{e:?}"),
+                )
+            })?
     } else {
         poker_pg::ClubLeaderboardSummary {
             club_id,
@@ -2012,16 +2031,14 @@ fn format_display_name_for_read(raw: &str) -> String {
     if trimmed.is_empty() {
         return "Player".to_owned();
     }
-    if trimmed == "Deleted User" || trimmed.starts_with("Player #") || trimmed.starts_with("Seat ") {
+    if trimmed == "Deleted User" || trimmed.starts_with("Player #") || trimmed.starts_with("Seat ")
+    {
         return trimmed.to_owned();
     }
     poker_auth::normalize_player_name(trimmed).unwrap_or_else(|| "Player".to_owned())
 }
 
-fn resolve_display_name(
-    candidates: &[Option<&str>],
-    email: Option<&str>,
-) -> String {
+fn resolve_display_name(candidates: &[Option<&str>], email: Option<&str>) -> String {
     for c in candidates {
         if let Some(normalized) = c.and_then(poker_auth::normalize_player_name) {
             return normalized;
@@ -2069,8 +2086,16 @@ async fn google_auth_handler(
         )
     })?;
 
-    let id_token = body.id_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let code = body.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let id_token = body
+        .id_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let code = body
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let oidc = if let Some(tok) = id_token {
         state
@@ -2150,7 +2175,11 @@ async fn apple_auth_handler(
         )
     })?;
 
-    let id_token = body.id_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let id_token = body
+        .id_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let auth_code = body
         .authorization_code
         .as_deref()
@@ -2237,8 +2266,16 @@ async fn facebook_auth_handler(
         )
     })?;
 
-    let id_token = body.id_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let code = body.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let id_token = body
+        .id_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let code = body
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let access_token = body
         .access_token
         .as_deref()
@@ -2437,7 +2474,11 @@ fn build_oauth_relay_redirect(provider: &str, pairs: Vec<(String, String)>) -> R
     let mut query_parts = Vec::new();
     for (k, v) in pairs {
         if ALLOWED_OAUTH_CALLBACK_KEYS.contains(&k.as_str()) {
-            query_parts.push(format!("{}={}", percent_encode_oauth(&k), percent_encode_oauth(&v)));
+            query_parts.push(format!(
+                "{}={}",
+                percent_encode_oauth(&k),
+                percent_encode_oauth(&v)
+            ));
         }
     }
     let location = if query_parts.is_empty() {
@@ -2560,15 +2601,7 @@ async fn dev_auth_handler(
     }
     let subject = format!("dev:{}", name.to_ascii_lowercase());
     complete_login_session(
-        &state,
-        pg_auth,
-        "dev",
-        &subject,
-        name,
-        None,
-        false,
-        false,
-        true,
+        &state, pg_auth, "dev", &subject, name, None, false, false, true,
     )
     .await
 }
@@ -2751,7 +2784,12 @@ async fn update_my_profile_handler(
                     "Display name must be 1 to 32 letters or numbers.",
                 ));
             };
-            if state.handle.services().moderation.contains_profanity(&normalized) {
+            if state
+                .handle
+                .services()
+                .moderation
+                .contains_profanity(&normalized)
+            {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "invalid_display_name",
@@ -3099,7 +3137,11 @@ async fn create_club_handler(
         )
     })?;
     let trimmed_name = body.name.trim();
-    if state.handle.services().moderation.contains_profanity(trimmed_name)
+    if state
+        .handle
+        .services()
+        .moderation
+        .contains_profanity(trimmed_name)
         || state
             .handle
             .services()
@@ -3299,7 +3341,9 @@ async fn leave_club_handler(
         .handle
         .kick_user_from_club_tables(ClubId(club_id), UserId(claims.sub.0))
         .await;
-    Ok(Json(serde_json::json!({ "left": true, "club_id": club_id })))
+    Ok(Json(
+        serde_json::json!({ "left": true, "club_id": club_id }),
+    ))
 }
 
 async fn get_club_settings_handler(
@@ -3518,7 +3562,11 @@ async fn create_club_invite_handler(
         )
     })?;
     let invite = pg_club
-        .create_or_get_active_invite(AuthClubId(club_id), claims.sub, Timestamp::from_secs(now_secs()))
+        .create_or_get_active_invite(
+            AuthClubId(club_id),
+            claims.sub,
+            Timestamp::from_secs(now_secs()),
+        )
         .await?;
     let base_url = state
         .config
@@ -4091,9 +4139,7 @@ async fn launch_club_table_handler(
                 Some(launched_club_id),
                 Some(launched_tid),
                 format!("New game in {club_name}"),
-                format!(
-                    "{notify_table_name} ({notify_variant} {notify_sb}/{notify_bb}) is live!"
-                ),
+                format!("{notify_table_name} ({notify_variant} {notify_sb}/{notify_bb}) is live!"),
                 serde_json::json!({
                     "table_name": notify_table_name,
                     "variant": notify_variant,
@@ -4221,7 +4267,10 @@ async fn submit_diagnostic_report_handler(
     ))
 }
 
-async fn persist_launched_table(state: &ApiState, tid: poker_core::TableId) -> Result<(), ApiError> {
+async fn persist_launched_table(
+    state: &ApiState,
+    tid: poker_core::TableId,
+) -> Result<(), ApiError> {
     let (Some(pg_tables), Some(meta)) = (&state.pg_tables, state.handle.table_metadata(tid)) else {
         return Ok(());
     };
@@ -4443,10 +4492,7 @@ async fn update_table_rules_handler(
         ));
     }
 
-    let view = state
-        .handle
-        .project_table_view_async(tid, None)
-        .await?;
+    let view = state.handle.project_table_view_async(tid, None).await?;
     let mut next_config = view.config;
 
     if let Some(v) = req.variant {
@@ -4504,9 +4550,9 @@ async fn update_table_rules_handler(
         next_config.require_buyin_approval = v;
     }
 
-    next_config.validate().map_err(|e| {
-        ApiError::new(StatusCode::BAD_REQUEST, "invalid_config", e.to_string())
-    })?;
+    next_config
+        .validate()
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_config", e.to_string()))?;
 
     let events = state
         .handle
@@ -4808,10 +4854,7 @@ async fn get_table_ledger_handler(
             .handle
             .table_metadata(tid)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
-        let view = state
-            .handle
-            .project_table_view_async(tid, None)
-            .await?;
+        let view = state.handle.project_table_view_async(tid, None).await?;
         let snap = state.handle.snapshot_table_ledger_async(tid).await?;
 
         // Merge persisted closed sessions (if PG is present and table restarted) with live actor entries.
@@ -5043,11 +5086,12 @@ async fn list_active_tables_handler(
             .snapshot_table_ledger_async(m.table_id)
             .await
             .ok();
-        let terminating = ledger_snap
-            .as_ref()
-            .map(|s| s.terminating)
-            .unwrap_or(false);
-        if let Ok(view) = state.handle.project_table_view_async(m.table_id, None).await {
+        let terminating = ledger_snap.as_ref().map(|s| s.terminating).unwrap_or(false);
+        if let Ok(view) = state
+            .handle
+            .project_table_view_async(m.table_id, None)
+            .await
+        {
             let hero_seat = view
                 .seats
                 .iter()
@@ -5205,7 +5249,10 @@ async fn seat_player_handler(
     {
         Some(n) => n,
         None => {
-            if let Some(nick) = club_nickname.as_deref().and_then(poker_auth::normalize_player_name) {
+            if let Some(nick) = club_nickname
+                .as_deref()
+                .and_then(poker_auth::normalize_player_name)
+            {
                 nick
             } else if let Some(pg_auth) = &state.pg_auth {
                 pg_auth
@@ -5381,7 +5428,9 @@ async fn topup_player_handler(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "exceeds_max_buyin",
-            format!("Top-up exceeds table max buy-in ({max_buyin}). You can add up to {max_add} chips."),
+            format!(
+                "Top-up exceeds table max buy-in ({max_buyin}). You can add up to {max_add} chips."
+            ),
         ));
     }
 
@@ -5659,7 +5708,12 @@ async fn get_table_view_handler(
         .project_table_view_async(tid, Some(UserId(claims.sub.0)))
         .await?;
     let pot_total: u64 = view.pots.iter().map(|p| p.amount).sum::<u64>()
-        + view.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
+        + view
+            .seats
+            .iter()
+            .flatten()
+            .map(|s| s.street_bet)
+            .sum::<u64>();
     Ok(Json(serde_json::json!({
         "table_id": view.table_id.0,
         "club_id": view.club_id.map(|c| c.0),
@@ -5771,7 +5825,10 @@ async fn get_hand_replay_handler(
     // Hand ids are global and sequential, so authorize per hand: only participants of the hand
     // or members of the club that hosted it may view it. Everyone else gets a plain 404 so the
     // endpoint cannot be used to probe which hand ids exist.
-    let is_participant = replay.participants.iter().any(|p| p.user_id == Some(viewer));
+    let is_participant = replay
+        .participants
+        .iter()
+        .any(|p| p.user_id == Some(viewer));
     if !is_participant {
         let is_club_member = match replay.club_id {
             Some(cid) => services
@@ -5923,9 +5980,7 @@ fn build_hand_replay_json(
                 "cards": cards.iter().map(|c| c.0).collect::<Vec<u8>>(),
                 "label": format!("DEAL {street}"),
             }),
-            poker_core::TimelineEventKind::ShowdownEval {
-                seat, category, ..
-            } => {
+            poker_core::TimelineEventKind::ShowdownEval { seat, category, .. } => {
                 let cat_label = format_hand_category(*category);
                 winning_categories.insert(*seat, cat_label.to_owned());
                 serde_json::json!({
@@ -7024,7 +7079,13 @@ async fn register_push_token_handler(
     state
         .notification_hub
         .store()
-        .upsert_device_token(claims.sub.0, platform.clone(), token.clone(), apns_env.clone(), now_secs() as i64)
+        .upsert_device_token(
+            claims.sub.0,
+            platform.clone(),
+            token.clone(),
+            apns_env.clone(),
+            now_secs() as i64,
+        )
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
     tracing::info!(

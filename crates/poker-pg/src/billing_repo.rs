@@ -222,7 +222,8 @@ impl PgBillingRepo {
             .map_err(|e| BillingError::InternalError {
                 reason: format!("pg begin: {e}"),
             })?;
-        Self::ensure_wallet_tx(&mut tx, receipt.owner_id.as_str(), receipt.verified_at_secs).await?;
+        Self::ensure_wallet_tx(&mut tx, receipt.owner_id.as_str(), receipt.verified_at_secs)
+            .await?;
 
         let prov = provider_str(receipt.provider);
         let inserted = sqlx::query(
@@ -1115,7 +1116,8 @@ impl BillingPort for PgBillingRepo {
                 "PausedIdle" => {}
                 "PausedZeroBalance" => {
                     if let Some(p_secs) = paused_at {
-                        let elapsed_ms = now_secs.saturating_sub(p_secs as u64).saturating_mul(1_000);
+                        let elapsed_ms =
+                            now_secs.saturating_sub(p_secs as u64).saturating_mul(1_000);
                         if elapsed_ms > ZERO_BALANCE_GRACE_WINDOW_MS {
                             return Err(BillingError::GraceWindowExpired {
                                 table_id,
@@ -1249,10 +1251,7 @@ impl BillingPort for PgBillingRepo {
         })
     }
 
-    fn create_promo_code(
-        &self,
-        promo: PromoCodeConfig,
-    ) -> BoxFuture<'_, Result<(), BillingError>> {
+    fn create_promo_code(&self, promo: PromoCodeConfig) -> BoxFuture<'_, Result<(), BillingError>> {
         Box::pin(async move {
             let code = normalize_and_validate_promo_code(&promo.code)?;
             if promo.amount_centi == 0 {
@@ -1331,23 +1330,24 @@ impl BillingPort for PgBillingRepo {
             })?
             .ok_or_else(|| BillingError::PromoCodeNotFound { code: code.clone() })?;
 
-            let amount_centi = promo_row
-                .try_get::<i64, _>("amount_centi")
-                .map_err(|e| BillingError::InternalError {
+            let amount_centi = promo_row.try_get::<i64, _>("amount_centi").map_err(|e| {
+                BillingError::InternalError {
                     reason: format!("amount_centi col: {e}"),
-                })?;
+                }
+            })?;
             let max_redemptions: Option<i32> = promo_row.try_get("max_redemptions").ok().flatten();
-            let redemption_count = promo_row
-                .try_get::<i32, _>("redemption_count")
-                .map_err(|e| BillingError::InternalError {
-                    reason: format!("redemption_count col: {e}"),
-                })?;
+            let redemption_count =
+                promo_row
+                    .try_get::<i32, _>("redemption_count")
+                    .map_err(|e| BillingError::InternalError {
+                        reason: format!("redemption_count col: {e}"),
+                    })?;
             let expires_at_secs: Option<i64> = promo_row.try_get("expires_at_secs").ok().flatten();
-            let active = promo_row
-                .try_get::<bool, _>("active")
-                .map_err(|e| BillingError::InternalError {
+            let active = promo_row.try_get::<bool, _>("active").map_err(|e| {
+                BillingError::InternalError {
                     reason: format!("active col: {e}"),
-                })?;
+                }
+            })?;
 
             if !active {
                 return Err(BillingError::PromoCodeInvalid {
@@ -1532,11 +1532,11 @@ impl BillingPort for PgBillingRepo {
 
             let mut entries = Vec::with_capacity(rows.len());
             for row in rows {
-                let entry_id = row.try_get::<i64, _>("entry_id").map_err(|e| {
-                    BillingError::InternalError {
-                        reason: format!("entry_id col: {e}"),
-                    }
-                })? as u64;
+                let entry_id =
+                    row.try_get::<i64, _>("entry_id")
+                        .map_err(|e| BillingError::InternalError {
+                            reason: format!("entry_id col: {e}"),
+                        })? as u64;
                 let owner = row.try_get::<String, _>("owner_id").map_err(|e| {
                     BillingError::InternalError {
                         reason: format!("owner_id col: {e}"),
@@ -1548,26 +1548,26 @@ impl BillingPort for PgBillingRepo {
                     }
                 })?;
                 let balance_after_centi =
-                    row.try_get::<i64, _>("balance_after_centi")
-                        .map_err(|e| BillingError::InternalError {
+                    row.try_get::<i64, _>("balance_after_centi").map_err(|e| {
+                        BillingError::InternalError {
                             reason: format!("balance_after_centi col: {e}"),
-                        })? as u64;
+                        }
+                    })? as u64;
                 let reason = row.try_get::<String, _>("reason").map_err(|e| {
                     BillingError::InternalError {
                         reason: format!("reason col: {e}"),
                     }
                 })?;
-                let idempotency_key =
-                    row.try_get::<String, _>("idempotency_key").map_err(|e| {
-                        BillingError::InternalError {
-                            reason: format!("idempotency_key col: {e}"),
-                        }
-                    })?;
-                let created_at_secs = row
-                    .try_get::<i64, _>("created_at_secs")
-                    .map_err(|e| BillingError::InternalError {
+                let idempotency_key = row.try_get::<String, _>("idempotency_key").map_err(|e| {
+                    BillingError::InternalError {
+                        reason: format!("idempotency_key col: {e}"),
+                    }
+                })?;
+                let created_at_secs = row.try_get::<i64, _>("created_at_secs").map_err(|e| {
+                    BillingError::InternalError {
                         reason: format!("created_at_secs col: {e}"),
-                    })? as u64;
+                    }
+                })? as u64;
 
                 let kind = CreditLedgerKind::from_idempotency_key(&idempotency_key);
                 let table_id = if kind == CreditLedgerKind::TableTick {
@@ -1695,12 +1695,11 @@ impl BillingPort for PgBillingRepo {
                     .map_err(|e| BillingError::InternalError {
                         reason: format!("owner_id col: {e}"),
                     })?;
-            let amount_centi =
-                receipt_row
-                    .try_get::<i64, _>("amount_centi")
-                    .map_err(|e| BillingError::InternalError {
-                        reason: format!("amount_centi col: {e}"),
-                    })? as u64;
+            let amount_centi = receipt_row.try_get::<i64, _>("amount_centi").map_err(|e| {
+                BillingError::InternalError {
+                    reason: format!("amount_centi col: {e}"),
+                }
+            })? as u64;
             let status: String =
                 receipt_row
                     .try_get("status")
@@ -1717,12 +1716,11 @@ impl BillingPort for PgBillingRepo {
             .map_err(|e| BillingError::InternalError {
                 reason: format!("pg lock wallet for revoke: {e}"),
             })?;
-            let old_balance =
-                wallet_row
-                    .try_get::<i64, _>("balance_centi")
-                    .map_err(|e| BillingError::InternalError {
-                        reason: format!("balance_centi col: {e}"),
-                    })? as u64;
+            let old_balance = wallet_row.try_get::<i64, _>("balance_centi").map_err(|e| {
+                BillingError::InternalError {
+                    reason: format!("balance_centi col: {e}"),
+                }
+            })? as u64;
             let old_delinquent: bool =
                 wallet_row
                     .try_get("delinquent")

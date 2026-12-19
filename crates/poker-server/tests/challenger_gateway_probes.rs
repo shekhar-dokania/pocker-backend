@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use poker_auth::{
-    AuthPort, AuthServiceConfig, InMemoryAuthService, JwtConfig, MockOidcVerifier,
-    MockSmsProvider, Timestamp,
+    AuthPort, AuthServiceConfig, InMemoryAuthService, JwtConfig, MockOidcVerifier, MockSmsProvider,
+    Timestamp,
 };
 use poker_billing::{
     BillingPort, InMemoryBillingService, ReceiptVerifier, TableBillingStatus,
@@ -244,7 +244,14 @@ async fn probe_http_concurrent_purchase_idempotency_race_against_postgres() {
         .as_nanos();
     let subj = format!("chal-pg-http-{nanos}");
     let (uid, _) = pg_auth
-        .upsert_user_binding("dev", &subj, "ChalPgHttp", None, None, Timestamp::from_secs(1_700_000_000))
+        .upsert_user_binding(
+            "dev",
+            &subj,
+            "ChalPgHttp",
+            None,
+            None,
+            Timestamp::from_secs(1_700_000_000),
+        )
         .await
         .unwrap();
     pg_auth
@@ -407,7 +414,12 @@ async fn probe_security_auth_boundaries_and_edge_inputs() {
     );
 
     // 2. /receipts rejects BetaSandbox and StarterGrant variants.
-    for bad_prov in ["BetaSandbox", "beta_sandbox", "StarterGrant", "starter_grant"] {
+    for bad_prov in [
+        "BetaSandbox",
+        "beta_sandbox",
+        "StarterGrant",
+        "starter_grant",
+    ] {
         let (st, _) = send_http_async(
             addr,
             "POST",

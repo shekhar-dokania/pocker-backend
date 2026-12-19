@@ -22,7 +22,7 @@ pub use providers::{
 };
 pub use pubsub::{ClusterEvent, NatsClusterBus};
 pub use push::{
-    mint_apns_jwt, mint_fcm_oauth_assertion, ApnsFcmPushDispatcher, NoopPushDispatcher,
-    PushConfig, PushDispatcher, PushMessage, PushOutcome, PushTarget,
+    mint_apns_jwt, mint_fcm_oauth_assertion, ApnsFcmPushDispatcher, NoopPushDispatcher, PushConfig,
+    PushDispatcher, PushMessage, PushOutcome, PushTarget,
 };
 pub use redis_coord::{RedisDeviceRegistry, RedisLeaseCoordinator, RedisOtpRateLimiter};

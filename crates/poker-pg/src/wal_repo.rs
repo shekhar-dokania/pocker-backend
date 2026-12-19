@@ -128,9 +128,9 @@ impl WalStore for PgWalStore {
                     let wal_seq: i64 = row
                         .try_get("wal_seq")
                         .map_err(|e| WalError::CorruptedPayload(format!("pg wal snap seq: {e}")))?;
-                    let data: Vec<u8> = row
-                        .try_get("snapshot_bytes")
-                        .map_err(|e| WalError::CorruptedPayload(format!("pg wal snap bytes: {e}")))?;
+                    let data: Vec<u8> = row.try_get("snapshot_bytes").map_err(|e| {
+                        WalError::CorruptedPayload(format!("pg wal snap bytes: {e}"))
+                    })?;
                     let saved_at_ms: i64 = row.try_get("saved_at_ms").unwrap_or(0);
                     Some(WalSnapshotRecord {
                         table_id,

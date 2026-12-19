@@ -56,7 +56,9 @@ impl RawWsClient {
             if line.trim().is_empty() {
                 break;
             }
-            if line.to_ascii_lowercase().starts_with("sec-websocket-accept:")
+            if line
+                .to_ascii_lowercase()
+                .starts_with("sec-websocket-accept:")
                 && line.contains(&expected_accept)
             {
                 got_accept = true;
@@ -180,10 +182,9 @@ fn setup_two_player_table(
 
     let (u1, jwt1) = create_verified_user(&auth, &sms, "+15551000001", "Alice");
     let (u2, jwt2) = create_verified_user(&auth, &sms, "+15551000002", "Bob");
-    block_on(billing.grant_starter_credits(
-        poker_billing::UserId::from(u1.0.to_string()),
-        1_700_000_000,
-    ))
+    block_on(
+        billing.grant_starter_credits(poker_billing::UserId::from(u1.0.to_string()), 1_700_000_000),
+    )
     .unwrap();
 
     let (table_id, _code) = handle
@@ -574,9 +575,8 @@ fn rit_all_in_stages_run1_then_run2_before_payout() {
         amount: 0,
     }));
 
-    let _ = c1.recv_until(|e| {
-        matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.rit_offered)
-    });
+    let _ = c1
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.rit_offered));
     c1.send_envelope(ClientPayload::Rit(RitResponse {
         hand_id: 1,
         accept: true,

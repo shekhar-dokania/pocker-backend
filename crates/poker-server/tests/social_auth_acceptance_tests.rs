@@ -18,9 +18,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use poker_auth::{
-    base64url_decode, base64url_encode, hex_encode, hmac_sha256, sha256, AuthPort,
-};
+use poker_auth::{base64url_decode, base64url_encode, hex_encode, hmac_sha256, sha256, AuthPort};
 use poker_billing::{BillingPort, InMemoryBillingService};
 use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
 use poker_history::InMemoryHistoryStore;
@@ -277,8 +275,7 @@ async fn send_json(
         Some(v) => (Some("application/json"), v.to_string()),
         None => (None, String::new()),
     };
-    let (status, _headers, resp_bytes) =
-        send_http_raw(addr, method, path, bearer, ct, &body).await;
+    let (status, _headers, resp_bytes) = send_http_raw(addr, method, path, bearer, ct, &body).await;
     let json = serde_json::from_slice(&resp_bytes).unwrap_or(serde_json::Value::Null);
     (status, json)
 }
@@ -345,7 +342,11 @@ async fn mock_google_jwks(State(st): State<MockGoogleOidcState>) -> impl IntoRes
         header::CACHE_CONTROL,
         "public, max-age=300".parse().unwrap(),
     );
-    (StatusCode::OK, headers, Json(serde_json::json!({ "keys": keys })))
+    (
+        StatusCode::OK,
+        headers,
+        Json(serde_json::json!({ "keys": keys })),
+    )
 }
 
 async fn mock_google_token(
@@ -353,7 +354,10 @@ async fn mock_google_token(
     body: String,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let form = url_decode_pairs(&body);
-    assert_eq!(form.get("grant_type").map(String::as_str), Some("authorization_code"));
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
     let code = form.get("code").cloned().unwrap_or_default();
     let grant = { st.codes.lock().unwrap().get(&code).cloned() };
     let Some(grant) = grant else {
@@ -436,7 +440,10 @@ async fn mock_apple_token(
     body: String,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let form = url_decode_pairs(&body);
-    assert_eq!(form.get("grant_type").map(String::as_str), Some("authorization_code"));
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
     let code = form.get("code").cloned().unwrap_or_default();
     let grant = { st.codes.lock().unwrap().get(&code).cloned() };
     let Some(grant) = grant else {
@@ -470,10 +477,16 @@ async fn mock_apple_token(
         serde_json::from_slice(&base64url_decode(parts[1]).unwrap()).unwrap();
     let sig = base64url_decode(parts[2]).unwrap();
     assert_eq!(header["alg"].as_str(), Some("ES256"));
-    assert_eq!(header["kid"].as_str(), Some(st.expected_auth_key_id.as_str()));
+    assert_eq!(
+        header["kid"].as_str(),
+        Some(st.expected_auth_key_id.as_str())
+    );
     assert_eq!(claims["iss"].as_str(), Some(st.expected_team_id.as_str()));
     assert_eq!(claims["aud"].as_str(), Some("https://appleid.apple.com"));
-    assert_eq!(claims["sub"].as_str(), Some(grant.expected_client_id.as_str()));
+    assert_eq!(
+        claims["sub"].as_str(),
+        Some(grant.expected_client_id.as_str())
+    );
     assert_eq!(sig.len(), 64, "ES256 fixed R||S signature must be 64 bytes");
 
     (
@@ -534,7 +547,10 @@ async fn mock_facebook_oauth_token(
     State(st): State<MockFacebookState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    assert_eq!(q.get("client_id").map(String::as_str), Some(st.app_id.as_str()));
+    assert_eq!(
+        q.get("client_id").map(String::as_str),
+        Some(st.app_id.as_str())
+    );
     assert_eq!(
         q.get("client_secret").map(String::as_str),
         Some(st.app_secret.as_str())
@@ -742,8 +758,7 @@ async fn acceptance_auth_providers_capability_discovery() {
     env.insert("POKER_FACEBOOK_APP_ID", "fb-99887766");
     env.insert("POKER_FACEBOOK_APP_SECRET", "fb-secret-xyz");
 
-    let mut cfg_on =
-        ServerConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_owned())).unwrap();
+    let mut cfg_on = ServerConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_owned())).unwrap();
     cfg_on.bind_addr = "127.0.0.1:0".to_owned();
     let handle_on = PokerServer::start_production(
         cfg_on,
@@ -1026,8 +1041,7 @@ async fn acceptance_google_jwks_and_pkce_code_exchange_e2e() {
                 require_secret: None,
                 forbid_secret: true,
                 expected_verifier: "pkce-verifier-ios".to_owned(),
-                expected_redirect_uri: "com.googleusercontent.apps.g-ios:/oauthredirect"
-                    .to_owned(),
+                expected_redirect_uri: "com.googleusercontent.apps.g-ios:/oauthredirect".to_owned(),
                 id_token: rotated_jwt.clone(),
             },
         );

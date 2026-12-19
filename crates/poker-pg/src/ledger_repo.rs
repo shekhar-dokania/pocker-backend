@@ -752,8 +752,12 @@ impl PgLedgerRepo {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let tid: i64 = row.try_get("table_id").map_err(|e| format!("{e}"))?;
-            let table_name: String = row.try_get("table_name").unwrap_or_else(|_| format!("Table #{tid}"));
-            let status: String = row.try_get("status").unwrap_or_else(|_| "Terminated".to_owned());
+            let table_name: String = row
+                .try_get("table_name")
+                .unwrap_or_else(|_| format!("Table #{tid}"));
+            let status: String = row
+                .try_get("status")
+                .unwrap_or_else(|_| "Terminated".to_owned());
             let player_count: i64 = row.try_get("player_count").unwrap_or(0);
             let session_count: i64 = row.try_get("session_count").unwrap_or(0);
             let total_buy_in: i64 = row.try_get("total_buy_in").unwrap_or(0);
@@ -1072,7 +1076,10 @@ mod tests {
 
     #[test]
     fn leaderboard_window_parsing_and_bounds() {
-        assert_eq!(LeaderboardWindow::from_query(None), Some(LeaderboardWindow::Week));
+        assert_eq!(
+            LeaderboardWindow::from_query(None),
+            Some(LeaderboardWindow::Week)
+        );
         assert_eq!(
             LeaderboardWindow::from_query(Some("24h")),
             Some(LeaderboardWindow::Day)

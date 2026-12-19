@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD};
+use base64::engine::general_purpose::{
+    STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD,
+};
 use base64::Engine as _;
 use poker_auth::{DltConfig, SmsProviderPort};
 use poker_billing::{RawReceipt, ReceiptProvider, ReceiptVerifier, UserId as BillingUserId};
@@ -18,7 +20,7 @@ use poker_wal::{KeyId, KmsKeyProvider};
 use ring::rand::SystemRandom;
 use ring::signature::{
     EcdsaKeyPair, KeyPair, RsaKeyPair, RsaPublicKeyComponents, UnparsedPublicKey,
-    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P256_SHA256_FIXED,
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
     RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -199,8 +201,7 @@ fn sign_apple_jws(
     x5c_certs_der: &[Vec<u8>],
 ) -> String {
     let rng = SystemRandom::new();
-    let key =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, leaf_pkcs8, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, leaf_pkcs8, &rng).unwrap();
     let x5c: Vec<String> = x5c_certs_der
         .iter()
         .map(|d| B64_STANDARD.encode(d))
@@ -249,8 +250,7 @@ struct TestAppleChain {
 
 fn create_test_apple_chain() -> TestAppleChain {
     let rng = SystemRandom::new();
-    let root_pkcs8 =
-        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let root_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let root_key =
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, root_pkcs8.as_ref(), &rng)
             .unwrap();
@@ -264,8 +264,7 @@ fn create_test_apple_chain() -> TestAppleChain {
         "350101000000Z",
     );
 
-    let inter_pkcs8 =
-        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let inter_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let inter_key =
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, inter_pkcs8.as_ref(), &rng)
             .unwrap();
@@ -279,8 +278,7 @@ fn create_test_apple_chain() -> TestAppleChain {
         "350101000000Z",
     );
 
-    let leaf_pkcs8 =
-        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let leaf_key =
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, leaf_pkcs8.as_ref(), &rng)
             .unwrap();
@@ -294,8 +292,7 @@ fn create_test_apple_chain() -> TestAppleChain {
         "350101000000Z",
     );
 
-    let api_pkcs8 =
-        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let api_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
     let api_key =
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, api_pkcs8.as_ref(), &rng)
             .unwrap();
@@ -776,8 +773,7 @@ fn apple_app_store_api_v2_and_jws_x5c_verification() {
                 MockHttpResponse {
                     status: 200,
                     content_type: "application/json",
-                    body: serde_json::json!({ "signedTransactionInfo": revoked_jws_c })
-                        .to_string(),
+                    body: serde_json::json!({ "signedTransactionInfo": revoked_jws_c }).to_string(),
                 }
             } else {
                 MockHttpResponse {
@@ -1010,7 +1006,10 @@ fn apple_notification_v2_and_google_pubsub_rtdn_webhook_verification() {
         let tampered_apple = verifier
             .verify_apple_notification_v2(&tampered_parts.join("."))
             .unwrap_err();
-        assert!(matches!(tampered_apple, WebhookVerifyError::Unauthorized(_)));
+        assert!(matches!(
+            tampered_apple,
+            WebhookVerifyError::Unauthorized(_)
+        ));
 
         // 2. Google Pub/Sub RTDN valid oneTimeProductNotification (REVOKED = 12) + voidedPurchaseNotification.
         let exp = now_secs() + 600;

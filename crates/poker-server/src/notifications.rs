@@ -440,11 +440,7 @@ impl NotificationHub {
                 continue;
             }
 
-            let tokens = self
-                .store
-                .list_device_tokens(uid)
-                .await
-                .unwrap_or_default();
+            let tokens = self.store.list_device_tokens(uid).await.unwrap_or_default();
             if tokens.is_empty() {
                 continue;
             }

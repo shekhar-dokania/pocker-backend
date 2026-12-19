@@ -948,7 +948,10 @@ impl ServerHandle {
     }
 
     /// Fetch a terminated table record from memory on this node.
-    pub fn get_terminated_table_in_memory(&self, table_id: TableId) -> Option<TerminatedTableRecord> {
+    pub fn get_terminated_table_in_memory(
+        &self,
+        table_id: TableId,
+    ) -> Option<TerminatedTableRecord> {
         self.registry
             .read()
             .expect("registry rwlock poisoned")

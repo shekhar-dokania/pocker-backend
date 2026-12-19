@@ -435,7 +435,10 @@ mod tests {
         let seed_a = compute_final_seed(server_seed, &[s0, s1]);
         let seed_b = compute_final_seed(server_seed, &[s0, s1]);
         assert_eq!(seed_a, seed_b);
-        assert_eq!(Deck::new_shuffled(seed_a).remaining(), Deck::new_shuffled(seed_b).remaining());
+        assert_eq!(
+            Deck::new_shuffled(seed_a).remaining(),
+            Deck::new_shuffled(seed_b).remaining()
+        );
 
         // Seat 2 has invalid reveal -> excluded; seat 3 has missing reveal -> excluded;
         // final seed must match computing solely from verified [s0, s1].

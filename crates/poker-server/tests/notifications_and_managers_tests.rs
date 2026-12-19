@@ -8,7 +8,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use poker_auth::{AuthPort, AuthServiceConfig, InMemoryAuthService, MockOidcVerifier, MockSmsProvider};
+use poker_auth::{
+    AuthPort, AuthServiceConfig, InMemoryAuthService, MockOidcVerifier, MockSmsProvider,
+};
 use poker_billing::{BillingPort, InMemoryBillingService, TableTier};
 use poker_clubs::{ClubLimitsConfig, ClubPort, InMemoryClubService};
 use poker_core::{EngineCommand, TableConfig, UserId, Variant};
@@ -48,7 +50,10 @@ impl PushDispatcher for MockPushDispatcher {
         msg: &'a PushMessage,
     ) -> Pin<Box<dyn Future<Output = PushOutcome> + Send + 'a>> {
         let outcome = self.outcome.clone();
-        self.sent.lock().unwrap().push((target.clone(), msg.clone()));
+        self.sent
+            .lock()
+            .unwrap()
+            .push((target.clone(), msg.clone()));
         Box::pin(async move { outcome })
     }
 }
@@ -162,7 +167,9 @@ impl RawWsClient {
             if line.trim().is_empty() {
                 break;
             }
-            if line.to_ascii_lowercase().starts_with("sec-websocket-accept:")
+            if line
+                .to_ascii_lowercase()
+                .starts_with("sec-websocket-accept:")
                 && line.contains(&expected_accept)
             {
                 got_accept = true;
@@ -420,8 +427,13 @@ fn notifications_http_endpoints_end_to_end() {
     assert_eq!(read_all_json["unread_count"], 0);
 
     // 4. Get & update notification preferences
-    let (st, prefs_json) =
-        send_http(addr, "GET", "/v1/notifications/preferences", Some(&tok), None);
+    let (st, prefs_json) = send_http(
+        addr,
+        "GET",
+        "/v1/notifications/preferences",
+        Some(&tok),
+        None,
+    );
     assert_eq!(st, 200);
     let prefs: NotificationPreferences = serde_json::from_value(prefs_json).unwrap();
     assert!(prefs.club_table_started);
@@ -456,10 +468,7 @@ fn notifications_http_endpoints_end_to_end() {
     );
     assert_eq!(st, 200);
     assert_eq!(reg_json["registered"], true);
-    assert_eq!(
-        block_on(store.list_device_tokens(uid.0)).unwrap().len(),
-        1
-    );
+    assert_eq!(block_on(store.list_device_tokens(uid.0)).unwrap().len(), 1);
 
     let (st, _) = send_http(
         addr,
@@ -584,8 +593,7 @@ fn table_actor_kick_emits_notification_event() {
     assert!(
         events
             .iter()
-            .any(|e| e.kind == "TABLE_PLAYER_KICKED"
-                && e.recipient_user_ids == vec![player_id.0]),
+            .any(|e| e.kind == "TABLE_PLAYER_KICKED" && e.recipient_user_ids == vec![player_id.0]),
         "expected TABLE_PLAYER_KICKED notification event, got: {events:?}"
     );
 
@@ -652,7 +660,9 @@ fn update_my_profile_validates_and_persists_name_and_avatar() {
         "PUT",
         "/v1/users/me/profile",
         Some(&tok),
-        Some(r#"{"display_name":"RiverKing","avatar_id":"not_a_real_avatar","update_avatar":true}"#),
+        Some(
+            r#"{"display_name":"RiverKing","avatar_id":"not_a_real_avatar","update_avatar":true}"#,
+        ),
     );
     assert_eq!(st_bad_av, 400);
 

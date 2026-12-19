@@ -82,8 +82,10 @@ fn table_ledger_and_graceful_end_of_hand_termination() {
     };
     let (u1, jwt1) = login("+14155550101");
     let (_u2, jwt2) = login("+14155550102");
-    block_on(billing.grant_starter_credits(poker_billing::UserId::from(u1.to_string()), 1_700_000_000))
-        .unwrap();
+    block_on(
+        billing.grant_starter_credits(poker_billing::UserId::from(u1.to_string()), 1_700_000_000),
+    )
+    .unwrap();
 
     let services = ServerServices::from_concrete(
         Arc::clone(&auth) as Arc<dyn AuthPort>,
@@ -254,13 +256,8 @@ fn table_ledger_and_graceful_end_of_hand_termination() {
     assert_eq!(st_term_now, 200);
     assert_eq!(term_now["terminated"], true);
 
-    let (st_list_term, term_list) = http_json(
-        addr,
-        "GET",
-        "/v1/tables/terminated",
-        Some(&jwt1),
-        None,
-    );
+    let (st_list_term, term_list) =
+        http_json(addr, "GET", "/v1/tables/terminated", Some(&jwt1), None);
     assert_eq!(st_list_term, 200);
     assert!(term_list["tables"]
         .as_array()
@@ -312,10 +309,9 @@ fn table_topup_between_hands_mid_hand_and_max_buyin_cap() {
     };
     let (u1, jwt1) = login("+14155550201");
     let (_u2, jwt2) = login("+14155550202");
-    block_on(billing.grant_starter_credits(
-        poker_billing::UserId::from(u1.to_string()),
-        1_700_000_000,
-    ))
+    block_on(
+        billing.grant_starter_credits(poker_billing::UserId::from(u1.to_string()), 1_700_000_000),
+    )
     .unwrap();
 
     let services = ServerServices::from_concrete(

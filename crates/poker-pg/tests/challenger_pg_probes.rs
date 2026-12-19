@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use poker_billing::{
     BillingError, BillingPort, ChargeTickRequest, CreditHistoryQuery, CreditLedgerFilter,
-    LaunchBillingCheck, MockReceiptVerifier, PromoCodeConfig, RawReceipt, ReceiptProvider,
-    TableId, TableTier, TickOutcome, UserId, ZERO_BALANCE_GRACE_WINDOW_MS,
+    LaunchBillingCheck, MockReceiptVerifier, PromoCodeConfig, RawReceipt, ReceiptProvider, TableId,
+    TableTier, TickOutcome, UserId, ZERO_BALANCE_GRACE_WINDOW_MS,
 };
 use poker_pg::{connect_and_migrate, PgBillingRepo, PgPoolConfig};
 use sqlx::PgPool;
@@ -85,7 +85,10 @@ async fn probe_concurrent_same_owner_promo_redemption_and_oneshot_race() {
             Err(other) => panic!("unexpected error on same-owner race: {other:?}"),
         }
     }
-    assert_eq!(wins, 1, "exactly 1 task must win same-(code, owner_id) race");
+    assert_eq!(
+        wins, 1,
+        "exactly 1 task must win same-(code, owner_id) race"
+    );
     assert_eq!(already, 15);
     assert_eq!(repo.get_wallet(owner).await.unwrap().balance, 1_200);
 
@@ -177,7 +180,10 @@ async fn probe_concurrent_receipt_grant_and_conflict_race() {
             fresh += 1;
         }
     }
-    assert_eq!(fresh, 1, "strictly ONE caller may see already_processed=false");
+    assert_eq!(
+        fresh, 1,
+        "strictly ONE caller may see already_processed=false"
+    );
     assert_eq!(replay, 15);
     assert_eq!(repo.get_wallet(owner).await.unwrap().balance, 1_000);
 }
@@ -203,7 +209,11 @@ async fn probe_promo_code_edge_inputs_and_expiry_boundary() {
     .await
     .unwrap();
     let ok64 = repo
-        .redeem_promo_code(owner.clone(), format!("  {}  ", len64.to_ascii_lowercase()), 1_700_000_001)
+        .redeem_promo_code(
+            owner.clone(),
+            format!("  {}  ", len64.to_ascii_lowercase()),
+            1_700_000_001,
+        )
         .await
         .unwrap();
     assert_eq!(ok64.credited_amount, 100);
@@ -211,7 +221,8 @@ async fn probe_promo_code_edge_inputs_and_expiry_boundary() {
     // 65 chars rejected
     let len65 = "A".repeat(65);
     assert!(matches!(
-        repo.redeem_promo_code(owner.clone(), len65, 1_700_000_001).await,
+        repo.redeem_promo_code(owner.clone(), len65, 1_700_000_001)
+            .await,
         Err(BillingError::PromoCodeInvalid { .. })
     ));
 
@@ -219,7 +230,8 @@ async fn probe_promo_code_edge_inputs_and_expiry_boundary() {
     for bad in ["", "   ", "PROMO$1", "PROMO;DROP", "PROMO'1", "PROMO 1"] {
         assert!(
             matches!(
-                repo.redeem_promo_code(owner.clone(), bad.to_owned(), 1_700_000_001).await,
+                repo.redeem_promo_code(owner.clone(), bad.to_owned(), 1_700_000_001)
+                    .await,
                 Err(BillingError::PromoCodeInvalid { .. })
             ),
             "expected PromoCodeInvalid for {bad:?}"

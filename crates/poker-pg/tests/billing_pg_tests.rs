@@ -642,7 +642,10 @@ async fn credit_history_cursor_pagination_and_filters() {
     assert!(page2.has_more);
     assert_eq!(page2.entries.len(), 2);
     assert_eq!(page2.entries[0].kind, CreditLedgerKind::PackPurchase);
-    assert_eq!(page2.entries[0].reason, "Credit pack purchase (pack_starter_10)");
+    assert_eq!(
+        page2.entries[0].reason,
+        "Credit pack purchase (pack_starter_10)"
+    );
     assert_eq!(page2.entries[0].table_id, None);
     assert_eq!(page2.entries[1].kind, CreditLedgerKind::PromoRedemption);
     assert_eq!(page2.entries[1].reason, "Promo code redeemed: HOMEGAME10");
@@ -989,9 +992,13 @@ async fn revoke_receipt_full_partial_zero_idempotent_and_delinquent_blocking() {
     );
 
     // Even if user tops up 1,000 via HOMEGAME10, delinquent = true still blocks launch and resume!
-    repo.redeem_promo_code(owner_partial.clone(), "HOMEGAME10".to_owned(), 1_700_008_030)
-        .await
-        .unwrap();
+    repo.redeem_promo_code(
+        owner_partial.clone(),
+        "HOMEGAME10".to_owned(),
+        1_700_008_030,
+    )
+    .await
+    .unwrap();
     let snap = repo.get_wallet(owner_partial.clone()).await.unwrap();
     assert_eq!(snap.balance, 1_000);
     assert!(snap.delinquent);

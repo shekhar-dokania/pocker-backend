@@ -350,7 +350,8 @@ impl TestAppleChain {
             false,
         );
         let root_b64 = base64_encode(&root_der);
-        let root_pem = format!("-----BEGIN CERTIFICATE-----\n{root_b64}\n-----END CERTIFICATE-----\n");
+        let root_pem =
+            format!("-----BEGIN CERTIFICATE-----\n{root_b64}\n-----END CERTIFICATE-----\n");
 
         Self {
             root_pem,
@@ -431,9 +432,7 @@ async fn mock_google_purchases_get(
             Json(serde_json::json!({ "error": "wrong package" })),
         );
     }
-    if headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
+    if headers.get("authorization").and_then(|v| v.to_str().ok())
         != Some("Bearer gp-e2e-access-token")
     {
         return (
@@ -725,7 +724,14 @@ fn run_google_e2e_against_server(
         }),
         "msg-rev-1",
     );
-    let (st, unauth) = send_http(addr, "POST", "/v1/webhooks/google", None, Some(&rev_body), &[]);
+    let (st, unauth) = send_http(
+        addr,
+        "POST",
+        "/v1/webhooks/google",
+        None,
+        Some(&rev_body),
+        &[],
+    );
     assert_eq!(st, 401, "unauth={unauth}");
     assert_eq!(unauth["error"], "invalid_webhook_signature");
 
@@ -948,9 +954,7 @@ fn e2e_google_play_receipt_verification_and_signed_rtdn_revocation_webhooks() {
 
     let verifier_cfg = ReceiptVerifierConfig {
         google_package_name: Some("com.example.clubpoker".to_owned()),
-        google_service_account_email: Some(
-            "sa@clubpoker-e2e.iam.gserviceaccount.com".to_owned(),
-        ),
+        google_service_account_email: Some("sa@clubpoker-e2e.iam.gserviceaccount.com".to_owned()),
         google_service_account_private_key_pem: Some(TEST_RSA_PKCS8_PEM.to_owned()),
         google_oauth_token_url: format!("{google_base_url}/oauth/token"),
         google_verify_url: Some(google_base_url.clone()),
@@ -963,7 +967,7 @@ fn e2e_google_play_receipt_verification_and_signed_rtdn_revocation_webhooks() {
     };
     let verifier = Arc::new(ProductionReceiptVerifier::new(verifier_cfg));
     let billing = Arc::new(InMemoryBillingService::with_verifier(
-        Arc::clone(&verifier) as Arc<dyn ReceiptVerifier>,
+        Arc::clone(&verifier) as Arc<dyn ReceiptVerifier>
     ));
 
     let (_, tok1) = create_verified_user(&auth, &sms, "+14155551101");
@@ -1022,9 +1026,7 @@ fn e2e_google_play_and_apple_webhooks_against_postgres_when_available() {
 
     let verifier = Arc::new(ProductionReceiptVerifier::new(ReceiptVerifierConfig {
         google_package_name: Some("com.example.clubpoker".to_owned()),
-        google_service_account_email: Some(
-            "sa@clubpoker-e2e.iam.gserviceaccount.com".to_owned(),
-        ),
+        google_service_account_email: Some("sa@clubpoker-e2e.iam.gserviceaccount.com".to_owned()),
         google_service_account_private_key_pem: Some(TEST_RSA_PKCS8_PEM.to_owned()),
         google_oauth_token_url: format!("{google_base_url}/oauth/token"),
         google_verify_url: Some(google_base_url.clone()),
@@ -1215,7 +1217,7 @@ fn e2e_apple_iap_server_api_v2_and_signed_refund_revoke_webhooks() {
         ..ReceiptVerifierConfig::default()
     }));
     let billing = Arc::new(InMemoryBillingService::with_verifier(
-        Arc::clone(&verifier) as Arc<dyn ReceiptVerifier>,
+        Arc::clone(&verifier) as Arc<dyn ReceiptVerifier>
     ));
 
     let (_, tok1) = create_verified_user(&auth, &sms, "+14155551201");
@@ -1510,7 +1512,9 @@ fn e2e_redeem_rate_limit_promo_admin_guard_and_safe_defaults() {
         "POST",
         "/v1/billing/receipts",
         Some(&tok1),
-        Some(r#"{"provider":"google_play","external_tx_id":"tx1","product_sku":"pack_starter_10","payload_token":"tok"}"#),
+        Some(
+            r#"{"provider":"google_play","external_tx_id":"tx1","product_sku":"pack_starter_10","payload_token":"tok"}"#,
+        ),
         &[],
     );
     assert_eq!(st, 400, "unconf_iap={unconf_iap}");

@@ -870,7 +870,9 @@ fn billing_http_catalog_redeem_purchase_receipts_history_and_promo_admin() {
         "POST",
         "/v1/billing/receipts",
         Some(&tok1),
-        Some(r#"{"provider":"starter_grant","external_tx_id":"x","product_sku":"starter_grant_4","payload_token":"t"}"#),
+        Some(
+            r#"{"provider":"starter_grant","external_tx_id":"x","product_sku":"starter_grant_4","payload_token":"t"}"#,
+        ),
     );
     assert_eq!(st, 400);
     assert!(String::from_utf8_lossy(&body).contains("invalid_receipt"));
@@ -880,7 +882,9 @@ fn billing_http_catalog_redeem_purchase_receipts_history_and_promo_admin() {
         "POST",
         "/v1/billing/receipts",
         Some(&tok1),
-        Some(r#"{"provider":"beta_sandbox","external_tx_id":"x","product_sku":"pack_starter_10","payload_token":"t"}"#),
+        Some(
+            r#"{"provider":"beta_sandbox","external_tx_id":"x","product_sku":"pack_starter_10","payload_token":"t"}"#,
+        ),
     );
     assert_eq!(st, 400);
     assert!(String::from_utf8_lossy(&body).contains("invalid_receipt"));
@@ -954,11 +958,23 @@ fn billing_http_catalog_redeem_purchase_receipts_history_and_promo_admin() {
     ));
 
     // 7. GET /v1/billing/history cursor pagination + kind filtering + invalid_filter.
-    let (st, _, body) = send_http(addr, "GET", "/v1/billing/history?kind=bogus", Some(&tok1), None);
+    let (st, _, body) = send_http(
+        addr,
+        "GET",
+        "/v1/billing/history?kind=bogus",
+        Some(&tok1),
+        None,
+    );
     assert_eq!(st, 400);
     assert!(String::from_utf8_lossy(&body).contains("invalid_filter"));
 
-    let (st, _, body) = send_http(addr, "GET", "/v1/billing/history?limit=2", Some(&tok1), None);
+    let (st, _, body) = send_http(
+        addr,
+        "GET",
+        "/v1/billing/history?limit=2",
+        Some(&tok1),
+        None,
+    );
     assert_eq!(st, 200);
     let page1: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(page1["balance_centi_credits"], 8375);
@@ -1258,7 +1274,8 @@ fn request_id_middleware_and_diagnostics_report_e2e() {
     );
     assert_eq!(st, 200);
     assert!(
-        head.to_ascii_lowercase().contains("x-request-id: client-trace-42"),
+        head.to_ascii_lowercase()
+            .contains("x-request-id: client-trace-42"),
         "expected echoed x-request-id header, got:\n{head}"
     );
 
@@ -1302,7 +1319,10 @@ fn request_id_middleware_and_diagnostics_report_e2e() {
     assert_eq!(st, 202, "body={}", String::from_utf8_lossy(&body));
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["accepted"], true);
-    assert!(json["report_id"].as_str().unwrap_or("").starts_with("diag_"));
+    assert!(json["report_id"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("diag_"));
 
     handle.shutdown();
 }

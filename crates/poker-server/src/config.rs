@@ -288,7 +288,10 @@ impl fmt::Debug for ServerConfig {
             .field("apple_auth_key_id", &self.apple_auth_key_id)
             .field(
                 "apple_auth_private_key_pem",
-                &self.apple_auth_private_key_pem.as_ref().map(|_| "[REDACTED]"),
+                &self
+                    .apple_auth_private_key_pem
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
             )
             .field("apple_redirect_uri", &self.apple_redirect_uri)
             .field("apple_jwks_url", &self.apple_jwks_url)
@@ -496,10 +499,10 @@ impl ServerConfig {
         let apple_bundle_id = non_empty("POKER_APPLE_BUNDLE_ID");
         let apple_issuer_id = non_empty("POKER_APPLE_ISSUER_ID");
         let apple_key_id = non_empty("POKER_APPLE_KEY_ID");
-        let apple_private_key_pem = non_empty("POKER_APPLE_PRIVATE_KEY_PEM")
-            .map(|s| s.replace("\\n", "\n"));
-        let apple_root_ca_pem = non_empty("POKER_APPLE_ROOT_CA_PEM")
-            .map(|s| s.replace("\\n", "\n"));
+        let apple_private_key_pem =
+            non_empty("POKER_APPLE_PRIVATE_KEY_PEM").map(|s| s.replace("\\n", "\n"));
+        let apple_root_ca_pem =
+            non_empty("POKER_APPLE_ROOT_CA_PEM").map(|s| s.replace("\\n", "\n"));
         let apple_allowed_environments = non_empty("POKER_APPLE_ALLOWED_ENVIRONMENTS")
             .map(|raw| {
                 raw.split(',')
@@ -547,8 +550,8 @@ impl ServerConfig {
         let apple_services_id = non_empty("POKER_APPLE_SERVICES_ID");
         let apple_team_id = non_empty("POKER_APPLE_TEAM_ID");
         let apple_auth_key_id = non_empty("POKER_APPLE_AUTH_KEY_ID");
-        let apple_auth_private_key_pem = non_empty("POKER_APPLE_AUTH_PRIVATE_KEY_PEM")
-            .map(|s| s.replace("\\n", "\n"));
+        let apple_auth_private_key_pem =
+            non_empty("POKER_APPLE_AUTH_PRIVATE_KEY_PEM").map(|s| s.replace("\\n", "\n"));
         let apple_redirect_uri = non_empty("POKER_APPLE_REDIRECT_URI");
         let apple_jwks_url = non_empty("POKER_APPLE_JWKS_URL")
             .unwrap_or_else(|| "https://appleid.apple.com/auth/keys".to_owned());
@@ -558,8 +561,9 @@ impl ServerConfig {
         let facebook_app_secret = non_empty("POKER_FACEBOOK_APP_SECRET");
         let facebook_client_token = non_empty("POKER_FACEBOOK_CLIENT_TOKEN");
         let facebook_redirect_uri = non_empty("POKER_FACEBOOK_REDIRECT_URI");
-        let facebook_jwks_url = non_empty("POKER_FACEBOOK_JWKS_URL")
-            .unwrap_or_else(|| "https://www.facebook.com/.well-known/oauth/openid/jwks/".to_owned());
+        let facebook_jwks_url = non_empty("POKER_FACEBOOK_JWKS_URL").unwrap_or_else(|| {
+            "https://www.facebook.com/.well-known/oauth/openid/jwks/".to_owned()
+        });
         let facebook_graph_url = non_empty("POKER_FACEBOOK_GRAPH_URL")
             .unwrap_or_else(|| "https://graph.facebook.com/v20.0".to_owned());
 

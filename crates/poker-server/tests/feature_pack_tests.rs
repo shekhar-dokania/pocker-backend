@@ -135,7 +135,9 @@ impl WsClient {
             if line.trim().is_empty() {
                 break;
             }
-            if line.to_ascii_lowercase().starts_with("sec-websocket-accept:")
+            if line
+                .to_ascii_lowercase()
+                .starts_with("sec-websocket-accept:")
                 && line.contains(&expected_accept)
             {
                 got_accept = true;
@@ -318,8 +320,13 @@ fn auto_table_name_generation_and_roe_variant_over_http_and_ws() {
     let room_code = created["room_code"].as_str().unwrap().to_owned();
 
     // Check GET /v1/tables/{id} returns ROE, auto-generated name, and config fields.
-    let (st_v, meta_json) =
-        send_http_json(addr, "GET", &format!("/v1/tables/{}", tid.0), Some(&host_jwt), None);
+    let (st_v, meta_json) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{}", tid.0),
+        Some(&host_jwt),
+        None,
+    );
     assert_eq!(st_v, 200);
     let tname = meta_json["table_name"].as_str().unwrap();
     assert!(tname.starts_with("ROE 10/20 • "), "got table_name: {tname}");
@@ -579,7 +586,10 @@ fn buyin_reload_approval_notifications_and_table_resumed_e2e() {
             Some(ServerPayload::Snapshot(ref s)) if s.pending_buyin_request_count == 1
         )
     });
-    assert!(matches!(badge_snap.payload, Some(ServerPayload::Snapshot(_))));
+    assert!(matches!(
+        badge_snap.payload,
+        Some(ServerPayload::Snapshot(_))
+    ));
 
     // TABLE_BUYIN_REQUEST notification emitted to host
     assert!(notifs.lock().unwrap().iter().any(|n| {
@@ -651,9 +661,11 @@ fn buyin_reload_approval_notifications_and_table_resumed_e2e() {
         )
     });
     assert!(matches!(notice.payload, Some(ServerPayload::Notice(_))));
-    assert!(notifs.lock().unwrap().iter().any(|n| {
-        n.kind == "TABLE_BUYIN_DECISION" && n.recipient_user_ids == vec![p2_uid.0]
-    }));
+    assert!(notifs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|n| { n.kind == "TABLE_BUYIN_DECISION" && n.recipient_user_ids == vec![p2_uid.0] }));
 
     // P2 requests reload -> pending_approval: true
     let (st_top, top_json) = send_http_json(
@@ -735,18 +747,16 @@ fn buyin_reload_approval_notifications_and_table_resumed_e2e() {
             reason: "Break".into(),
         })),
     }));
-    let _ = host_ws.recv_until(|e| {
-        matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.is_paused)
-    });
+    let _ = host_ws
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.is_paused));
     host_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
         command: Some(FloorControlKind::Pause(PauseTable {
             paused: false,
             reason: String::new(),
         })),
     }));
-    let _ = host_ws.recv_until(|e| {
-        matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if !s.is_paused)
-    });
+    let _ = host_ws
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if !s.is_paused));
     std::thread::sleep(Duration::from_millis(60));
     let resumed_evs: Vec<_> = notifs
         .lock()
@@ -767,9 +777,21 @@ fn buyin_reload_approval_notifications_and_table_resumed_e2e() {
     assert_eq!(channel_id_for_kind("TABLE_BUYIN_REQUEST"), "club_requests");
     assert_eq!(channel_id_for_kind("TABLE_BUYIN_DECISION"), "club_requests");
     let prefs = NotificationPreferences::default();
-    assert!(should_deliver_notification(&prefs, "TABLE_RESUMED", Some(1)));
-    assert!(should_deliver_notification(&prefs, "TABLE_BUYIN_REQUEST", None));
-    assert!(should_deliver_notification(&prefs, "TABLE_BUYIN_DECISION", None));
+    assert!(should_deliver_notification(
+        &prefs,
+        "TABLE_RESUMED",
+        Some(1)
+    ));
+    assert!(should_deliver_notification(
+        &prefs,
+        "TABLE_BUYIN_REQUEST",
+        None
+    ));
+    assert!(should_deliver_notification(
+        &prefs,
+        "TABLE_BUYIN_DECISION",
+        None
+    ));
 
     handle.shutdown();
 }
@@ -851,7 +873,10 @@ fn hand_replay_is_restricted_to_participants_and_does_not_leak_seeds() {
     // Participants can read the replay, and it never carries seed material.
     for jwt in [&jwt1, &jwt2] {
         let (st, body) = send_http_json(addr, "GET", &path, Some(jwt), None);
-        assert_eq!(st, 200, "participant must be able to read their hand: {body}");
+        assert_eq!(
+            st, 200,
+            "participant must be able to read their hand: {body}"
+        );
         let raw = body.to_string();
         for forbidden in ["\"server_seed\":", "\"final_seed\":", "\"client_secret\":"] {
             assert!(!raw.contains(forbidden), "`{forbidden}` leaked: {raw}");
@@ -861,7 +886,10 @@ fn hand_replay_is_restricted_to_participants_and_does_not_leak_seeds() {
     // A logged-in user who did not play the hand (standalone table, so no club access) gets a
     // plain 404, indistinguishable from a hand id that does not exist.
     let (st_out, _) = send_http_json(addr, "GET", &path, Some(&jwt3), None);
-    assert_eq!(st_out, 404, "non-participant must not read another table's hand");
+    assert_eq!(
+        st_out, 404,
+        "non-participant must not read another table's hand"
+    );
     let (st_missing, _) = send_http_json(
         addr,
         "GET",
@@ -968,8 +996,7 @@ fn shared_hand_html_landing_and_public_replay_endpoint() {
     let slug = share_json["slug"].as_str().unwrap().to_owned();
 
     // 1. GET /h/{slug} without Accept: text/html returns JSON
-    let (st_json, h_json) =
-        send_http_json(addr, "GET", &format!("/h/{slug}"), None, None);
+    let (st_json, h_json) = send_http_json(addr, "GET", &format!("/h/{slug}"), None, None);
     assert_eq!(st_json, 200);
     assert_eq!(h_json["hand_id"], hand_id);
     assert_eq!(h_json["small_blind"], 10);
@@ -1102,9 +1129,15 @@ fn pre_actions_owner_redaction_zero_leak_auto_clear_and_call_any_over_ws() {
     let hand_id = snap1.hand_id;
     let tok1 = snap1.turn_token;
     assert_eq!(snap1.acting_seat, Some(0));
-    let _ = ws2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
-    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
-    let _ = ws_spec.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    let _ = ws2.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id),
+    );
+    let _ = ws3.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id),
+    );
+    let _ = ws_spec.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id),
+    );
     for ws in [&mut ws1, &mut ws2, &mut ws3, &mut ws_spec] {
         let _ = ws.drain_frames(Duration::from_millis(40));
     }
@@ -1150,28 +1183,43 @@ fn pre_actions_owner_redaction_zero_leak_auto_clear_and_call_any_over_ws() {
         ServerPayload::Snapshot(s) => s,
         _ => unreachable!(),
     };
-    assert_eq!(p3_cleared_snap.viewer_pre_action, PreActionKind::PreActionNone);
+    assert_eq!(
+        p3_cleared_snap.viewer_pre_action,
+        PreActionKind::PreActionNone
+    );
     assert_eq!(p3_cleared_snap.viewer_pre_action_amount, 0);
     assert_eq!(p3_cleared_snap.acting_seat, Some(1));
     let p2_after_raise = match ws2
-        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60))
+        .recv_until(
+            |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60),
+        )
         .payload
         .unwrap()
     {
         ServerPayload::Snapshot(s) => s,
         _ => unreachable!(),
     };
-    assert_eq!(p2_after_raise.viewer_pre_action, PreActionKind::PreActionNone);
-    let _ = ws1.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60));
+    assert_eq!(
+        p2_after_raise.viewer_pre_action,
+        PreActionKind::PreActionNone
+    );
+    let _ = ws1.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60),
+    );
     let spec_after_raise = match ws_spec
-        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60))
+        .recv_until(
+            |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 60),
+        )
         .payload
         .unwrap()
     {
         ServerPayload::Snapshot(s) => s,
         _ => unreachable!(),
     };
-    assert_eq!(spec_after_raise.viewer_pre_action, PreActionKind::PreActionNone);
+    assert_eq!(
+        spec_after_raise.viewer_pre_action,
+        PreActionKind::PreActionNone
+    );
     for ws in [&mut ws1, &mut ws2, &mut ws3, &mut ws_spec] {
         let _ = ws.drain_frames(Duration::from_millis(40));
     }
@@ -1287,7 +1335,10 @@ fn pre_actions_owner_redaction_zero_leak_auto_clear_and_call_any_over_ws() {
                 )
         )
     });
-    assert!(matches!(p3_auto_call_delta.payload, Some(ServerPayload::Delta(_))));
+    assert!(matches!(
+        p3_auto_call_delta.payload,
+        Some(ServerPayload::Delta(_))
+    ));
     let p3_post_auto = match ws3
         .recv_until(|e| {
             matches!(
@@ -1462,8 +1513,12 @@ fn executed_pre_action_never_triggers_timeout_sitout_notice_even_with_sitout_nex
         _ => unreachable!(),
     };
     let hand_id = snap1.hand_id;
-    let _ = ws2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
-    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    let _ = ws2.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id),
+    );
+    let _ = ws3.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id),
+    );
     let _ = ws3.drain_frames(Duration::from_millis(40));
 
     // P3 queues PreActionFold AND then opts into Sit Out Next Hand mid-hand!
@@ -1638,8 +1693,12 @@ fn pre_action_short_stack_all_in_and_showdown_rejection_over_ws() {
         _ => unreachable!(),
     };
     let hand_id = snap1.hand_id;
-    let _ = ws2.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
-    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id));
+    let _ = ws2.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id),
+    );
+    let _ = ws3.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.hand_id == hand_id),
+    );
 
     // P1 raises to 80. P3 (BB) has street_bet=20, stack=30 (to_call=60 > 30).
     ws1.send_envelope(ClientPayload::Action(PlayerAction {
@@ -1656,7 +1715,9 @@ fn pre_action_short_stack_all_in_and_showdown_rejection_over_ws() {
         ServerPayload::Snapshot(s) => s,
         _ => unreachable!(),
     };
-    let _ = ws3.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 80));
+    let _ = ws3.recv_until(
+        |e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.current_bet == 80),
+    );
     let _ = ws1.drain_frames(Duration::from_millis(40));
     let _ = ws2.drain_frames(Duration::from_millis(40));
     let _ = ws3.drain_frames(Duration::from_millis(40));
@@ -1698,7 +1759,10 @@ fn pre_action_short_stack_all_in_and_showdown_rejection_over_ws() {
                 )
         )
     });
-    assert!(matches!(p3_allin_delta.payload, Some(ServerPayload::Delta(_))));
+    assert!(matches!(
+        p3_allin_delta.payload,
+        Some(ServerPayload::Delta(_))
+    ));
 
     // Hand reaches Showdown/BetweenHands (all-in runout). Wait for Showdown snapshot.
     let p1_showdown = match ws1
