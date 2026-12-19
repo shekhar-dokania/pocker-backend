@@ -34,13 +34,11 @@ RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
 RESEND_FROM = os.environ.get("RESEND_FROM", "AceKicker Digest <onboarding@resend.dev>").strip()
 
 
-def fetch_sentry_issues() -> tuple[list[dict], str | None]:
-    if not SENTRY_TOKEN:
-        return [], "SENTRY_AUTH_TOKEN not configured (skipped)"
-    query = urllib.parse.urlencode(
-        {"query": f"is:unresolved lastSeen:-{LOOKBACK_HOURS}h", "limit": "50"}
-    )
-    url = f"https://sentry.io/api/0/organizations/{SENTRY_ORG}/issues/?{query}"
+MAX_RCA_ISSUES = int(os.environ.get("DIGEST_MAX_RCA_ISSUES", "10"))
+SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+
+
+def _sentry_get_json(url: str, timeout: int = 15) -> object:
     req = urllib.request.Request(
         url,
         headers={
@@ -49,14 +47,96 @@ def fetch_sentry_issues() -> tuple[list[dict], str | None]:
             "User-Agent": "acekicker-daily-digest/1.0",
         },
     )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_sentry_issues() -> tuple[list[dict], str | None]:
+    if not SENTRY_TOKEN:
+        return [], "SENTRY_AUTH_TOKEN not configured (skipped)"
+    query = urllib.parse.urlencode(
+        {"query": f"is:unresolved lastSeen:-{LOOKBACK_HOURS}h", "limit": "50"}
+    )
+    url = f"https://sentry.io/api/0/organizations/{SENTRY_ORG}/issues/?{query}"
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8")), None
+        data = _sentry_get_json(url, timeout=20)
+        return (data if isinstance(data, list) else []), None
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:300]
         return [], f"Sentry HTTP {exc.code}: {body}"
     except Exception as exc:
         return [], f"Sentry fetch failed: {exc}"
+
+
+def _extract_event_context(event: dict, issue: dict) -> dict:
+    culprit = str(issue.get("culprit") or event.get("culprit") or "").strip()
+    message = str(event.get("message") or "").strip()
+    exception_summary = ""
+    frames_out: list[str] = []
+
+    for entry in event.get("entries") or []:
+        if entry.get("type") == "exception":
+            values = (entry.get("data") or {}).get("values") or []
+            if values:
+                exc = values[-1]
+                etype = str(exc.get("type") or "").strip()
+                eval_ = str(exc.get("value") or "").strip()
+                if etype or eval_:
+                    exception_summary = f"{etype}: {eval_}".strip(": ")
+                raw_frames = ((exc.get("stacktrace") or {}).get("frames") or [])
+                in_app = [f for f in raw_frames if f.get("inApp")]
+                chosen = (in_app or raw_frames)[-6:]
+                for f in reversed(chosen):
+                    fn = f.get("function") or "?"
+                    filename = f.get("filename") or f.get("absPath") or f.get("module") or "?"
+                    lineno = f.get("lineNo")
+                    loc = f"{filename}:{lineno}" if lineno else str(filename)
+                    frames_out.append(f"{fn} ({loc})")
+            break
+        if entry.get("type") == "message" and not message:
+            message = str((entry.get("data") or {}).get("formatted") or "").strip()
+
+    wanted_tags = {"environment", "release", "os", "device", "platform", "level"}
+    tags: dict[str, str] = {}
+    for tag in event.get("tags") or []:
+        k = str(tag.get("key") or "")
+        v = str(tag.get("value") or "")
+        if k in wanted_tags and v and k not in tags:
+            tags[k] = v
+    if "release" not in tags and event.get("release"):
+        rel = event.get("release")
+        if isinstance(rel, dict) and rel.get("version"):
+            tags["release"] = str(rel["version"])
+        elif isinstance(rel, str):
+            tags["release"] = rel
+
+    return {
+        "culprit": culprit,
+        "exception": exception_summary,
+        "message": message[:300],
+        "frames": frames_out,
+        "tags": tags,
+    }
+
+
+def enrich_sentry_issues_with_context(issues: list[dict]) -> dict[str, dict]:
+    if not SENTRY_TOKEN or not issues:
+        return {}
+    ordered = sorted(issues, key=lambda i: SEVERITY_ORDER.index(classify_sentry_level(i)))
+    contexts: dict[str, dict] = {}
+    for issue in ordered[:MAX_RCA_ISSUES]:
+        issue_id = str(issue.get("id") or "").strip()
+        short_id = str(issue.get("shortId") or issue_id)
+        if not issue_id:
+            continue
+        url = f"https://sentry.io/api/0/issues/{urllib.parse.quote(issue_id)}/events/latest/"
+        try:
+            event = _sentry_get_json(url, timeout=12)
+            if isinstance(event, dict):
+                contexts[short_id] = _extract_event_context(event, issue)
+        except Exception as exc:
+            contexts[short_id] = {"culprit": str(issue.get("culprit") or ""), "error": str(exc)[:160]}
+    return contexts
 
 
 def fetch_grievance_tickets() -> tuple[list[dict], str | None]:
@@ -103,7 +183,11 @@ def build_markdown(
     sentry_err: str | None,
     tickets: list[dict],
     db_err: str | None,
+    contexts: dict[str, dict] | None = None,
+    rca_by_issue: dict[str, dict] | None = None,
 ) -> str:
+    contexts = contexts or {}
+    rca_by_issue = rca_by_issue or {}
     now_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines: list[str] = [
         f"# AceKicker Daily Grievance & Sentry Digest ({now_str})",
@@ -143,21 +227,36 @@ def build_markdown(
             ]
     lines.append("")
 
-    lines.append("## Sentry Issues")
+    lines.append("## Sentry Issues & RCA")
     if sentry_err:
         lines.append(f"_{sentry_err}_")
     elif not issues:
         lines.append("No unresolved Sentry issues active in the last 24 hours.")
     else:
-        for issue in sorted(issues, key=lambda i: ["CRITICAL", "HIGH", "MEDIUM", "LOW"].index(classify_sentry_level(i))):
+        for issue in sorted(issues, key=lambda i: SEVERITY_ORDER.index(classify_sentry_level(i))):
             sev = classify_sentry_level(issue)
-            short_id = issue.get("shortId") or issue.get("id")
+            short_id = str(issue.get("shortId") or issue.get("id"))
             title = issue.get("title") or "(untitled)"
             count = issue.get("count", "?")
             permalink = issue.get("permalink") or ""
-            link = f"[{short_id}]({permalink})" if permalink else str(short_id)
+            link = f"[{short_id}]({permalink})" if permalink else short_id
             event_label = "1 event" if str(count) == "1" else f"{count} events"
             lines.append(f"- **[{sev}]** {link}: {title} ({event_label})")
+            ctx = contexts.get(short_id) or {}
+            if ctx.get("culprit"):
+                lines.append(f"  - Culprit: `{ctx['culprit']}`")
+            if ctx.get("exception"):
+                lines.append(f"  - Exception: `{ctx['exception']}`")
+            if ctx.get("tags"):
+                tag_str = ", ".join(f"{k}={v}" for k, v in ctx["tags"].items())
+                lines.append(f"  - Context: {tag_str}")
+            if ctx.get("frames"):
+                lines.append(f"  - Top frame: `{ctx['frames'][0]}`")
+            rca = rca_by_issue.get(short_id) or {}
+            if rca.get("rca"):
+                lines.append(f"  - **RCA:** {rca['rca']}")
+            if rca.get("fix"):
+                lines.append(f"  - **Suggested Fix:** {rca['fix']}")
     lines.append("")
     return "\n".join(lines)
 
@@ -208,13 +307,25 @@ def build_html(
     tickets: list[dict],
     db_err: str | None,
     ai_summary: str | None = None,
+    contexts: dict[str, dict] | None = None,
+    rca_by_issue: dict[str, dict] | None = None,
+    rca_note: str | None = None,
 ) -> str:
+    contexts = contexts or {}
+    rca_by_issue = rca_by_issue or {}
     now_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
     for issue in issues:
         counts[classify_sentry_level(issue)] += 1
 
     ai_block = _format_ai_summary_html(ai_summary) if ai_summary else ""
+    if not ai_block and rca_note:
+        ai_block = (
+            '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;'
+            'padding:10px 14px;margin:0 0 18px 0;font-size:12px;color:#475569;line-height:1.45;">'
+            f'{html.escape(rca_note)}'
+            "</div>"
+        )
 
     if db_err:
         tickets_html = f'<p style="margin:0;color:#6b7280;font-style:italic;font-size:14px;">{html.escape(db_err)}</p>'
@@ -250,8 +361,8 @@ def build_html(
     elif not issues:
         sentry_html = '<p style="margin:0;color:#6b7280;font-size:14px;">No unresolved Sentry issues active in the last 24 hours.</p>'
     else:
-        rows = []
-        ordered = sorted(issues, key=lambda i: ["CRITICAL", "HIGH", "MEDIUM", "LOW"].index(classify_sentry_level(i)))
+        cards = []
+        ordered = sorted(issues, key=lambda i: SEVERITY_ORDER.index(classify_sentry_level(i)))
         for issue in ordered:
             sev = classify_sentry_level(issue)
             short_id = str(issue.get("shortId") or issue.get("id") or "")
@@ -261,22 +372,75 @@ def build_html(
             permalink = issue.get("permalink") or ""
             id_html = (
                 f'<a href="{html.escape(permalink, quote=True)}" '
-                f'style="color:#2563eb;font-weight:600;text-decoration:none;">{html.escape(short_id)}</a>'
+                f'style="color:#2563eb;font-weight:700;text-decoration:none;">{html.escape(short_id)}</a>'
                 if permalink
                 else f"<strong>{html.escape(short_id)}</strong>"
             )
-            rows.append(
+            ctx = contexts.get(short_id) or {}
+            rca = rca_by_issue.get(short_id) or {}
+
+            meta_bits = []
+            if ctx.get("culprit"):
+                meta_bits.append(f'<span><strong>Culprit:</strong> <code>{html.escape(ctx["culprit"])}</code></span>')
+            tags = ctx.get("tags") or {}
+            if tags:
+                tag_chips = " ".join(
+                    f'<span style="display:inline-block;padding:1px 6px;border-radius:4px;background:#f1f5f9;color:#475569;font-size:11px;">{html.escape(k)}={html.escape(v)}</span>'
+                    for k, v in tags.items()
+                )
+                meta_bits.append(tag_chips)
+
+            ctx_html = ""
+            if meta_bits or ctx.get("exception") or ctx.get("frames"):
+                parts = []
+                if meta_bits:
+                    parts.append(f'<div style="font-size:12px;color:#475569;margin-top:6px;line-height:1.6;">{" &nbsp; ".join(meta_bits)}</div>')
+                if ctx.get("exception"):
+                    parts.append(
+                        f'<div style="margin-top:6px;font-size:12px;color:#7f1d1d;background:#fef2f2;padding:6px 8px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-word;">'
+                        f'{html.escape(ctx["exception"][:260])}</div>'
+                    )
+                if ctx.get("frames"):
+                    frame_lines = "<br/>".join(html.escape(f) for f in ctx["frames"][:3])
+                    parts.append(
+                        f'<div style="margin-top:6px;font-size:11px;color:#334155;background:#f8fafc;border:1px solid #e2e8f0;padding:6px 8px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;line-height:1.5;word-break:break-word;">'
+                        f'{frame_lines}</div>'
+                    )
+                ctx_html = "".join(parts)
+
+            rca_html = ""
+            if rca.get("rca") or rca.get("fix"):
+                rca_rows = []
+                if rca.get("rca"):
+                    rca_rows.append(
+                        f'<div style="font-size:12.5px;color:#1e293b;line-height:1.45;">'
+                        f'<strong style="color:#4338ca;">Likely RCA:</strong> {html.escape(str(rca["rca"]))}</div>'
+                    )
+                if rca.get("fix"):
+                    rca_rows.append(
+                        f'<div style="font-size:12.5px;color:#14532d;line-height:1.45;margin-top:4px;">'
+                        f'<strong style="color:#15803d;">Suggested Fix:</strong> {html.escape(str(rca["fix"]))}</div>'
+                    )
+                rca_html = (
+                    '<div style="margin-top:8px;padding:8px 10px;background:#eef2ff;border-left:3px solid #6366f1;border-radius:4px;">'
+                    + "".join(rca_rows)
+                    + "</div>"
+                )
+
+            cards.append(
+                '<div style="border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;margin:0 0 10px 0;background:#ffffff;">'
+                '<table role="presentation" width="100%" cellpadding="0" cellspacing="0">'
                 '<tr>'
-                f'<td style="padding:10px 8px 10px 0;vertical-align:top;white-space:nowrap;border-bottom:1px solid #f3f4f6;">{_sev_badge(sev)}</td>'
-                f'<td style="padding:10px 8px;vertical-align:top;border-bottom:1px solid #f3f4f6;font-size:13px;color:#111827;line-height:1.45;">'
-                f'{id_html} &mdash; {html.escape(title)}</td>'
-                f'<td style="padding:10px 0 10px 8px;vertical-align:top;white-space:nowrap;text-align:right;border-bottom:1px solid #f3f4f6;font-size:12px;color:#6b7280;">{html.escape(event_label)}</td>'
+                f'<td style="vertical-align:top;">{_sev_badge(sev)} &nbsp;{id_html}</td>'
+                f'<td style="vertical-align:top;text-align:right;font-size:12px;color:#6b7280;white-space:nowrap;">{html.escape(event_label)}</td>'
                 '</tr>'
+                '</table>'
+                f'<div style="font-size:13.5px;font-weight:600;color:#111827;margin-top:6px;line-height:1.4;">{html.escape(title)}</div>'
+                f'{ctx_html}'
+                f'{rca_html}'
+                '</div>'
             )
-        sentry_html = (
-            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-            f'style="border-collapse:collapse;">{"".join(rows)}</table>'
-        )
+        sentry_html = "".join(cards)
 
     sev_pills = " &nbsp; ".join(
         f'{_sev_badge(level)} <span style="font-size:13px;font-weight:600;color:#111827;">{counts[level]}</span>'
@@ -325,29 +489,81 @@ def build_html(
 </html>"""
 
 
-def maybe_summarize_with_gemini(markdown: str) -> str | None:
+def maybe_generate_rca_with_gemini(
+    issues: list[dict],
+    tickets: list[dict],
+    contexts: dict[str, dict],
+) -> tuple[str | None, dict[str, dict], str | None]:
     if not GEMINI_API_KEY:
-        return None
+        return (
+            None,
+            {},
+            "Stacktrace and event context are shown below. Add the GEMINI_API_KEY repository secret to enable automated AI root-cause analysis (RCA) and suggested fixes.",
+        )
+    if not issues and not tickets:
+        return None, {}, None
+
+    ordered = sorted(issues, key=lambda i: SEVERITY_ORDER.index(classify_sentry_level(i)))
+    issue_payload = []
+    for issue in ordered[:MAX_RCA_ISSUES]:
+        short_id = str(issue.get("shortId") or issue.get("id") or "")
+        ctx = contexts.get(short_id) or {}
+        issue_payload.append(
+            {
+                "id": short_id,
+                "severity": classify_sentry_level(issue),
+                "title": issue.get("title") or "(untitled)",
+                "events": issue.get("count", "?"),
+                "culprit": ctx.get("culprit", ""),
+                "exception": ctx.get("exception", ""),
+                "message": ctx.get("message", ""),
+                "top_frames": (ctx.get("frames") or [])[:5],
+                "tags": ctx.get("tags") or {},
+            }
+        )
+
+    ticket_payload = [
+        {
+            "ticket_id": t.get("ticket_id"),
+            "category": t.get("category"),
+            "subject": t.get("subject"),
+            "description": (t.get("description") or "")[:300],
+        }
+        for t in tickets[:20]
+    ]
+
+    prompt = (
+        "You are an SRE/engineering lead triaging daily issues for AceKicker (Rust poker backend, Swift iOS, Kotlin Android).\n"
+        "Analyze the Sentry issues and grievance tickets below and return STRICT JSON matching this schema:\n"
+        '{"summary_bullets": ["..."], "issues": {"<ISSUE_ID>": {"rca": "1-2 concise sentences explaining the most likely root cause based strictly on the provided title, exception, frames, and tags", "fix": "1-2 concise, concrete engineering next steps or fixes"}}}\n'
+        "Rules: Do not invent file paths or facts not supported by the data. Keep each bullet/field crisp and actionable. Max 4 summary_bullets.\n\n"
+        f"SENTRY_ISSUES:\n{json.dumps(issue_payload, ensure_ascii=False)}\n\n"
+        f"GRIEVANCE_TICKETS:\n{json.dumps(ticket_payload, ensure_ascii=False)}"
+    )
+
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"gemini-2.5-flash:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
     )
-    prompt = (
-        "Write a concise 3-5 bullet executive triage summary highlighting the most urgent "
-        "issues and recommended next steps from this digest. Do not invent facts.\n\n"
-        + markdown
-    )
-    payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
+    payload = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+        }
+    ).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=35) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        summary = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        if summary:
-            return summary
+        raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        parsed = json.loads(raw_text)
+        bullets = [str(b).strip() for b in (parsed.get("summary_bullets") or []) if str(b).strip()]
+        summary_md = "\n".join(f"- {b}" for b in bullets) if bullets else None
+        rca_map = parsed.get("issues") if isinstance(parsed.get("issues"), dict) else {}
+        return summary_md, rca_map, None
     except Exception as exc:
-        print(f"Gemini summary skipped: {exc}", file=sys.stderr)
-    return None
+        print(f"Gemini RCA skipped: {exc}", file=sys.stderr)
+        return None, {}, f"AI RCA skipped ({exc})."
 
 
 def send_email(subject: str, body_md: str, body_html: str) -> str:
@@ -394,11 +610,28 @@ def send_email(subject: str, body_md: str, body_html: str) -> str:
 
 def main() -> int:
     issues, sentry_err = fetch_sentry_issues()
+    contexts = enrich_sentry_issues_with_context(issues)
     tickets, db_err = fetch_grievance_tickets()
-    digest_md = build_markdown(issues, sentry_err, tickets, db_err)
-    ai_summary = maybe_summarize_with_gemini(digest_md)
+    ai_summary, rca_by_issue, rca_note = maybe_generate_rca_with_gemini(issues, tickets, contexts)
+    digest_md = build_markdown(
+        issues,
+        sentry_err,
+        tickets,
+        db_err,
+        contexts=contexts,
+        rca_by_issue=rca_by_issue,
+    )
     full_md = f"## AI Triage Summary\n{ai_summary}\n\n---\n\n{digest_md}" if ai_summary else digest_md
-    digest_html = build_html(issues, sentry_err, tickets, db_err, ai_summary=ai_summary)
+    digest_html = build_html(
+        issues,
+        sentry_err,
+        tickets,
+        db_err,
+        ai_summary=ai_summary,
+        contexts=contexts,
+        rca_by_issue=rca_by_issue,
+        rca_note=rca_note,
+    )
 
     step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if step_summary:
