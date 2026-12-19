@@ -197,6 +197,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "pm_product_views",
                     include_str!("../../../migrations/0021_pm_product_views.sql"),
                 ),
+                (
+                    22,
+                    "propagate_display_name_trigger",
+                    include_str!("../../../migrations/0022_propagate_display_name_trigger.sql"),
+                ),
             ];
             Ok(files
                 .iter()
