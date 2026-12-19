@@ -399,11 +399,11 @@ impl JwksOidcVerifier {
                     return false;
                 }
             }
-            match (token_alg, &k.key) {
-                ("RS256" | "RS384" | "RS512", CachedSocialJwkKey::Rsa { .. }) => true,
-                ("ES256", CachedSocialJwkKey::EcP256 { .. }) => true,
-                _ => false,
-            }
+            matches!(
+                (token_alg, &k.key),
+                ("RS256" | "RS384" | "RS512", CachedSocialJwkKey::Rsa { .. })
+                    | ("ES256", CachedSocialJwkKey::EcP256 { .. })
+            )
         };
 
         match kid {

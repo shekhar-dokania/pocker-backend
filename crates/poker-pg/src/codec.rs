@@ -92,9 +92,9 @@ impl From<&TableConfig> for TableConfigDto {
 
 impl From<TableConfigDto> for TableConfig {
     fn from(d: TableConfigDto) -> Self {
-        let timebank_max_chips =
-            d.timebank_max_chips
-                .unwrap_or_else(|| if d.timebank_initial_ms > 0 { 3 } else { 0 });
+        let timebank_max_chips = d
+            .timebank_max_chips
+            .unwrap_or(if d.timebank_initial_ms > 0 { 3 } else { 0 });
         Self {
             variant: if d.variant.eq_ignore_ascii_case("plo4") {
                 Variant::Plo4

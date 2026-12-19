@@ -242,6 +242,7 @@ impl WsClient {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn setup_env() -> (
     Arc<InMemoryAuthService<MockSmsProvider, MockOidcVerifier>>,
     Arc<MockSmsProvider>,
@@ -1435,7 +1436,7 @@ fn pre_actions_owner_redaction_zero_leak_auto_clear_and_call_any_over_ws() {
                 )
         )
     });
-    assert_eq!(p2_uid.0 != p3_uid.0, true);
+    assert!(p2_uid.0 != p3_uid.0);
 
     handle.shutdown();
 }

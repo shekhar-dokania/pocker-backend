@@ -3999,13 +3999,9 @@ impl LaunchTableConfigFields {
     fn into_table_config(self) -> (TableConfig, Option<String>) {
         let _unused: Option<BombPotRule> = None;
         let _unused2: Option<StraddleKind> = None;
-        let timebank_max_chips = self.timebank_max_chips.unwrap_or_else(|| {
-            if self.timebank_initial_ms > 0 {
-                3
-            } else {
-                0
-            }
-        });
+        let timebank_max_chips = self
+            .timebank_max_chips
+            .unwrap_or(if self.timebank_initial_ms > 0 { 3 } else { 0 });
         let cfg = TableConfig {
             variant: match self.variant.as_deref() {
                 Some(v) if v.eq_ignore_ascii_case("plo4") => Variant::Plo4,
@@ -4248,7 +4244,7 @@ async fn submit_diagnostic_report_handler(
                 .iter()
                 .map(|ev| serde_json::Value::String(ev.clone()))
                 .collect();
-            scope.set_extra("recent_events", serde_json::Value::Array(timeline).into());
+            scope.set_extra("recent_events", serde_json::Value::Array(timeline));
         },
         || {
             sentry::capture_message(

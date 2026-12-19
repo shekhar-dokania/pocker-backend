@@ -943,7 +943,7 @@ impl ServerHandle {
             .values()
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.terminated_at_ms.cmp(&a.terminated_at_ms));
+        out.sort_by_key(|r| std::cmp::Reverse(r.terminated_at_ms));
         out
     }
 

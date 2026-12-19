@@ -200,7 +200,7 @@ mod tests {
         // Verify RFC 8439 Section 2.4.2 keystream bytes (counter=1 & counter=2).
         let mut s242 = ChaCha20Rng::from_seed_and_nonce(key, 1, nonce);
         let mut bytes = [0u8; 128];
-        for chunk in bytes.chunks_exact_mut(4) {
+        for chunk in bytes.as_chunks_mut::<4>().0 {
             chunk.copy_from_slice(&s242.next_u32().to_le_bytes());
         }
         assert_eq!(
@@ -221,7 +221,7 @@ mod tests {
         // Verify RFC 8439 ChaCha20 with zero key, counter=0, zero nonce via from_seed([0; 32]).
         let mut zero_rng = ChaCha20Rng::from_seed([0u8; 32]);
         let mut zero_block = [0u8; 64];
-        for chunk in zero_block.chunks_exact_mut(4) {
+        for chunk in zero_block.as_chunks_mut::<4>().0 {
             chunk.copy_from_slice(&zero_rng.next_u32().to_le_bytes());
         }
         assert_eq!(

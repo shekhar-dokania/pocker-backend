@@ -865,7 +865,22 @@ fn spawn_actor_loop(
                         }
                         Some(ActorInput::Shutdown) => {
                             alive_clone.store(false, Ordering::SeqCst);
+                            let cur_ms = now_ms();
+                            let close_notice = ServerEnvelope::new(
+                                actor.server_seq,
+                                cur_ms,
+                                ServerPayload::Notice(SessionNotice {
+                                    notice: Some(SessionNoticeKind::TablePaused(
+                                        TablePausedNotice {
+                                            reason: "Table has been terminated by floor."
+                                                .to_owned(),
+                                            zero_balance: false,
+                                        },
+                                    )),
+                                }),
+                            );
                             for c in actor.clients.values() {
+                                c.outbound.push_envelope(&close_notice);
                                 c.outbound.close();
                             }
                             break;
@@ -1271,8 +1286,7 @@ impl TableActor {
         if self.wal.state().hand.is_some()
             && !self.wal.state().paused
             && downtime_ms >= RECOVERY_AUTO_PAUSE_DOWNTIME_MS
-        {
-            if self
+            && self
                 .wal
                 .apply_command(
                     EngineCommand::PauseTable {
@@ -1284,32 +1298,31 @@ impl TableActor {
                 )
                 .await
                 .is_ok()
-            {
-                self.recovery_auto_paused = true;
-                if let Some(hook) = &self.ports.on_notify {
-                    let mut recipients: Vec<u64> = self
-                        .wal
-                        .state()
-                        .seats
-                        .iter()
-                        .flatten()
-                        .map(|s| s.player_id.0)
-                        .collect();
-                    recipients.push(self.metadata.owner_id.0);
-                    recipients.push(self.metadata.launched_by.0);
-                    recipients.sort_unstable();
-                    recipients.dedup();
-                    hook(TableNotificationEvent {
-                        recipient_user_ids: recipients,
-                        kind: "TABLE_RECOVERED".to_owned(),
-                        club_id: self.metadata.club_id.map(|c| c.0),
-                        table_id: Some(self.metadata.table_id.0),
-                        title: format!("{} is back online", self.metadata.table_name),
-                        body: "Table paused after server recovery. Tap to return to your seat."
-                            .to_owned(),
-                        exclude_user_id: None,
-                    });
-                }
+        {
+            self.recovery_auto_paused = true;
+            if let Some(hook) = &self.ports.on_notify {
+                let mut recipients: Vec<u64> = self
+                    .wal
+                    .state()
+                    .seats
+                    .iter()
+                    .flatten()
+                    .map(|s| s.player_id.0)
+                    .collect();
+                recipients.push(self.metadata.owner_id.0);
+                recipients.push(self.metadata.launched_by.0);
+                recipients.sort_unstable();
+                recipients.dedup();
+                hook(TableNotificationEvent {
+                    recipient_user_ids: recipients,
+                    kind: "TABLE_RECOVERED".to_owned(),
+                    club_id: self.metadata.club_id.map(|c| c.0),
+                    table_id: Some(self.metadata.table_id.0),
+                    title: format!("{} is back online", self.metadata.table_name),
+                    body: "Table paused after server recovery. Tap to return to your seat."
+                        .to_owned(),
+                    exclude_user_id: None,
+                });
             }
         }
 

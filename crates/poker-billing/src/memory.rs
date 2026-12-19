@@ -622,11 +622,10 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 
     let mut state = H_INIT;
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
+    let (chunks, rem) = data.as_chunks::<64>();
+    for chunk in chunks {
         compress(&mut state, chunk);
     }
-    let rem = chunks.remainder();
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;

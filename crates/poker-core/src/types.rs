@@ -551,6 +551,7 @@ pub struct ShowdownEvalDetail {
 
 /// Events emitted by `apply` describing every deterministic state transition.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum EngineEvent {
     /// Player took a seat.
     PlayerSeated {

@@ -60,7 +60,7 @@ pub fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
     }
     let bytes = trimmed.as_bytes();
     let mut out = [0u8; 32];
-    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         out[idx] = (hi << 4) | lo;
@@ -87,7 +87,7 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
 pub fn derive_fairness_salt(rng_seed: [u8; 32]) -> String {
     let mut rng = ChaCha20Rng::from_seed_and_nonce(rng_seed, 0, *b"CP_FAIR_SALT");
     let mut salt = [0u8; 32];
-    for chunk in salt.chunks_exact_mut(4) {
+    for chunk in salt.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&rng.next_u32().to_le_bytes());
     }
     hex_encode(&salt)

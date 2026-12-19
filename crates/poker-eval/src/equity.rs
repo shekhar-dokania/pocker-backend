@@ -104,8 +104,8 @@ pub fn compute_all_in_equity_bps(
         (EquityVariant::Nlh, 2) => {
             for i in 0..rem_len {
                 full_board[3] = rem[i];
-                for j in (i + 1)..rem_len {
-                    full_board[4] = rem[j];
+                for &card4 in &rem[(i + 1)..rem_len] {
+                    full_board[4] = card4;
                     score_complete_board(variant, hands, &full_board, &mut shares_scaled)?;
                     total_runs += 1;
                 }
@@ -118,7 +118,7 @@ pub fn compute_all_in_equity_bps(
             };
             let mut seed_bytes = [0u8; 32];
             let mix0 = seed ^ (board.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            for (idx, chunk) in seed_bytes.chunks_exact_mut(8).enumerate() {
+            for (idx, chunk) in seed_bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let v = mix0.rotate_left((idx as u32) * 13)
                     ^ ((idx as u64).wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
                 chunk.copy_from_slice(&v.to_le_bytes());

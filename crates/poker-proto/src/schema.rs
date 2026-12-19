@@ -426,6 +426,7 @@ impl ServerEnvelope {
 
 /// `oneof payload` variants inside [`ServerEnvelope`].
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerPayload {
     /// Full redacted table snapshot (field 3).
     Snapshot(TableSnapshot),

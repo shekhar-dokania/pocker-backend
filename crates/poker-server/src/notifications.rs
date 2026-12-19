@@ -22,6 +22,7 @@ pub trait NotificationStore: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<NotificationRecord, String>> + Send + 'a>>;
 
     /// Fetch most recent notifications and unread count for `user_id`.
+    #[allow(clippy::type_complexity)]
     fn list_notifications<'a>(
         &'a self,
         user_id: u64,
