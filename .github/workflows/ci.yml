@@ -85,7 +85,11 @@ jobs:
         run: flyctl config validate --config fly.toml
 
       - name: Deploy to Fly.io (bom) with edge TLS termination
-        if: ${{ secrets.FLY_API_TOKEN != '' }}
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-        run: flyctl deploy --remote-only --strategy rolling --wait-timeout 180
+        run: |
+          if [ -z "${FLY_API_TOKEN:-}" ]; then
+            echo "Skipping Fly deploy (FLY_API_TOKEN not configured)."
+            exit 0
+          fi
+          flyctl deploy --remote-only --strategy rolling --wait-timeout 180
