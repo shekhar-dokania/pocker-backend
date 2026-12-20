@@ -202,6 +202,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "propagate_display_name_trigger",
                     include_str!("../../../migrations/0022_propagate_display_name_trigger.sql"),
                 ),
+                (
+                    23,
+                    "cto_tech_views",
+                    include_str!("../../../migrations/0023_cto_tech_views.sql"),
+                ),
             ];
             Ok(files
                 .iter()

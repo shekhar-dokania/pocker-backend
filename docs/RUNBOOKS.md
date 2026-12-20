@@ -44,14 +44,21 @@ Notes:
 
 ---
 
-## 3. Grafana Cloud CEO Scorecard
+## 3. Grafana Cloud CEO & CTO Dashboards
 
-- **URL:** `https://pinkpiano1301.grafana.net/d/acekicker-ceo-scorecard/ace-kicker-e28094-ceo-scorecard`
-- **Canonical JSON:** `infra/grafana/dashboards/ceo_metrics.json` (supersedes older files in `ops/`).
+- **CEO Scorecard:** `https://pinkpiano1301.grafana.net/d/acekicker-ceo-scorecard/ace-kicker-e28094-ceo-scorecard` (`infra/grafana/dashboards/ceo_metrics.json`)
+- **CTO Tech Metrics:** `https://pinkpiano1301.grafana.net/d/acekicker-cto-metrics/ace-kicker-e28094-cto-tech-metrics` (`infra/grafana/dashboards/cto_metrics.json`)
 - **Important gotchas:**
-  1. Keep auto-refresh set to **`Off`** so Grafana does not prevent Neon's serverless compute from scaling to zero.
-  2. When importing JSON manually, ensure datasource plugin type is `grafana-postgresql-datasource` (not `postgres`).
+  1. Keep auto-refresh set to **`Off`** so Grafana does not prevent Neon's serverless compute from scaling to zero (manually toggle `30s` during live playtests/incidents).
+  2. When importing JSON manually, ensure Postgres plugin type is `grafana-postgresql-datasource` (not `postgres`).
   3. On narrower laptop screens, collapse Grafana's left sidebar (`≡`) so tables show all columns cleanly.
+  4. Verify `v_cto_*` grants in Neon after running migration `0023`:
+     ```sql
+     SET ROLE grafana_ro;
+     SELECT * FROM v_cto_db_overview;
+     SELECT * FROM v_cto_table_storage LIMIT 5;
+     RESET ROLE;
+     ```
 
 ---
 

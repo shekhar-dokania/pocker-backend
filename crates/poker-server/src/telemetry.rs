@@ -2,7 +2,7 @@
 
 use std::sync::{Once, OnceLock};
 
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use sentry_tracing::EventFilter;
 use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt;
@@ -52,12 +52,19 @@ pub fn init_tracing(json: bool) {
     });
 }
 
+const MS_BUCKETS: &[f64] = &[
+    1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
+];
+
 /// Install (once per process) and return a clone of the Prometheus scrape handle.
 #[must_use]
 pub fn init_prometheus() -> PrometheusHandle {
     PROMETHEUS_HANDLE
         .get_or_init(|| {
-            PrometheusBuilder::new()
+            let builder = PrometheusBuilder::new()
+                .set_buckets_for_metric(Matcher::Suffix("_ms".to_string()), MS_BUCKETS)
+                .unwrap_or_else(|_| PrometheusBuilder::new());
+            builder
                 .install_recorder()
                 .unwrap_or_else(|_| PrometheusBuilder::new().build_recorder().handle())
         })
@@ -113,4 +120,48 @@ pub fn dec_ws_connections() {
 /// Increment `poker_ws_drops_total{reason=...}` counter.
 pub fn inc_ws_drop(reason: &str) {
     metrics::counter!("poker_ws_drops_total", "reason" => reason.to_owned()).increment(1);
+}
+
+/// Record an HTTP request counter and duration histogram using a bounded route template.
+pub fn record_http_request(method: &str, route: &str, status: u16, duration_ms: f64) {
+    let status_class = match status {
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    };
+    metrics::counter!(
+        "poker_http_requests_total",
+        "method" => method.to_owned(),
+        "route" => route.to_owned(),
+        "status_class" => status_class
+    )
+    .increment(1);
+    metrics::histogram!(
+        "poker_http_request_duration_ms",
+        "method" => method.to_owned(),
+        "route" => route.to_owned()
+    )
+    .record(duration_ms);
+}
+
+/// Increment `poker_rate_limit_rejected_total{limiter=...}` counter (`"ip"` or `"redeem"`).
+pub fn inc_rate_limit_rejected(limiter: &'static str) {
+    metrics::counter!("poker_rate_limit_rejected_total", "limiter" => limiter).increment(1);
+}
+
+/// Increment `poker_ws_upgrade_errors_total{reason=...}` counter.
+pub fn inc_ws_upgrade_error(reason: &'static str) {
+    metrics::counter!("poker_ws_upgrade_errors_total", "reason" => reason).increment(1);
+}
+
+/// Update PostgreSQL connection pool gauges from in-memory pool atomics (zero DB queries).
+pub fn record_pg_pool_stats(total: u32, idle: usize, max_connections: u32) {
+    let idle_u32 = idle as u32;
+    let active = total.saturating_sub(idle_u32);
+    metrics::gauge!("poker_pg_pool_connections_total").set(total as f64);
+    metrics::gauge!("poker_pg_pool_connections_idle").set(idle_u32 as f64);
+    metrics::gauge!("poker_pg_pool_connections_active").set(active as f64);
+    metrics::gauge!("poker_pg_pool_max_connections").set(max_connections as f64);
 }

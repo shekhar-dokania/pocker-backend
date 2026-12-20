@@ -1,8 +1,10 @@
-# Ace Kicker — CEO Metrics Dashboard (Grafana + Neon Postgres)
+# Ace Kicker — CEO & CTO Dashboards (Grafana Cloud + Neon + Fly + Sentry)
 
-Zero-backend-change, read-only executive dashboard backed directly by our existing `v_pm_*` views ([0019_pm_analytics_views.sql](../../migrations/0019_pm_analytics_views.sql) and [0021_pm_product_views.sql](../../migrations/0021_pm_product_views.sql)).
+Zero-PII, read-only executive and engineering dashboards backed by our `v_pm_*` / `v_cto_*` views ([0019_pm_analytics_views.sql](../../migrations/0019_pm_analytics_views.sql), [0021_pm_product_views.sql](../../migrations/0021_pm_product_views.sql), [0023_cto_tech_views.sql](../../migrations/0023_cto_tech_views.sql)), Fly.io Managed Prometheus, and Sentry.
 
-> **Canonical dashboard:** `infra/grafana/dashboards/ceo_metrics.json` is the single maintained CEO dashboard (superseding earlier drafts under `ops/`).
+> **Canonical dashboards:**
+> - `infra/grafana/dashboards/ceo_metrics.json` — **Ace Kicker — CEO Scorecard**
+> - `infra/grafana/dashboards/cto_metrics.json` — **Ace Kicker — CTO Tech Metrics**
 
 ## 1. Create the Read-Only Neon Role (One-Time)
 
@@ -12,7 +14,7 @@ Zero-backend-change, read-only executive dashboard backed directly by our existi
 4. Note your Neon connection details (**host**, **database**, **user** `grafana_ro`, **password**, **SSL mode** `require`).
    - Prefer the **pooled** or direct Neon endpoint (`ep-...neon.tech:5432`, SSL `require`).
 
-> **Security:** `grafana_ro` only has `SELECT` on the 9 `v_pm_*` views. It cannot write data or read raw PII tables (`users`, `auth_bindings`, `refresh_tokens`, `hand_records`).
+> **Security:** `grafana_ro` only has `SELECT` on the `v_pm_*` and `v_cto_*` views. It cannot write data or read raw PII tables (`users`, `auth_bindings`, `refresh_tokens`, `hand_records`).
 
 ## 2. Option A — Grafana Cloud Free Tier (Recommended)
 
@@ -45,3 +47,19 @@ Open <http://localhost:3000>, add the Neon PostgreSQL datasource (`grafana_ro`, 
 3. **Engagement & Variants** — Daily hands by variant (`NLH` / `PLO4` / `ROE`), daily active players & avg players/hand, feature adoption (Showdowns, RIT, Double Board, Rabbit Hunt)
 4. **Credit Economy & Monetization** — Credits minted vs burned, active spenders, economy by reason, IAP purchased vs revoked
 5. **Club Liquidity & Trust/Safety** — Top clubs table & grievance ticket resolution health
+
+## What's Inside `cto_metrics.json`
+
+1. **System Health Snapshot** — Active Tables, Live WS Conns, HTTP 5xx Rate (5m), API p95 Latency, Fly RAM Used %, PG Pool Active, DB Size (MB), Stale Tables >24h
+2. **HTTP API & Edge Traffic** — Request rate by status class, API latency p50/p95/p99, Fly Edge HTTP responses, rate-limit `429`/min, PG pool connections
+3. **Real-Time Engine & WebSockets** — Live WS connections & tables, action / WAL / reconnect p95 latency, WS drops / upgrade errors / billing tick failures
+4. **Fly.io Compute & Network (`sin`)** — VM CPU %, RAM & Swap vs limits, Network RX/TX KB/s
+5. **Neon Postgres & Persistence Health** — Integrity & capacity snapshot, table storage/bloat/autovacuum health, daily hand JSON volume, live tables audit, auth & push tokens
+6. **Errors & Crashes (Sentry)** — Unresolved issues across `poker-server`, `poker-ios`, and `poker-android` in org `ace-kicker`
+
+### Additional Datasources for `cto_metrics.json`
+- **Fly.io Prometheus (`prometheus`):**
+  - URL: `https://api.fly.io/prometheus/personal`
+  - Custom HTTP Header: `Authorization` = output of `fly tokens create readonly personal --name "grafana-cloud-cto-ro"` (keep the `FlyV1 ` prefix).
+- **Sentry (`grafana-sentry-datasource`):**
+  - URL: `https://us.sentry.io`, Organization: `ace-kicker`, read-only Auth Token (`org:read`, `project:read`, `event:read`).

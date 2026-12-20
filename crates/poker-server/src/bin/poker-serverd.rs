@@ -23,8 +23,9 @@ use poker_pg::{
 };
 use poker_server::{
     init_prometheus, init_tracing, now_ms, InMemoryNotificationStore, NotificationHub,
-    NotificationStore, PgNotificationStore, PokerServer, ProductionExtras, ReadinessProbe,
-    RegionDirectory, ServerConfig, ServerServices, TableNotificationEvent, TableNotificationHook,
+    NotificationStore, PgNotificationStore, PgPoolStatsProbe, PokerServer, ProductionExtras,
+    ReadinessProbe, RegionDirectory, ServerConfig, ServerServices, TableNotificationEvent,
+    TableNotificationHook,
 };
 use poker_wal::{InMemoryWalStore, KeyId, WalStore};
 
@@ -335,9 +336,19 @@ async fn build_production_services(
             }
         }
 
+        let readiness_pool = pool.clone();
         let readiness: ReadinessProbe = Arc::new(move || {
-            let p = pool.clone();
+            let p = readiness_pool.clone();
             Box::pin(async move { p.acquire().await.is_ok() })
+        });
+        let pool_for_metrics = pool.clone();
+        let max_pg_conns = pg_cfg.max_connections;
+        let pg_pool_stats: PgPoolStatsProbe = Arc::new(move || {
+            (
+                pool_for_metrics.size(),
+                pool_for_metrics.num_idle(),
+                max_pg_conns,
+            )
         });
 
         let extras = ProductionExtras {
@@ -347,6 +358,7 @@ async fn build_production_services(
             pg_tables: Some(pg_tables),
             pg_ledger: Some(pg_ledger),
             readiness_probe: Some(readiness),
+            pg_pool_stats: Some(pg_pool_stats),
             redis_leases,
             receipt_verifier: Some(verifier),
             social_verifier: Some(social_verifier),

@@ -211,6 +211,7 @@ fn production_http_gateway_health_metrics_age_gate_and_rate_limit() {
             let v = ready_clone.load(Ordering::SeqCst);
             Box::pin(async move { v })
         })),
+        pg_pool_stats: None,
         redis_leases: None,
         receipt_verifier: None,
         social_verifier: None,

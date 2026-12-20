@@ -5015,7 +5015,10 @@ impl TableActor {
             .billing
             .charge_tick(req)
             .await
-            .map_err(|e| format!("billing charge_tick error: {e:?}"))?;
+            .map_err(|e| {
+                crate::telemetry::inc_billing_tick_failure();
+                format!("billing charge_tick error: {e:?}")
+            })?;
 
         match &outcome {
             TickOutcome::Charged {

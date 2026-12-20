@@ -68,6 +68,9 @@ use crate::ws::{BoundedWsOutbound, OutboundItem, WsOpcode};
 /// Async readiness probe callback checked on `GET /readyz`.
 pub type ReadinessProbe = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
+/// Synchronous Postgres pool metrics probe returning `(total_conns, idle_conns, max_conns)`.
+pub type PgPoolStatsProbe = Arc<dyn Fn() -> (u32, usize, u32) + Send + Sync>;
+
 /// Optional production adapters injected into [`PokerServer::start_production`](crate::PokerServer::start_production).
 #[derive(Clone, Default)]
 pub struct ProductionExtras {
@@ -83,6 +86,8 @@ pub struct ProductionExtras {
     pub pg_ledger: Option<Arc<PgLedgerRepo>>,
     /// External readiness probe (e.g. `SELECT 1` on PostgreSQL / NATS / Redis).
     pub readiness_probe: Option<ReadinessProbe>,
+    /// In-memory PostgreSQL connection pool stats probe polled on `GET /metrics`.
+    pub pg_pool_stats: Option<PgPoolStatsProbe>,
     /// Shared Redis lease coordinator used for `Fly-Replay` cross-machine table routing.
     pub redis_leases: Option<Arc<RedisLeaseCoordinator>>,
     /// Production IAP receipt and signed Apple/Google webhook verifier.
@@ -103,6 +108,7 @@ struct ApiState {
     pg_tables: Option<Arc<PgTableRepo>>,
     pg_ledger: Option<Arc<PgLedgerRepo>>,
     readiness_probe: Option<ReadinessProbe>,
+    pg_pool_stats: Option<PgPoolStatsProbe>,
     redis_leases: Option<Arc<RedisLeaseCoordinator>>,
     receipt_verifier: Arc<ProductionReceiptVerifier>,
     social_verifier: Arc<dyn SocialAuthVerifierPort>,
@@ -445,6 +451,7 @@ pub fn build_router(
         pg_tables: extras.pg_tables,
         pg_ledger: extras.pg_ledger,
         readiness_probe: extras.readiness_probe,
+        pg_pool_stats: extras.pg_pool_stats,
         redis_leases: extras.redis_leases,
         receipt_verifier,
         social_verifier,
@@ -654,6 +661,7 @@ pub fn build_router(
             "/v1/diagnostics/report",
             post(submit_diagnostic_report_handler),
         )
+        .route_layer(middleware::from_fn(http_metrics_middleware))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(middleware::from_fn_with_state(
@@ -686,6 +694,29 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
     }
 }
 
+async fn http_metrics_middleware(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/metrics" || path == "/healthz" || path == "/health" || path == "/readyz" {
+        return next.run(req).await;
+    }
+
+    let method = req.method().as_str().to_owned();
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| "unmatched".to_owned());
+    let start = Instant::now();
+    let resp = next.run(req).await;
+    telemetry::record_http_request(
+        &method,
+        &route,
+        resp.status().as_u16(),
+        start.elapsed().as_secs_f64() * 1000.0,
+    );
+    resp
+}
+
 async fn rate_limit_middleware(
     State(state): State<ApiState>,
     mut req: Request<Body>,
@@ -700,6 +731,7 @@ async fn rate_limit_middleware(
     req.extensions_mut().insert(ClientIp(ip));
 
     if !state.rate_limiter.allow(ip) {
+        telemetry::inc_rate_limit_rejected("ip");
         return ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -1049,6 +1081,10 @@ async fn readyz_handler(State(state): State<ApiState>) -> Response {
 
 async fn metrics_handler(State(state): State<ApiState>) -> impl IntoResponse {
     telemetry::record_tables_active(state.handle.active_table_count());
+    if let Some(probe) = &state.pg_pool_stats {
+        let (total, idle, max) = probe();
+        telemetry::record_pg_pool_stats(total, idle, max);
+    }
     let body = telemetry::render_metrics(&state.prometheus);
     (
         StatusCode::OK,
@@ -1087,7 +1123,10 @@ async fn ws_upgrade_handler(
             .max_write_buffer_size(64 * 1024)
             .max_message_size(64 * 1024)
             .max_frame_size(32 * 1024),
-        Err(rej) => return Ok(rej.into_response()),
+        Err(rej) => {
+            telemetry::inc_ws_upgrade_error("upgrade_rejected");
+            return Ok(rej.into_response());
+        }
     };
     let handle = state.handle.clone();
     Ok(ws.on_upgrade(move |socket| handle_axum_ws(socket, handle)))
@@ -1168,6 +1207,7 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
     loop {
         tokio::select! {
             _ = &mut join_deadline, if bound_table.is_none() => {
+                telemetry::inc_ws_upgrade_error("join_timeout");
                 let _ = socket
                     .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                         code: 1008u16,
@@ -1235,6 +1275,7 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
                                         ServerError::NotFound(_) => (1008u16, "table_not_found"),
                                         _ => (1008u16, "join_rejected"),
                                     };
+                                    telemetry::inc_ws_upgrade_error(reason);
                                     let _ = socket
                                         .send(Message::Close(Some(
                                             axum::extract::ws::CloseFrame {
@@ -6677,6 +6718,7 @@ async fn redeem_promo_handler(
         .map(|Extension(ClientIp(addr))| addr)
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     if !state.redeem_limiter.allow(claims.sub.0, ip) {
+        telemetry::inc_rate_limit_rejected("redeem");
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -7450,5 +7492,80 @@ mod tests {
         ))
         .expect_err("missing entropy source must fail closed instead of falling back");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn metrics_endpoint_exposes_http_red_and_pg_pool_gauges() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let (services, _, _, _, _, _, _) = crate::server::ServerServices::in_memory();
+        let handle = crate::server::PokerServer::start("127.0.0.1:0", services).unwrap();
+        let cfg = crate::config::ServerConfig::local_dev("127.0.0.1:0");
+        let pool_probe: super::PgPoolStatsProbe = Arc::new(|| (8, 3, 32));
+        let extras = super::ProductionExtras {
+            pg_pool_stats: Some(pool_probe),
+            ..super::ProductionExtras::default()
+        };
+        let app = super::build_router(handle, cfg, extras);
+
+        // Hit a parameterized route so MatchedPath normalization is exercised.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/clubs/999999/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let metrics_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body_bytes.to_vec()).unwrap();
+
+        assert!(
+            body.contains("poker_http_requests_total"),
+            "missing poker_http_requests_total in:\n{body}"
+        );
+        assert!(
+            body.contains("poker_http_request_duration_ms_bucket"),
+            "missing poker_http_request_duration_ms_bucket in:\n{body}"
+        );
+        assert!(
+            body.contains("route=\"/v1/clubs/{club_id}/settings\""),
+            "expected normalized MatchedPath route label in:\n{body}"
+        );
+        assert!(
+            body.contains("poker_pg_pool_connections_total 8"),
+            "missing poker_pg_pool_connections_total 8 in:\n{body}"
+        );
+        assert!(
+            body.contains("poker_pg_pool_connections_idle 3"),
+            "missing poker_pg_pool_connections_idle 3 in:\n{body}"
+        );
+        assert!(
+            body.contains("poker_pg_pool_connections_active 5"),
+            "missing poker_pg_pool_connections_active 5 in:\n{body}"
+        );
+        assert!(
+            body.contains("poker_pg_pool_max_connections 32"),
+            "missing poker_pg_pool_max_connections 32 in:\n{body}"
+        );
     }
 }

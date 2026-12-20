@@ -39,7 +39,10 @@ Key workflows in `poker-backend`:
 | **Neon Host (Prod)** | `ep-cold-butterfly-bip1jbwd.c-5.ap-southeast-1.aws.neon.tech:5432` | TLS/SSL Mode: `require` |
 | **Grafana Cloud** | `https://pinkpiano1301.grafana.net` | Free Tier stack |
 | **CEO Scorecard** | `https://pinkpiano1301.grafana.net/d/acekicker-ceo-scorecard/ace-kicker-e28094-ceo-scorecard` | Auto-refresh **Off** (saves Neon compute) |
-| **Grafana Datasource** | `Neon Postgres (grafana_ro)` (UID `fg7tirkuw87i8c`) | Read-only role on `v_pm_*` views only |
+| **CTO Tech Metrics** | `https://pinkpiano1301.grafana.net/d/acekicker-cto-metrics/ace-kicker-e28094-cto-tech-metrics` | Auto-refresh **Off** (Fly Prom + Neon + Sentry) |
+| **Grafana Datasource (Neon)** | `Neon Postgres (grafana_ro)` (UID `fg7tirkuw87i8c`) | Read-only role on `v_pm_*` & `v_cto_*` views only |
+| **Grafana Datasource (Fly)** | `Fly.io Prometheus` (UID `bg7v33wid9gcgb`) | `https://api.fly.io/prometheus/personal` (read-only Fly org token) |
+| **Grafana Datasource (Sentry)** | `Sentry` (UID `bg7v37n9p24g0d`) | Org `ace-kicker` (`poker-server`, `poker-ios`, `poker-android`) |
 | **Sentry** | `sentry.io` | Errors, traces, iOS app-hang monitoring |
 
 ## Mobile App Identifiers

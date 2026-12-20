@@ -25,7 +25,7 @@ pub use actor::{
 };
 pub use config::{ConfigError, ServerConfig, TlsMode};
 pub use executor::{block_on, now_ms, now_secs, runtime_handle, spawn_task};
-pub use http_api::{build_router, ProductionExtras, ReadinessProbe};
+pub use http_api::{build_router, PgPoolStatsProbe, ProductionExtras, ReadinessProbe};
 pub use notifications::{
     channel_id_for_kind, should_deliver_notification, InMemoryNotificationStore, NotificationHub,
     NotificationStore, PgNotificationStore,

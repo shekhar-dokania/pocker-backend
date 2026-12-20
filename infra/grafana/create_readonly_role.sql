@@ -1,4 +1,4 @@
--- Least-privilege read-only role for Grafana CEO Metrics Dashboard.
+-- Least-privilege read-only role for Grafana CEO & CTO Metrics Dashboards.
 -- Run this ONCE in the Neon SQL Editor (or via psql as the Neon owner role).
 -- Replace 'REPLACE_WITH_STRONG_PASSWORD' with a strong generated password
 -- before running — NEVER commit real passwords to git!
@@ -30,7 +30,12 @@ GRANT SELECT ON
     v_pm_engagement_daily,
     v_pm_club_liquidity,
     v_pm_credit_economy_daily,
-    v_pm_grievance_health
+    v_pm_grievance_health,
+    v_cto_db_overview,
+    v_cto_table_storage,
+    v_cto_wal_and_history_daily,
+    v_cto_active_tables_health,
+    v_cto_auth_and_push_health
 TO grafana_ro;
 
 COMMIT;
