@@ -2,6 +2,8 @@
 
 Zero-backend-change, read-only executive dashboard backed directly by our existing `v_pm_*` views ([0019_pm_analytics_views.sql](../../migrations/0019_pm_analytics_views.sql) and [0021_pm_product_views.sql](../../migrations/0021_pm_product_views.sql)).
 
+> **Canonical dashboard:** `infra/grafana/dashboards/ceo_metrics.json` is the single maintained CEO dashboard (superseding earlier drafts under `ops/`).
+
 ## 1. Create the Read-Only Neon Role (One-Time)
 
 1. Open your **Neon Console → SQL Editor** (production branch).
