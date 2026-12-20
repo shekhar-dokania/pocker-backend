@@ -39,6 +39,8 @@ pub struct UserClubSummary {
 pub struct ClubSettingsView {
     /// Club identifier.
     pub club_id: ClubId,
+    /// Display name of the club.
+    pub name: String,
     /// Whether any active member may host tables (using their own credits).
     pub allow_members_to_host: bool,
     /// Whether all active members may view the Club Ledger & table breakdowns.
@@ -60,6 +62,8 @@ pub struct ClubSettingsView {
 /// Patch payload for [`PgClubRepo::update_club_settings`].
 #[derive(Debug, Clone, Default)]
 pub struct UpdateClubSettingsPatch {
+    /// Optional updated display name (1..=64 trimmed characters).
+    pub name: Option<String>,
     /// Optional update for allowing any active member to host tables.
     pub allow_members_to_host: Option<bool>,
     /// Optional update for showing the club ledger to all active members.
@@ -517,19 +521,25 @@ impl PgClubRepo {
                 "only active club members can view club settings".to_owned(),
             ));
         }
-        let guardrails_val: serde_json::Value =
-            sqlx::query_scalar("SELECT guardrails_json FROM clubs WHERE club_id = $1")
-                .bind(club_id.0 as i64)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club settings: {e}")))?
-                .ok_or(ClubError::ClubNotFound(club_id))?;
+        let row = sqlx::query("SELECT name, guardrails_json FROM clubs WHERE club_id = $1")
+            .bind(club_id.0 as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club settings: {e}")))?
+            .ok_or(ClubError::ClubNotFound(club_id))?;
+        let club_name: String = row
+            .try_get("name")
+            .map_err(|e| ClubError::InvalidOperation(format!("name col: {e}")))?;
+        let guardrails_val: serde_json::Value = row
+            .try_get("guardrails_json")
+            .map_err(|e| ClubError::InvalidOperation(format!("guardrails col: {e}")))?;
         let guardrails: ClubGuardrails =
             serde_json::from_value::<ClubGuardrailsDto>(guardrails_val)
                 .map_err(|e| ClubError::InvalidOperation(format!("decode guardrails: {e}")))?
                 .into();
         Ok(ClubSettingsView {
             club_id,
+            name: club_name,
             allow_members_to_host: guardrails.allow_members_to_host,
             show_ledger_to_all: guardrails.show_ledger_to_all,
             show_members_to_all: guardrails.show_members_to_all,
@@ -554,7 +564,7 @@ impl PgClubRepo {
             .await
             .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
         let row = sqlx::query(
-            "SELECT owner_id, guardrails_json FROM clubs WHERE club_id = $1 FOR UPDATE",
+            "SELECT owner_id, name, guardrails_json FROM clubs WHERE club_id = $1 FOR UPDATE",
         )
         .bind(club_id.0 as i64)
         .fetch_optional(&mut *tx)
@@ -571,6 +581,21 @@ impl PgClubRepo {
                 "only the club owner can update club settings".to_owned(),
             ));
         }
+        let current_name: String = row
+            .try_get("name")
+            .map_err(|e| ClubError::InvalidOperation(format!("name col: {e}")))?;
+        let next_name = match patch.name.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.len() > 64 {
+                    return Err(ClubError::InvalidOperation(
+                        "club name must be 1..=64 characters".to_owned(),
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => current_name,
+        };
         let guardrails_val: serde_json::Value = row
             .try_get("guardrails_json")
             .map_err(|e| ClubError::InvalidOperation(format!("guardrails col: {e}")))?;
@@ -583,8 +608,9 @@ impl PgClubRepo {
 
         let updated_val = serde_json::to_value(ClubGuardrailsDto::from(&guardrails))
             .map_err(|e| ClubError::InvalidOperation(format!("serialize guardrails: {e}")))?;
-        sqlx::query("UPDATE clubs SET guardrails_json = $2 WHERE club_id = $1")
+        sqlx::query("UPDATE clubs SET name = $2, guardrails_json = $3 WHERE club_id = $1")
             .bind(club_id.0 as i64)
+            .bind(&next_name)
             .bind(updated_val)
             .execute(&mut *tx)
             .await
@@ -595,6 +621,7 @@ impl PgClubRepo {
 
         Ok(ClubSettingsView {
             club_id,
+            name: next_name,
             allow_members_to_host: guardrails.allow_members_to_host,
             show_ledger_to_all: guardrails.show_ledger_to_all,
             show_members_to_all: guardrails.show_members_to_all,

@@ -3660,6 +3660,7 @@ async fn get_club_settings_handler(
         .await?;
     Ok(Json(serde_json::json!({
         "club_id": settings.club_id.0,
+        "name": settings.name,
         "allow_members_to_host": settings.allow_members_to_host,
         "show_ledger_to_all": settings.show_ledger_to_all,
         "show_members_to_all": settings.show_members_to_all,
@@ -3673,6 +3674,7 @@ async fn get_club_settings_handler(
 
 #[derive(Deserialize, Default)]
 struct UpdateClubSettingsPayload {
+    name: Option<String>,
     allow_members_to_host: Option<bool>,
     show_ledger_to_all: Option<bool>,
     show_members_to_all: Option<bool>,
@@ -3702,6 +3704,7 @@ async fn update_club_settings_handler(
             AuthClubId(club_id),
             claims.sub,
             poker_pg::UpdateClubSettingsPatch {
+                name: body.name,
                 allow_members_to_host: body.allow_members_to_host,
                 show_ledger_to_all: body.show_ledger_to_all,
                 show_members_to_all: body.show_members_to_all,
@@ -3715,6 +3718,7 @@ async fn update_club_settings_handler(
         .await?;
     Ok(Json(serde_json::json!({
         "club_id": settings.club_id.0,
+        "name": settings.name,
         "allow_members_to_host": settings.allow_members_to_host,
         "show_ledger_to_all": settings.show_ledger_to_all,
         "show_members_to_all": settings.show_members_to_all,
