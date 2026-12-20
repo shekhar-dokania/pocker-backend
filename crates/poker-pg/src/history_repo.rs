@@ -202,6 +202,8 @@ impl HistoryQueryPort for PgHistoryRepo {
                     .participants
                     .iter()
                     .find(|p| p.user_id == Some(viewer));
+                let (winner_names, winning_hand) =
+                    poker_history::summarize_hand_outcome(&projected);
                 let total_pot = row.try_get::<i64, _>("total_pot").unwrap_or(0) as u64;
                 let went_to_showdown = row.try_get::<bool, _>("went_to_showdown").unwrap_or(false);
                 let has_rabbit_hunt = row.try_get::<bool, _>("has_rabbit_hunt").unwrap_or(false);
@@ -225,6 +227,9 @@ impl HistoryQueryPort for PgHistoryRepo {
                     viewer_hole_cards: participant
                         .map(|p| p.hole_cards.clone())
                         .unwrap_or_default(),
+                    winner_names,
+                    winning_hand,
+                    board_a: projected.board_a.clone(),
                     bookmarked,
                 });
             }
@@ -350,19 +355,36 @@ impl HistoryQueryPort for PgHistoryRepo {
             if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err(HistoryError::InvalidShareSlug);
             }
-            let row = sqlx::query("SELECT replay_json FROM hand_share_links WHERE slug = $1")
-                .bind(code)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|_| HistoryError::NotFound)?
-                .ok_or(HistoryError::NotFound)?;
+            let row = sqlx::query(
+                "SELECT l.replay_json, h.record_json
+                 FROM hand_share_links l
+                 LEFT JOIN hand_records h ON h.hand_id = l.hand_id
+                 WHERE l.slug = $1",
+            )
+            .bind(code)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| HistoryError::NotFound)?
+            .ok_or(HistoryError::NotFound)?;
 
             let val: serde_json::Value = row
                 .try_get("replay_json")
                 .map_err(|_| HistoryError::NotFound)?;
             let dto: RedactedReplayDto =
                 serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
-            Ok(dto.into_replay())
+            let mut replay = dto.into_replay();
+            // Backfill timeline for legacy share links persisted before `RedactedReplayDto`
+            // serialized `timeline`.
+            if replay.timeline.is_empty() {
+                if let Ok(Some(record_val)) =
+                    row.try_get::<Option<serde_json::Value>, _>("record_json")
+                {
+                    if let Ok(record_dto) = serde_json::from_value::<CompletedHandDto>(record_val) {
+                        replay.timeline = record_dto.into_record().timeline;
+                    }
+                }
+            }
+            Ok(replay)
         })
     }
 

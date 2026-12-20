@@ -496,6 +496,7 @@ fn build_summary(
         .participants
         .iter()
         .find(|p| p.user_id == Some(viewer));
+    let (winner_names, winning_hand) = crate::projection::summarize_hand_outcome(&projected);
 
     HandSummary {
         hand_id: record.hand_id,
@@ -513,6 +514,9 @@ fn build_summary(
         has_rabbit_hunt: projected.rabbit_hunt_not_dealt,
         viewer_net_delta: participant.map(|p| p.net_delta),
         viewer_hole_cards: participant.map(|p| p.hole_cards.clone()).unwrap_or_default(),
+        winner_names,
+        winning_hand,
+        board_a: projected.board_a.clone(),
         bookmarked,
     }
 }

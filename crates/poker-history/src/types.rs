@@ -204,6 +204,12 @@ pub struct HandSummary {
     pub viewer_net_delta: Option<i64>,
     /// Viewer's own hole cards if they participated (redacted otherwise).
     pub viewer_hole_cards: Vec<Option<Card>>,
+    /// Winner display names for quick list scanning.
+    pub winner_names: Vec<String>,
+    /// Winning hand description (e.g. `"Two Pair"`, `"Showdown"`, or `"Won without showdown"`).
+    pub winning_hand: String,
+    /// Board A community cards dealt in this hand (up to 5).
+    pub board_a: Vec<Card>,
     /// Whether the viewer bookmarked/starred this hand.
     pub bookmarked: bool,
 }

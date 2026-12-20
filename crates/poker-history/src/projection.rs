@@ -422,6 +422,85 @@ pub(crate) fn has_showdown(timeline: &[HandTimelineEntry]) -> bool {
         .any(|e| matches!(e.kind, TimelineEventKind::ShowdownEval { .. }))
 }
 
+/// Extracts compact winner names and winning hand description for hand history list cards.
+pub fn summarize_hand_outcome(replay: &RedactedHandReplay) -> (Vec<String>, String) {
+    let mut winner_seats: Vec<u8> = Vec::new();
+    let mut showdown_cats: Vec<(u8, poker_core::HandCategory)> = Vec::new();
+
+    for entry in &replay.timeline {
+        match &entry.kind {
+            TimelineEventKind::PotAward { seat, .. } => {
+                if !winner_seats.contains(seat) {
+                    winner_seats.push(*seat);
+                }
+            }
+            TimelineEventKind::ShowdownEval { seat, category, .. } => {
+                showdown_cats.push((*seat, *category));
+            }
+            _ => {}
+        }
+    }
+
+    let winner_names: Vec<String> = if !winner_seats.is_empty() {
+        winner_seats
+            .iter()
+            .filter_map(|ws| {
+                replay
+                    .participants
+                    .iter()
+                    .find(|p| p.seat == *ws)
+                    .map(|p| p.display_name.clone())
+            })
+            .collect()
+    } else {
+        replay
+            .participants
+            .iter()
+            .filter(|p| p.net_delta > 0)
+            .map(|p| p.display_name.clone())
+            .collect()
+    };
+
+    let revealed_count = replay
+        .participants
+        .iter()
+        .filter(|p| p.hole_cards.iter().any(|c| c.is_some()))
+        .count();
+
+    let had_showdown = !showdown_cats.is_empty()
+        || (replay.board_a.len() >= 5 && revealed_count >= 2);
+
+    let winning_hand = if had_showdown {
+        winner_seats
+            .iter()
+            .find_map(|ws| {
+                showdown_cats
+                    .iter()
+                    .find(|(s, _)| s == ws)
+                    .map(|(_, c)| format_category_label(*c).to_owned())
+            })
+            .unwrap_or_else(|| "Showdown".to_owned())
+    } else {
+        "Won without showdown".to_owned()
+    };
+
+    (winner_names, winning_hand)
+}
+
+fn format_category_label(cat: poker_core::HandCategory) -> &'static str {
+    match cat {
+        poker_core::HandCategory::HighCard => "High Card",
+        poker_core::HandCategory::OnePair => "One Pair",
+        poker_core::HandCategory::TwoPair => "Two Pair",
+        poker_core::HandCategory::ThreeOfAKind => "Three of a Kind",
+        poker_core::HandCategory::Straight => "Straight",
+        poker_core::HandCategory::Flush => "Flush",
+        poker_core::HandCategory::FullHouse => "Full House",
+        poker_core::HandCategory::FourOfAKind => "Four of a Kind",
+        poker_core::HandCategory::StraightFlush => "Straight Flush",
+    }
+}
+
 pub(crate) fn extract_rabbit_hunt(timeline: &[HandTimelineEntry]) -> (Vec<Card>, bool) {
     let mut cards = Vec::new();
     let mut any = false;

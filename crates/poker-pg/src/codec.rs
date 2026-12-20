@@ -957,6 +957,8 @@ pub(crate) struct RedactedReplayDto {
     #[serde(default)]
     pub fairness_salt: Option<String>,
     #[serde(default)]
+    pub timeline: Vec<HandTimelineEntryDto>,
+    #[serde(default)]
     pub seed_proof: Option<HandSeedProofDto>,
 }
 
@@ -1013,6 +1015,7 @@ impl From<&RedactedHandReplay> for RedactedReplayDto {
             fairness_hash: r.fairness_hash.clone(),
             fairness_runout: r.fairness_runout.iter().map(|c| c.0).collect(),
             fairness_salt: r.fairness_salt.clone(),
+            timeline: r.timeline.iter().map(HandTimelineEntryDto::from).collect(),
             seed_proof: r.seed_proof.as_ref().map(HandSeedProofDto::from),
         }
     }
@@ -1069,7 +1072,11 @@ impl RedactedReplayDto {
                     revealed_mask: p.revealed_mask,
                 })
                 .collect(),
-            timeline: Vec::new(),
+            timeline: self
+                .timeline
+                .into_iter()
+                .map(HandTimelineEntry::from)
+                .collect(),
             text_summary: self.text_summary,
             anonymized: self.anonymized,
             fairness_hash: self.fairness_hash,

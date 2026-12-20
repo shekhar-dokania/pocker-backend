@@ -469,6 +469,11 @@ pub fn build_router(
         .route("/readyz", get(readyz_handler))
         .route("/metrics", get(metrics_handler))
         .route("/ws", get(ws_upgrade_handler))
+        .route(
+            "/.well-known/apple-app-site-association",
+            get(apple_app_site_association_handler),
+        )
+        .route("/.well-known/assetlinks.json", get(android_assetlinks_handler))
         .route("/h/{slug}", get(public_share_handler))
         .route("/t/{room_code}", get(public_table_invite_landing_handler))
         .route("/join/{club_code}", get(public_club_invite_landing_handler))
@@ -1358,6 +1363,329 @@ fn resolve_table_name(
     )
 }
 
+fn render_card_html(card_idx: u8, highlight: bool, mini: bool) -> String {
+    let card = poker_eval::Card(card_idx);
+    let rank_ch = card.rank().as_char();
+    let rank = if rank_ch == 'T' {
+        "10".to_owned()
+    } else {
+        rank_ch.to_string()
+    };
+    let (suit_glyph, suit_class) = match card.suit().as_char() {
+        'h' => ("♥", "red"),
+        'd' => ("♦", "red"),
+        'c' => ("♣", "blk"),
+        _ => ("♠", "blk"),
+    };
+    let hl = if highlight { " hl" } else { "" };
+    let sz = if mini { " mini" } else { "" };
+    format!(
+        r#"<span class="pc {suit_class}{hl}{sz}"><span class="rk">{rank}</span><span class="st">{suit_glyph}</span></span>"#
+    )
+}
+
+fn render_shared_hand_html(
+    replay: &RedactedHandReplay,
+    slug: &str,
+    services: &crate::server::ServerServices,
+) -> String {
+    let data = build_hand_replay_json(replay, services);
+    let variant_str = format_variant_wire(replay.variant);
+    let escaped_slug = escape_html(slug);
+    let winning_hand = data
+        .get("winning_hand")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Showdown");
+    let winner_names: Vec<&str> = data
+        .get("winner_names")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let winning_cards: std::collections::HashSet<u8> = data
+        .get("winning_cards")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|n| n as u8))
+                .collect()
+        })
+        .unwrap_or_default();
+    let winning_cards_b: std::collections::HashSet<u8> = data
+        .get("winning_cards_b")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|n| n as u8))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let winners_title = if winner_names.is_empty() {
+        "Hand Complete".to_owned()
+    } else {
+        format!("{} won {}", escape_html(&winner_names.join(" & ")), replay.total_pot)
+    };
+    let badge_class = if winning_hand.eq_ignore_ascii_case("Won without showdown") {
+        "badge muted"
+    } else {
+        "badge"
+    };
+
+    let board_a_html: String = if replay.board_a.is_empty() {
+        r#"<span class="empty-note">Ended preflop</span>"#.to_owned()
+    } else {
+        replay
+            .board_a
+            .iter()
+            .map(|c| render_card_html(c.0, winning_cards.contains(&c.0), false))
+            .collect()
+    };
+    let board_b_html: String = replay
+        .board_b
+        .as_ref()
+        .map(|b| {
+            let cards: String = b
+                .iter()
+                .map(|c| render_card_html(c.0, winning_cards_b.contains(&c.0), false))
+                .collect();
+            format!(r#"<div class="board-label">Board 2</div><div class="cards">{cards}</div>"#)
+        })
+        .unwrap_or_default();
+
+    let mut players_html = String::new();
+    for p in &replay.participants {
+        let name = format_display_name_for_read(&p.display_name);
+        let initial = name
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_owned());
+        let cards_html: String = if p.hole_cards.iter().any(|c| c.is_some()) {
+            p.hole_cards
+                .iter()
+                .map(|c| match c {
+                    Some(card) => render_card_html(
+                        card.0,
+                        winning_cards.contains(&card.0) || winning_cards_b.contains(&card.0),
+                        true,
+                    ),
+                    None => r#"<span class="pc back mini"></span>"#.to_owned(),
+                })
+                .collect()
+        } else {
+            r#"<span class="pc back mini"></span><span class="pc back mini"></span>"#.to_owned()
+        };
+        let (delta_str, delta_cls) = if p.net_delta > 0 {
+            (format!("+{}", p.net_delta), "pos")
+        } else if p.net_delta < 0 {
+            (format!("{}", p.net_delta), "neg")
+        } else {
+            ("0".to_owned(), "zero")
+        };
+        players_html.push_str(&format!(
+            r#"<div class="prow"><div class="pleft"><span class="av">{initial}</span><div class="pmeta"><div class="pname">{pname}</div><div class="cards">{cards_html}</div></div></div><div class="delta {delta_cls}">{delta_str}</div></div>"#,
+            initial = escape_html(&initial),
+            pname = escape_html(&name),
+        ));
+    }
+
+    let seat_names: std::collections::HashMap<u8, String> = replay
+        .participants
+        .iter()
+        .map(|p| (p.seat, format_display_name_for_read(&p.display_name)))
+        .collect();
+    let timeline_arr = data
+        .get("timeline")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut actions_html = String::new();
+    let mut last_street = String::new();
+    let mut step_count = 0usize;
+    for ev in &timeline_arr {
+        let street = ev
+            .get("street")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Preflop");
+        let label = ev.get("label").and_then(|v| v.as_str()).unwrap_or("");
+        if label.is_empty() {
+            continue;
+        }
+        step_count += 1;
+        if street != last_street {
+            last_street = street.to_owned();
+            actions_html.push_str(&format!(
+                r#"<div class="st-hdr">{}</div>"#,
+                escape_html(&street.to_ascii_uppercase())
+            ));
+        }
+        let actor = ev
+            .get("seat")
+            .and_then(|v| v.as_u64())
+            .and_then(|s| seat_names.get(&(s as u8)))
+            .map(|s| escape_html(s))
+            .unwrap_or_default();
+        if actor.is_empty() {
+            actions_html.push_str(&format!(
+                r#"<div class="act"><span class="pill">{}</span></div>"#,
+                escape_html(label)
+            ));
+        } else {
+            actions_html.push_str(&format!(
+                r#"<div class="act"><span class="aactor">{actor}</span><span class="pill">{}</span></div>"#,
+                escape_html(label)
+            ));
+        }
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hand #{hand_id} ({variant_str} {sb}/{bb}) — Ace Kicker</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: radial-gradient(circle at top, #0f2920 0%, #071310 60%); color: #f3f8f5; margin: 0; padding: 18px; min-height: 100vh; display: flex; justify-content: center; align-items: flex-start; }}
+  .wrap {{ width: 100%; max-width: 460px; display: flex; flex-direction: column; gap: 14px; }}
+  .brand {{ text-align: center; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: #9ab3a8; font-weight: 700; }}
+  .brand span {{ color: #d9b25f; }}
+  .hero {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 20px; box-shadow: 0 12px 32px rgba(0,0,0,0.4); }}
+  .meta {{ color: #d9b25f; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; margin-bottom: 6px; }}
+  .winner {{ font-size: 22px; font-weight: 800; color: #f8e4a8; margin: 0 0 10px 0; }}
+  .badge {{ display: inline-block; background: #1c4a38; color: #9ef0c2; border: 1px solid #358062; border-radius: 999px; font-size: 12px; font-weight: 700; padding: 4px 12px; margin-bottom: 16px; }}
+  .badge.muted {{ background: #152b23; color: #a7beb4; border-color: #29463c; }}
+  .board-label {{ font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: #9ab3a8; font-weight: 700; margin: 8px 0 6px 0; }}
+  .cards {{ display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }}
+  .pc {{ width: 42px; height: 58px; background: #fff; border-radius: 7px; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; font-weight: 800; box-shadow: 0 3px 8px rgba(0,0,0,0.35); border: 1.5px solid #d7dcd9; line-height: 1; }}
+  .pc.mini {{ width: 28px; height: 38px; border-radius: 5px; }}
+  .pc.hl {{ border-color: #d9b25f; box-shadow: 0 0 0 2px #d9b25f55, 0 4px 10px rgba(0,0,0,0.4); }}
+  .pc.red {{ color: #c92a2a; }}
+  .pc.blk {{ color: #16201c; }}
+  .pc.back {{ background: linear-gradient(135deg, #1a3b5c 0%, #0f253b 100%); border-color: #365c80; }}
+  .rk {{ font-size: 15px; }}
+  .st {{ font-size: 16px; margin-top: 2px; }}
+  .pc.mini .rk {{ font-size: 11px; }}
+  .pc.mini .st {{ font-size: 11px; margin-top: 1px; }}
+  .empty-note {{ font-size: 12px; color: #9ab3a8; }}
+  .card {{ background: #0e211b; border: 1px solid #224136; border-radius: 16px; padding: 14px 16px; }}
+  .prow {{ display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #18342a; }}
+  .prow:last-child {{ border-bottom: none; }}
+  .pleft {{ display: flex; align-items: center; gap: 10px; }}
+  .av {{ width: 32px; height: 32px; border-radius: 50%; background: #193b2f; border: 1px solid #d9b25f66; color: #d9b25f; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; }}
+  .pmeta {{ display: flex; flex-direction: column; gap: 4px; }}
+  .pname {{ font-size: 13px; font-weight: 700; color: #eef5f1; }}
+  .delta {{ font-size: 14px; font-weight: 800; font-variant-numeric: tabular-nums; }}
+  .delta.pos {{ color: #69db7c; }}
+  .delta.neg {{ color: #ff8787; }}
+  .delta.zero {{ color: #9ab3a8; }}
+  details {{ background: #0e211b; border: 1px solid #224136; border-radius: 16px; padding: 12px 16px; }}
+  summary {{ cursor: pointer; font-weight: 700; font-size: 13px; color: #d9b25f; list-style: none; display: flex; justify-content: space-between; align-items: center; }}
+  summary::-webkit-details-marker {{ display: none; }}
+  .st-hdr {{ font-size: 10px; letter-spacing: 0.1em; color: #9ab3a8; font-weight: 800; margin: 12px 0 6px 0; }}
+  .act {{ display: flex; justify-content: space-between; align-items: center; padding: 4px 0; font-size: 12.5px; }}
+  .aactor {{ color: #dce9e2; font-weight: 600; }}
+  .pill {{ background: #163329; color: #f3f8f5; border: 1px solid #275243; border-radius: 999px; padding: 2px 9px; font-size: 11px; font-weight: 700; }}
+  .btns {{ display: flex; flex-direction: column; gap: 8px; }}
+  .btn {{ display: block; background: #d9b25f; color: #1b1405; font-weight: 800; text-decoration: none; padding: 14px 20px; border-radius: 12px; text-align: center; font-size: 14px; border: none; cursor: pointer; width: 100%; }}
+  .btn.sec {{ background: #132b22; color: #d9b25f; border: 1px solid #d9b25f55; font-weight: 700; padding: 11px 20px; }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="brand"><span>Ace Kicker</span> • Hand Replay</div>
+    <div class="hero">
+      <div class="meta">{variant_str} • {sb}/{bb} • Pot {pot} • Hand #{hand_id}</div>
+      <h1 class="winner">{winners_title}</h1>
+      <div class="{badge_class}">{winning_hand_esc}</div>
+      <div class="board-label">Board</div>
+      <div class="cards">{board_a_html}</div>
+      {board_b_html}
+    </div>
+    <div class="card">{players_html}</div>
+    <details>
+      <summary><span>Action by street ({step_count} steps)</span><span>▾</span></summary>
+      {actions_html}
+    </details>
+    <div class="btns">
+      <a class="btn" href="clubpoker://h/{escaped_slug}">Open Hand Replay in Ace Kicker</a>
+      <button class="btn sec" onclick="navigator.clipboard?.writeText(location.href);this.textContent='Link Copied!';">Copy Link</button>
+    </div>
+  </div>
+</body>
+</html>"#,
+        hand_id = replay.hand_id.0,
+        sb = replay.small_blind,
+        bb = replay.big_blind,
+        pot = replay.total_pot,
+        winning_hand_esc = escape_html(winning_hand),
+    )
+}
+
+fn canonical_web_origin(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.contains("://api.acekicker.app") {
+        return "https://acekicker.app".to_owned();
+    }
+    if trimmed.contains("://staging-api.acekicker.app") {
+        return "https://staging.acekicker.app".to_owned();
+    }
+    trimmed.to_owned()
+}
+
+async fn apple_app_site_association_handler() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::json!({
+            "applinks": {
+                "details": [
+                    {
+                        "appIDs": ["RNUYCRA6B6.com.shekhardokania.clubpoker"],
+                        "components": [
+                            { "/": "/h/*" },
+                            { "/": "/t/*" },
+                            { "/": "/join/*" }
+                        ]
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+}
+
+async fn android_assetlinks_handler() -> impl IntoResponse {
+    let mut fingerprints: Vec<String> = vec![
+        // Upload keystore cert (Google Play Console / release)
+        "43:17:8B:A2:DE:99:D1:9E:E2:42:81:E5:D6:F4:36:43:D3:67:BB:F2:98:D9:46:B3:51:F1:C2:63:2C:A7:07:89".to_owned(),
+        // Local debug keystore cert
+        "FE:5B:FB:E7:39:C0:AF:05:7B:DA:F6:20:51:30:D4:C1:CD:26:A4:65:CC:C8:45:01:ED:5D:D7:BE:77:C1:CE:DB".to_owned(),
+    ];
+    if let Ok(extra) = std::env::var("ANDROID_PLAY_SIGNING_SHA256") {
+        for fp in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let fp_owned = fp.to_owned();
+            if !fingerprints.contains(&fp_owned) {
+                fingerprints.push(fp_owned);
+            }
+        }
+    }
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::json!([
+            {
+                "relation": ["delegate_permission/common.handle_all_urls"],
+                "target": {
+                    "namespace": "android_app",
+                    "package_name": "com.shekhardokania.clubpoker",
+                    "sha256_cert_fingerprints": fingerprints
+                }
+            }
+        ])
+        .to_string(),
+    )
+}
+
 async fn public_share_handler(
     headers: HeaderMap,
     Path(slug): Path<String>,
@@ -1374,39 +1702,7 @@ async fn public_share_handler(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("text/html"));
     if wants_html {
-        let variant_str = format_variant_wire(replay.variant);
-        let escaped_summary = escape_html(&replay.text_summary);
-        let escaped_slug = escape_html(&slug);
-        let html = format!(
-            r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Hand #{hand_id} ({variant_str} {sb}/{bb}) — Ace Kicker</title>
-<style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #071310; color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
-  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 440px; width: 100%; }}
-  h2 {{ margin: 0 0 8px 0; text-align: center; }}
-  .meta {{ color: #d9b25f; font-weight: 600; text-align: center; margin-bottom: 16px; }}
-  pre {{ background: #153128; color: #dbe9e2; padding: 14px; border-radius: 12px; font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; margin: 0 0 20px 0; }}
-  .btn {{ display: inline-block; background: #d9b25f; color: #1b1405; font-weight: 700; text-decoration: none; padding: 14px 24px; border-radius: 12px; width: 100%; box-sizing: border-box; text-align: center; }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <h2>Shared Hand Replay</h2>
-    <div class="meta">{variant_str} • {sb}/{bb} • Pot {pot}</div>
-    <pre>{escaped_summary}</pre>
-    <a class="btn" href="clubpoker://h/{escaped_slug}">Open Hand Replay in Ace Kicker</a>
-  </div>
-</body>
-</html>"#,
-            hand_id = replay.hand_id.0,
-            sb = replay.small_blind,
-            bb = replay.big_blind,
-            pot = replay.total_pot,
-        );
+        let html = render_shared_hand_html(&replay, &slug, services);
         return Ok(Html(html).into_response());
     }
     Ok(Json(serde_json::json!({
@@ -3587,7 +3883,8 @@ async fn create_club_invite_handler(
             };
             format!("{scheme}://{host}")
         });
-    let invite_url = format!("{base_url}/join/{}", invite.club_code);
+    let web_origin = canonical_web_origin(&base_url);
+    let invite_url = format!("{web_origin}/join/{}", invite.club_code);
     let deep_link = format!("clubpoker://join/{}", invite.club_code);
     Ok(Json(serde_json::json!({
         "invite_id": invite.invite_id,
@@ -5775,8 +6072,15 @@ async fn list_table_hands_handler(
                 "hand_id": h.hand_id.0,
                 "hand_number": h.hand_number,
                 "timestamp_ms": h.timestamp_ms,
+                "variant": format_variant_wire(h.variant),
+                "small_blind": h.small_blind,
+                "big_blind": h.big_blind,
                 "total_pot": h.total_pot,
                 "viewer_net_delta": h.viewer_net_delta,
+                "viewer_hole_cards": h.viewer_hole_cards.iter().map(|c| c.map(|x| x.0)).collect::<Vec<Option<u8>>>(),
+                "winner_names": h.winner_names.iter().map(|n| format_display_name_for_read(n)).collect::<Vec<String>>(),
+                "winning_hand": h.winning_hand,
+                "board_a": h.board_a.iter().map(|c| c.0).collect::<Vec<u8>>(),
                 "went_to_showdown": h.went_to_showdown,
                 "has_rabbit_hunt": h.has_rabbit_hunt,
                 "bookmarked": h.bookmarked,
@@ -6044,7 +6348,11 @@ fn build_hand_replay_json(
     };
     let board_b_winner_names = seats_to_names(&board_b_winner_seats);
 
-    let had_showdown = !winning_categories.is_empty();
+    let revealed_player_count = replay
+        .participants
+        .iter()
+        .filter(|p| p.hole_cards.iter().any(|c| c.is_some()))
+        .count();
     let eval_for_board = |board: &[poker_eval::Card], seat_list: &[u8]| {
         let winner = seat_list
             .first()
@@ -6087,6 +6395,8 @@ fn build_hand_replay_json(
         &board_a_winner_seats
     };
     let evaluated_winner_a = eval_for_board(&replay.board_a, board_a_seats_ref);
+    let had_showdown = !winning_categories.is_empty()
+        || (replay.board_a.len() >= 5 && revealed_player_count >= 2 && evaluated_winner_a.is_some());
     let winning_cards: Vec<u8> = evaluated_winner_a
         .map(|ev| ev.best_five.iter().map(|c| c.0).collect())
         .unwrap_or_default();

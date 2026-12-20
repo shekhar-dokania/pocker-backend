@@ -9,7 +9,7 @@ pub mod projection;
 pub mod store;
 pub mod types;
 
-pub use projection::{anonymize_replay, project_hand, render_text_summary};
+pub use projection::{anonymize_replay, project_hand, render_text_summary, summarize_hand_outcome};
 pub use store::{HistoryQueryPort, HistorySink, InMemoryHistoryStore};
 pub use types::{
     BoxFuture, EvictionReport, HandSummary, HistoryError, HistoryFilter, RedactedHandReplay,
