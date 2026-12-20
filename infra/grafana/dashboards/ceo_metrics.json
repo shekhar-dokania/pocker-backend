@@ -33,7 +33,7 @@
   "timezone": "utc",
   "title": "Ace Kicker — CEO Scorecard",
   "uid": "acekicker-ceo-scorecard",
-  "version": 1,
+  "version": 2,
   "panels": [
     {
       "id": 1,
@@ -47,13 +47,15 @@
       "type": "stat",
       "title": "DAU (24h)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 4, "w": 3, "x": 0, "y": 1 },
+      "gridPos": { "h": 3, "w": 3, "x": 0, "y": 1 },
       "options": {
         "colorMode": "value",
         "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
         "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
       },
-      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } } },
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "green" } } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT dau_players_24h AS value FROM v_pm_ceo_scorecard;" }]
     },
     {
@@ -61,8 +63,15 @@
       "type": "stat",
       "title": "WAU (7d)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 4, "w": 3, "x": 3, "y": 1 },
-      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "gridPos": { "h": 3, "w": 3, "x": 3, "y": 1 },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "semi-dark-green" } } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT wau_players_7d AS value FROM v_pm_ceo_scorecard;" }]
     },
     {
@@ -70,18 +79,38 @@
       "type": "stat",
       "title": "MAU (30d)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 4, "w": 3, "x": 6, "y": 1 },
-      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "gridPos": { "h": 3, "w": 3, "x": 6, "y": 1 },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "blue" } } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT mau_players_30d AS value FROM v_pm_ceo_scorecard;" }]
     },
     {
       "id": 5,
       "type": "stat",
-      "title": "DAU / MAU Stickiness",
+      "title": "Stickiness (DAU/MAU)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 4, "w": 3, "x": 9, "y": 1 },
-      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 } },
+      "gridPos": { "h": 3, "w": 3, "x": 9, "y": 1 },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "orange", "value": null }, { "color": "yellow", "value": 15 }, { "color": "green", "value": 30 }] }
+        }
+      },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT ROUND(100.0 * dau_players_24h / NULLIF(mau_players_30d, 0), 1) AS value FROM v_pm_ceo_scorecard;" }]
     },
     {
@@ -89,8 +118,15 @@
       "type": "stat",
       "title": "Hands (24h)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 4, "w": 3, "x": 12, "y": 1 },
-      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "gridPos": { "h": 3, "w": 3, "x": 12, "y": 1 },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "super-light-yellow" } } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT hands_24h AS value FROM v_pm_ceo_scorecard;" }]
     },
     {
@@ -98,8 +134,15 @@
       "type": "stat",
       "title": "Active Clubs (7d)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 4, "w": 3, "x": 15, "y": 1 },
-      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "gridPos": { "h": 3, "w": 3, "x": 15, "y": 1 },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "green" } } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT active_clubs_7d AS value FROM v_pm_ceo_scorecard;" }]
     },
     {
@@ -107,9 +150,15 @@
       "type": "stat",
       "title": "Paying Hosts",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 4, "w": 3, "x": 18, "y": 1 },
-      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "yellow", "value": null }] } } },
+      "gridPos": { "h": 3, "w": 3, "x": 18, "y": 1 },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "yellow" } } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT paying_hosts AS value FROM v_pm_ceo_scorecard;" }]
     },
     {
@@ -117,9 +166,20 @@
       "type": "stat",
       "title": "Open Grievances",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 4, "w": 3, "x": 21, "y": 1 },
-      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 5 }] } } },
+      "gridPos": { "h": 3, "w": 3, "x": 21, "y": 1 },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 5 }] }
+        }
+      },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT open_grievances AS value FROM v_pm_ceo_scorecard;" }]
     },
     {
@@ -127,15 +187,29 @@
       "type": "row",
       "title": "Growth & Activation",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 4 }
     },
     {
       "id": 11,
       "type": "timeseries",
       "title": "Daily Signups, Age Verified & Activated (24h)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 6 },
-      "fieldConfig": { "defaults": { "custom": { "drawStyle": "bars", "fillOpacity": 70, "stacking": { "mode": "none" } } } },
+      "gridPos": { "h": 7, "w": 14, "x": 0, "y": 5 },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "custom": { "drawStyle": "bars", "fillOpacity": 80, "lineWidth": 1, "barWidthFactor": 0.65, "stacking": { "mode": "none" } }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "signups" }, "properties": [{ "id": "displayName", "value": "Signups" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] },
+          { "matcher": { "id": "byName", "options": "age_verified" }, "properties": [{ "id": "displayName", "value": "Age Verified" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] },
+          { "matcher": { "id": "byName", "options": "activated_within_24h" }, "properties": [{ "id": "displayName", "value": "Activated (24h)" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] }
+        ]
+      },
       "targets": [
         {
           "refId": "A",
@@ -149,8 +223,20 @@
       "type": "timeseries",
       "title": "24h Activation Rate (%)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 6 },
-      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100, "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15 } } },
+      "gridPos": { "h": 7, "w": 10, "x": 14, "y": 5 },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": false },
+        "tooltip": { "mode": "single", "sort": "none" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "color": { "mode": "fixed", "fixedColor": "green" },
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 18, "lineInterpolation": "smooth", "showPoints": "always", "pointSize": 6 }
+        }
+      },
       "targets": [
         {
           "refId": "A",
@@ -164,15 +250,29 @@
       "type": "row",
       "title": "Engagement & Variants",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 12 }
     },
     {
       "id": 14,
       "type": "timeseries",
       "title": "Daily Hands by Variant",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
-      "fieldConfig": { "defaults": { "custom": { "drawStyle": "bars", "fillOpacity": 80, "stacking": { "mode": "normal" } } } },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 13 },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["sum"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "custom": { "drawStyle": "bars", "fillOpacity": 85, "barWidthFactor": 0.65, "stacking": { "mode": "normal" } }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "Nlh" }, "properties": [{ "id": "displayName", "value": "NLH" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "Plo4" }, "properties": [{ "id": "displayName", "value": "PLO4" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] },
+          { "matcher": { "id": "byName", "options": "Roe" }, "properties": [{ "id": "displayName", "value": "ROE" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }] }
+        ]
+      },
       "targets": [
         {
           "refId": "A",
@@ -184,10 +284,25 @@
     {
       "id": 15,
       "type": "timeseries",
-      "title": "Daily Active Players & Feature Adoption",
+      "title": "Feature Adoption (Daily Hands)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
-      "fieldConfig": { "defaults": { "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10 } } },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 13 },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["sum"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 12, "lineInterpolation": "smooth", "showPoints": "auto", "pointSize": 5 }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "showdowns" }, "properties": [{ "id": "displayName", "value": "Showdowns" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "run_it_twice" }, "properties": [{ "id": "displayName", "value": "Run It Twice" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] },
+          { "matcher": { "id": "byName", "options": "double_board" }, "properties": [{ "id": "displayName", "value": "Double Board" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+          { "matcher": { "id": "byName", "options": "rabbit_hunt" }, "properties": [{ "id": "displayName", "value": "Rabbit Hunt" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] }
+        ]
+      },
       "targets": [
         {
           "refId": "A",
@@ -201,15 +316,28 @@
       "type": "row",
       "title": "Credit Economy & Monetization",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 23 }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 20 }
     },
     {
       "id": 17,
       "type": "timeseries",
       "title": "Daily Credits Minted vs Burned",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
-      "fieldConfig": { "defaults": { "decimals": 2, "custom": { "drawStyle": "bars", "fillOpacity": 75, "stacking": { "mode": "none" } } } },
+      "gridPos": { "h": 7, "w": 10, "x": 0, "y": 21 },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 2,
+          "custom": { "drawStyle": "bars", "fillOpacity": 80, "barWidthFactor": 0.6, "stacking": { "mode": "none" } }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "minted" }, "properties": [{ "id": "displayName", "value": "Minted" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "burned" }, "properties": [{ "id": "displayName", "value": "Burned" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
       "targets": [
         {
           "refId": "A",
@@ -223,7 +351,16 @@
       "type": "table",
       "title": "Credit Economy by Reason",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 24 },
+      "gridPos": { "h": 7, "w": 9, "x": 10, "y": 21 },
+      "options": { "cellHeight": "sm", "showHeader": true },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto", "cellOptions": { "type": "auto" } } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "reason" }, "properties": [{ "id": "displayName", "value": "Reason" }] },
+          { "matcher": { "id": "byName", "options": "tx_count" }, "properties": [{ "id": "displayName", "value": "Tx" }, { "id": "custom.width", "value": 64 }] },
+          { "matcher": { "id": "byName", "options": "net_credits" }, "properties": [{ "id": "displayName", "value": "Net" }, { "id": "decimals", "value": 2 }, { "id": "custom.width", "value": 90 }] }
+        ]
+      },
       "targets": [
         {
           "refId": "A",
@@ -235,11 +372,25 @@
     {
       "id": 19,
       "type": "stat",
-      "title": "IAP & Burn Summary (Credits)",
+      "title": "IAP & Burn (Credits)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 24 },
-      "options": { "orientation": "vertical", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "fieldConfig": { "defaults": { "decimals": 2 } },
+      "gridPos": { "h": 7, "w": 5, "x": 19, "y": 21 },
+      "options": {
+        "orientation": "vertical",
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "/.*/", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": { "decimals": 2 },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "iap_purchased" }, "properties": [{ "id": "displayName", "value": "IAP Purchased" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "iap_revoked" }, "properties": [{ "id": "displayName", "value": "IAP Revoked" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] },
+          { "matcher": { "id": "byName", "options": "hosting_burned" }, "properties": [{ "id": "displayName", "value": "Hosting Burned" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] }
+        ]
+      },
       "targets": [
         {
           "refId": "A",
@@ -253,14 +404,25 @@
       "type": "row",
       "title": "Club Liquidity & Trust/Safety",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 28 }
     },
     {
       "id": 21,
       "type": "table",
       "title": "Top Clubs (Liquidity)",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 9, "w": 14, "x": 0, "y": 33 },
+      "gridPos": { "h": 7, "w": 14, "x": 0, "y": 29 },
+      "options": { "cellHeight": "sm", "showHeader": true },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto", "cellOptions": { "type": "auto" } } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "club_name" }, "properties": [{ "id": "displayName", "value": "Club" }] },
+          { "matcher": { "id": "byName", "options": "active_members" }, "properties": [{ "id": "displayName", "value": "Members" }, { "id": "custom.width", "value": 90 }] },
+          { "matcher": { "id": "byName", "options": "live_tables" }, "properties": [{ "id": "displayName", "value": "Live" }, { "id": "custom.width", "value": 64 }] },
+          { "matcher": { "id": "byName", "options": "total_hands_dealt" }, "properties": [{ "id": "displayName", "value": "Hands" }, { "id": "custom.width", "value": 84 }] },
+          { "matcher": { "id": "byName", "options": "last_hand_utc" }, "properties": [{ "id": "displayName", "value": "Last Hand" }, { "id": "unit", "value": "dateTimeAsIsoNoDateIfToday" }] }
+        ]
+      },
       "targets": [
         {
           "refId": "A",
@@ -274,7 +436,17 @@
       "type": "table",
       "title": "Grievance Health",
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
-      "gridPos": { "h": 9, "w": 10, "x": 14, "y": 33 },
+      "gridPos": { "h": 7, "w": 10, "x": 14, "y": 29 },
+      "options": { "cellHeight": "sm", "showHeader": true },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto", "cellOptions": { "type": "auto" } } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "category" }, "properties": [{ "id": "displayName", "value": "Category" }] },
+          { "matcher": { "id": "byName", "options": "status" }, "properties": [{ "id": "displayName", "value": "Status" }, { "id": "custom.width", "value": 96 }] },
+          { "matcher": { "id": "byName", "options": "ticket_count" }, "properties": [{ "id": "displayName", "value": "Count" }, { "id": "custom.width", "value": 72 }] },
+          { "matcher": { "id": "byName", "options": "median_resolve_secs" }, "properties": [{ "id": "displayName", "value": "Resolve (s)" }, { "id": "custom.width", "value": 96 }] }
+        ]
+      },
       "targets": [
         {
           "refId": "A",
