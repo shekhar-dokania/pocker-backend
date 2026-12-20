@@ -5,7 +5,7 @@
       "label": "Neon Postgres (grafana_ro)",
       "description": "Read-only PostgreSQL datasource connected to Neon using the grafana_ro role",
       "type": "datasource",
-      "pluginId": "postgres",
+      "pluginId": "grafana-postgresql-datasource",
       "pluginName": "PostgreSQL"
     }
   ],
@@ -46,7 +46,7 @@
       "id": 2,
       "type": "stat",
       "title": "DAU (24h)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 4, "w": 3, "x": 0, "y": 1 },
       "options": {
         "colorMode": "value",
@@ -60,7 +60,7 @@
       "id": 3,
       "type": "stat",
       "title": "WAU (7d)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 4, "w": 3, "x": 3, "y": 1 },
       "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT wau_players_7d AS value FROM v_pm_ceo_scorecard;" }]
@@ -69,7 +69,7 @@
       "id": 4,
       "type": "stat",
       "title": "MAU (30d)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 4, "w": 3, "x": 6, "y": 1 },
       "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT mau_players_30d AS value FROM v_pm_ceo_scorecard;" }]
@@ -78,7 +78,7 @@
       "id": 5,
       "type": "stat",
       "title": "DAU / MAU Stickiness",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 4, "w": 3, "x": 9, "y": 1 },
       "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 } },
@@ -88,7 +88,7 @@
       "id": 6,
       "type": "stat",
       "title": "Hands (24h)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 4, "w": 3, "x": 12, "y": 1 },
       "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT hands_24h AS value FROM v_pm_ceo_scorecard;" }]
@@ -97,7 +97,7 @@
       "id": 7,
       "type": "stat",
       "title": "Active Clubs (7d)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 4, "w": 3, "x": 15, "y": 1 },
       "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "targets": [{ "refId": "A", "format": "table", "rawSql": "SELECT active_clubs_7d AS value FROM v_pm_ceo_scorecard;" }]
@@ -106,7 +106,7 @@
       "id": 8,
       "type": "stat",
       "title": "Paying Hosts",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 4, "w": 3, "x": 18, "y": 1 },
       "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "yellow", "value": null }] } } },
@@ -116,7 +116,7 @@
       "id": 9,
       "type": "stat",
       "title": "Open Grievances",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 4, "w": 3, "x": 21, "y": 1 },
       "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 5 }] } } },
@@ -133,7 +133,7 @@
       "id": 11,
       "type": "timeseries",
       "title": "Daily Signups, Age Verified & Activated (24h)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 8, "w": 16, "x": 0, "y": 6 },
       "fieldConfig": { "defaults": { "custom": { "drawStyle": "bars", "fillOpacity": 70, "stacking": { "mode": "none" } } } },
       "targets": [
@@ -148,7 +148,7 @@
       "id": 12,
       "type": "timeseries",
       "title": "24h Activation Rate (%)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 6 },
       "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100, "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15 } } },
       "targets": [
@@ -170,7 +170,7 @@
       "id": 14,
       "type": "timeseries",
       "title": "Daily Hands by Variant",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
       "fieldConfig": { "defaults": { "custom": { "drawStyle": "bars", "fillOpacity": 80, "stacking": { "mode": "normal" } } } },
       "targets": [
@@ -185,7 +185,7 @@
       "id": 15,
       "type": "timeseries",
       "title": "Daily Active Players & Feature Adoption",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
       "fieldConfig": { "defaults": { "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10 } } },
       "targets": [
@@ -207,7 +207,7 @@
       "id": 17,
       "type": "timeseries",
       "title": "Daily Credits Minted vs Burned",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
       "fieldConfig": { "defaults": { "decimals": 2, "custom": { "drawStyle": "bars", "fillOpacity": 75, "stacking": { "mode": "none" } } } },
       "targets": [
@@ -222,7 +222,7 @@
       "id": 18,
       "type": "table",
       "title": "Credit Economy by Reason",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 8, "w": 6, "x": 12, "y": 24 },
       "targets": [
         {
@@ -236,7 +236,7 @@
       "id": 19,
       "type": "stat",
       "title": "IAP & Burn Summary (Credits)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 8, "w": 6, "x": 18, "y": 24 },
       "options": { "orientation": "vertical", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
       "fieldConfig": { "defaults": { "decimals": 2 } },
@@ -259,7 +259,7 @@
       "id": 21,
       "type": "table",
       "title": "Top Clubs (Liquidity)",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 9, "w": 14, "x": 0, "y": 33 },
       "targets": [
         {
@@ -273,7 +273,7 @@
       "id": 22,
       "type": "table",
       "title": "Grievance Health",
-      "datasource": { "type": "postgres", "uid": "${DS_NEON}" },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_NEON}" },
       "gridPos": { "h": 9, "w": 10, "x": 14, "y": 33 },
       "targets": [
         {
