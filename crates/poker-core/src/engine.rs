@@ -886,26 +886,28 @@ fn start_hand(
     // Order participants clockwise starting left of dealer.
     let participants = clockwise_from(dealer_seat, &eligible, max_seats);
 
-    // Determine bomb pot mode.
+    // Determine bomb pot mode. Bomb pots always play as Double-Board PLO4.
     let bomb_pot = if let Some(q) = state.queued_bomb_pot.take() {
-        Some(q)
+        Some(QueuedBombPot {
+            ante: q.ante,
+            double_board: true,
+        })
     } else if force_bomb_pot {
-        let (ante, double_board) = match state.config.bomb_pot_rule {
-            Some(BombPotRule::Manual { ante, double_board })
-            | Some(BombPotRule::EveryNHands {
-                ante, double_board, ..
-            }) => (ante, double_board),
-            None => (state.config.big_blind, false),
+        let ante = match state.config.bomb_pot_rule {
+            Some(BombPotRule::Manual { ante, .. })
+            | Some(BombPotRule::EveryNHands { ante, .. }) => ante,
+            None => state.config.big_blind,
         };
-        Some(QueuedBombPot { ante, double_board })
-    } else if let Some(BombPotRule::EveryNHands {
-        n,
-        ante,
-        double_board,
-    }) = state.config.bomb_pot_rule
-    {
+        Some(QueuedBombPot {
+            ante,
+            double_board: true,
+        })
+    } else if let Some(BombPotRule::EveryNHands { n, ante, .. }) = state.config.bomb_pot_rule {
         if state.hand_counter.is_multiple_of(n as u64) {
-            Some(QueuedBombPot { ante, double_board })
+            Some(QueuedBombPot {
+                ante,
+                double_board: true,
+            })
         } else {
             None
         }
@@ -930,7 +932,11 @@ fn start_hand(
         s.pre_action = None;
     }
 
-    let active_var = state.active_variant();
+    let active_var = if bomb_pot.is_some() {
+        Variant::Plo4
+    } else {
+        state.active_variant()
+    };
     for &seat_idx in &participants {
         if let Some(s) = state.seats[seat_idx as usize].as_mut() {
             s.in_hand = true;
@@ -2135,8 +2141,13 @@ fn finish_betting_round_inner(
             None => return,
         };
         let all_in_runout = players_with_chips(&state.seats) <= 1;
+        let hand_variant = if hand.is_bomb_pot {
+            Variant::Plo4
+        } else {
+            state.active_variant()
+        };
         settle_showdown(
-            state.active_variant(),
+            hand_variant,
             state.config.max_seats,
             &mut state.seats,
             &mut hand,
@@ -2381,8 +2392,13 @@ fn run_out_and_settle(
         hand.board_b = Some(board_2);
     }
 
+    let hand_variant = if hand.is_bomb_pot {
+        Variant::Plo4
+    } else {
+        state.active_variant()
+    };
     settle_showdown(
-        state.active_variant(),
+        hand_variant,
         state.config.max_seats,
         &mut state.seats,
         &mut hand,

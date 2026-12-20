@@ -1451,4 +1451,17 @@ impl AuthPort for PgAuthRepo {
             Ok(guard.insert((user_id, table_id), conn_id))
         })
     }
+
+    fn get_display_name<'a>(&'a self, user_id: UserId) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let name: Option<String> =
+                sqlx::query_scalar("SELECT display_name FROM users WHERE user_id = $1")
+                    .bind(user_id.0 as i64)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .ok()
+                    .flatten();
+            name.filter(|n| !n.trim().is_empty())
+        })
+    }
 }

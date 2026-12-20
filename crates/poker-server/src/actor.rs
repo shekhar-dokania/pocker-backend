@@ -2119,8 +2119,19 @@ impl TableActor {
                 user_id,
                 display_name,
             } => {
+                let changed = self.player_display_names.get(&user_id) != Some(&display_name);
                 self.player_display_names.insert(user_id, display_name);
-                self.broadcast_snapshots_to_all(now_ms());
+                if changed
+                    && self
+                        .wal
+                        .state()
+                        .seats
+                        .iter()
+                        .flatten()
+                        .any(|s| s.player_id == user_id)
+                {
+                    self.broadcast_snapshots_to_all(now_ms());
+                }
             }
             ActorInput::SetAllInRunoutStepMs { step_ms } => {
                 self.all_in_runout_step_override_ms = step_ms;
@@ -3152,17 +3163,49 @@ impl TableActor {
         match kind {
             FloorControlKind::Pause(p) => {
                 if p.paused {
-                    self.flush_pending_runout_now(t_ms).await;
-                    let _ = self
-                        .apply_and_broadcast(
-                            EngineCommand::PauseTable {
-                                reason: p.reason,
-                                now_ms: t_ms,
-                            },
+                    if self.wal.state().hand.is_some() || self.pending_runout.is_some() {
+                        self.meter.pending_pause_after_hand = Some((p.reason, false));
+                        let notice = ServerEnvelope::new(
+                            self.server_seq,
                             t_ms,
-                        )
-                        .await;
+                            ServerPayload::Notice(SessionNotice {
+                                notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
+                                    message: "Table will pause after this hand.".to_owned(),
+                                })),
+                            }),
+                        );
+                        for c in self.clients.values() {
+                            c.outbound.push_envelope(&notice);
+                        }
+                    } else {
+                        self.flush_pending_runout_now(t_ms).await;
+                        let _ = self
+                            .apply_and_broadcast(
+                                EngineCommand::PauseTable {
+                                    reason: p.reason,
+                                    now_ms: t_ms,
+                                },
+                                t_ms,
+                            )
+                            .await;
+                    }
                 } else {
+                    let had_pending_pause = self.meter.pending_pause_after_hand.take().is_some();
+                    if had_pending_pause && !self.wal.state().paused {
+                        let notice = ServerEnvelope::new(
+                            self.server_seq,
+                            t_ms,
+                            ServerPayload::Notice(SessionNotice {
+                                notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
+                                    message: "Pending table pause cancelled.".to_owned(),
+                                })),
+                            }),
+                        );
+                        for c in self.clients.values() {
+                            c.outbound.push_envelope(&notice);
+                        }
+                        return;
+                    }
                     if self.meter.paused_zero_balance {
                         let b_tid =
                             poker_billing::TableId::from(self.metadata.table_id.0.to_string());
@@ -3456,7 +3499,15 @@ impl TableActor {
                     .filter(|s| s.player_id == user_id)
                     .map(|s| (idx as u32, s.display_name.clone()))
             })
-            .unwrap_or((0, format!("u{}", user_id.0)));
+            .unwrap_or_else(|| {
+                let name = self
+                    .player_display_names
+                    .get(&user_id)
+                    .cloned()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| "Spectator".to_owned());
+                (0, name)
+            });
 
         self.record_human_activity(t_ms);
         let delta = TableDelta {

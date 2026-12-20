@@ -322,8 +322,14 @@ impl TableState {
     }
 
     /// Return the active concrete gameplay variant (`Nlh` or `Plo4`).
+    /// Bomb pots always play as PLO4.
     #[inline]
     pub const fn active_variant(&self) -> Variant {
+        if let Some(hand) = &self.hand {
+            if hand.is_bomb_pot {
+                return Variant::Plo4;
+            }
+        }
         if self.config.variant.is_roe() {
             self.roe_current_variant
         } else {

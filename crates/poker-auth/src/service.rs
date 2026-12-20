@@ -41,6 +41,12 @@ pub trait AuthPort: Send + Sync {
         table_id: TableId,
         conn_id: ConnId,
     ) -> BoxFuture<'a, Result<Option<ConnId>, AuthError>>;
+
+    /// Best-effort lookup of a user's real display name (used so unseated spectators show their
+    /// real name in table chat instead of a numeric ID).
+    fn get_display_name<'a>(&'a self, _user_id: UserId) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Configuration for [`InMemoryAuthService`].
@@ -1016,6 +1022,17 @@ where
                 return Err(AuthError::AgeVerificationRequired);
             }
             Ok(())
+        })
+    }
+
+    fn get_display_name<'a>(&'a self, user_id: UserId) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let guard = self.lock_state().ok()?;
+            guard
+                .users
+                .get(&user_id)
+                .map(|u| u.display_name.clone())
+                .filter(|n| !n.trim().is_empty())
         })
     }
 

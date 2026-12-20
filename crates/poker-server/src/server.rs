@@ -1602,6 +1602,12 @@ async fn authenticate_and_join(
         .map_err(|e| ServerError::Unauthorized(format!("{e:?}")))?;
 
     let uid = UserId(claims.sub.0);
+    if let Some(real_name) = handle.services.auth.get_display_name(claims.sub).await {
+        let _ = actor.tx.send(ActorInput::UpdatePlayerDisplayName {
+            user_id: uid,
+            display_name: real_name,
+        });
+    }
     let (reply_tx, reply_rx) = oneshot::channel();
     actor
         .tx
