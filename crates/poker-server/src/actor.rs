@@ -1480,7 +1480,9 @@ impl TableActor {
                 .seats
                 .iter()
                 .flatten()
-                .filter(|s| s.connected)
+                .filter(|s| {
+                    s.connected && !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                })
                 .map(|s| s.player_id)
                 .collect();
             for uid in connected_uids {
@@ -1522,6 +1524,7 @@ impl TableActor {
                     .seats
                     .iter()
                     .flatten()
+                    .filter(|s| !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id))
                     .map(|s| s.player_id.0)
                     .collect();
                 recipients.push(self.metadata.owner_id.0);
@@ -1542,6 +1545,37 @@ impl TableActor {
         }
 
         if self.metadata.is_quick_seat {
+            // Heal any synthetic Quick Seat opponents that a previous server restart persisted as offline.
+            let offline_bot_uids: Vec<UserId> = self
+                .wal
+                .state()
+                .seats
+                .iter()
+                .flatten()
+                .filter(|s| {
+                    !s.connected && crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                })
+                .map(|s| s.player_id)
+                .collect();
+            for uid in offline_bot_uids {
+                let _ = self
+                    .wal
+                    .apply_command(
+                        EngineCommand::SetConnectionState {
+                            player_id: uid,
+                            connected: true,
+                            now_ms: recovery_now_ms,
+                        },
+                        recovery_now_ms,
+                    )
+                    .await;
+            }
+            // Mark any already-paused Quick Seat table as recovery-paused so it resumes as soon
+            // as a real human player reconnects (including tables paused by a prior restart).
+            if self.wal.state().paused {
+                self.recovery_auto_paused = true;
+            }
+
             let avatars_to_register = self
                 .quick_seat
                 .as_mut()
@@ -2777,6 +2811,7 @@ impl TableActor {
             .iter()
             .flatten()
             .any(|s| s.player_id == user_id && !s.connected);
+        let mut state_changed = false;
         if is_seated_disconnected {
             let _ = self
                 .apply_and_broadcast(
@@ -2791,22 +2826,35 @@ impl TableActor {
             if self.wal.state().hand.is_none() {
                 self.maybe_arm_auto_deal(t_ms);
             }
-            if self.recovery_auto_paused && self.wal.state().paused {
-                let all_in_hand_connected = self.wal.state().hand.is_some()
-                    && self
-                        .wal
-                        .state()
-                        .seats
-                        .iter()
-                        .flatten()
-                        .filter(|s| s.in_hand && !s.folded)
-                        .all(|s| s.connected);
-                if all_in_hand_connected {
-                    let _ = self
-                        .apply_and_broadcast(EngineCommand::ResumeTable { now_ms: t_ms }, t_ms)
-                        .await;
+            state_changed = true;
+        }
+        if self.recovery_auto_paused && self.wal.state().paused {
+            let ready_to_resume = if self.wal.state().hand.is_some() {
+                self.wal
+                    .state()
+                    .seats
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.in_hand && !s.folded)
+                    .all(|s| {
+                        s.connected || crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                    })
+            } else {
+                self.wal.state().seats.iter().flatten().any(|s| {
+                    s.connected && !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                })
+            };
+            if ready_to_resume {
+                let _ = self
+                    .apply_and_broadcast(EngineCommand::ResumeTable { now_ms: t_ms }, t_ms)
+                    .await;
+                if self.wal.state().hand.is_none() {
+                    self.maybe_arm_auto_deal(t_ms);
                 }
+                state_changed = true;
             }
+        }
+        if state_changed {
             self.broadcast_snapshots_to_all(t_ms);
         }
 
@@ -2891,7 +2939,7 @@ impl TableActor {
                     .as_ref()
                     .is_some_and(|h| h.acting_seat == Some(idx as u8))
             });
-            if seat_idx.is_some() {
+            if seat_idx.is_some() && !crate::quick_seat_bots::is_quick_seat_bot_id(user_id) {
                 if self.brief_disconnect_grace_ms > 0 && !is_acting_seat {
                     self.pending_disconnects
                         .insert(user_id, t_ms.saturating_add(self.brief_disconnect_grace_ms));
@@ -6087,13 +6135,14 @@ impl TableActor {
                 if self.user_conns.contains_key(&uid) {
                     continue;
                 }
-                let is_seated_connected = self
-                    .wal
-                    .state()
-                    .seats
-                    .iter()
-                    .flatten()
-                    .any(|s| s.player_id == uid && s.connected);
+                let is_seated_connected = !crate::quick_seat_bots::is_quick_seat_bot_id(uid)
+                    && self
+                        .wal
+                        .state()
+                        .seats
+                        .iter()
+                        .flatten()
+                        .any(|s| s.player_id == uid && s.connected);
                 if is_seated_connected {
                     let _ = self
                         .apply_and_broadcast(
@@ -7169,5 +7218,182 @@ mod tests {
         let err_short = read_os_seed_from_path(std::path::Path::new("/dev/null"))
             .expect_err("truncated entropy source must fail closed");
         assert_eq!(err_short.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn quick_seat_recovery_keeps_bots_online_heals_stuck_wal_and_auto_resumes() {
+        use super::*;
+        use crate::quick_seat_bots::QUICK_SEAT_PERSONAS;
+        use crate::server::ServerServices;
+        use poker_core::{TableConfig, TableId, Variant};
+        use poker_proto::{ClientEnvelope, ClientPayload, JoinOrResume};
+        use poker_wal::{SnapshotPolicy, WalTableSession};
+
+        let (services, _, _, _, _, wal_store, _) = ServerServices::in_memory();
+        let tid = TableId(909);
+        let hero_uid = UserId(77);
+        let bot_a = QUICK_SEAT_PERSONAS[0].user_id();
+        let bot_b = QUICK_SEAT_PERSONAS[1].user_id();
+        let cfg = TableConfig {
+            variant: Variant::Nlh,
+            max_seats: 9,
+            small_blind: 10,
+            big_blind: 20,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 400,
+            max_buyin: 4_000,
+            action_clock_ms: Some(20_000),
+            timebank_initial_ms: 15_000,
+            timebank_max_chips: 3,
+            timebank_replenish_hands: 10,
+            disconnect_grace_ms: 10_000,
+            allow_utg_straddle: true,
+            allow_mississippi_straddle: false,
+            allow_run_it_twice: true,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: true,
+            require_buyin_approval: false,
+        };
+        let mut session = WalTableSession::create(
+            SharedWalStore(wal_store.clone()),
+            tid,
+            None,
+            cfg,
+            1_000,
+            SnapshotPolicy::default(),
+        )
+        .await
+        .expect("create wal session");
+        for (uid, name, seat) in [
+            (hero_uid, "Shekhar", 0),
+            (bot_a, "Vikram", 2),
+            (bot_b, "Aria", 5),
+        ] {
+            let _ = session
+                .apply_command(
+                    EngineCommand::SeatPlayer {
+                        player_id: uid,
+                        display_name: name.to_owned(),
+                        seat,
+                        buyin: 2_000,
+                        now_ms: 1_000,
+                    },
+                    1_000,
+                )
+                .await
+                .unwrap();
+        }
+        let _ = session
+            .apply_command(
+                EngineCommand::StartHand {
+                    rng_seed: [5u8; 32],
+                    force_bomb_pot: false,
+                    now_ms: 1_100,
+                },
+                1_100,
+            )
+            .await
+            .unwrap();
+        // Simulate a prior buggy restart that saved bot_a offline and paused the table.
+        let _ = session
+            .apply_command(
+                EngineCommand::SetConnectionState {
+                    player_id: bot_a,
+                    connected: false,
+                    now_ms: 2_000,
+                },
+                2_000,
+            )
+            .await
+            .unwrap();
+        let _ = session
+            .apply_command(
+                EngineCommand::PauseTable {
+                    reason: "Server recovered from outage".to_owned(),
+                    now_ms: 2_000,
+                },
+                2_000,
+            )
+            .await
+            .unwrap();
+        session.save_snapshot(2_000, None).await.unwrap();
+
+        let (recovered_wal, _) = WalTableSession::recover(
+            SharedWalStore(wal_store),
+            tid,
+            25_000,
+            SnapshotPolicy::default(),
+            None,
+        )
+        .await
+        .expect("recover wal");
+        let meta = TableMetadata {
+            table_id: tid,
+            club_id: None,
+            table_name: "NLH 10/20".to_owned(),
+            owner_id: hero_uid,
+            launched_by: hero_uid,
+            tier: poker_billing::TableTier::Standard,
+            region: "sin".to_owned(),
+            room_code: None,
+            created_at_ms: 1_000,
+            is_quick_seat: true,
+        };
+        let ports = ActorPorts {
+            clubs: services.clubs,
+            ledger: services.ledger,
+            billing: services.billing,
+            history_sink: services.history_sink,
+            directory: services.directory,
+            moderation: services.moderation,
+            on_session_closed: None,
+            on_runtime_state_changed: None,
+            on_notify: None,
+            avatars: services.avatars,
+            on_quick_seat_expired: None,
+            quick_seat_llm: None,
+        };
+        let mut actor = TableActor::new(recovered_wal, meta, "node-1".to_owned(), ports, 1);
+        actor.recover_on_boot(25_000, true, 23_000).await;
+
+        for seat in actor.wal.state().seats.iter().flatten() {
+            if crate::quick_seat_bots::is_quick_seat_bot_id(seat.player_id) {
+                assert!(
+                    seat.connected,
+                    "Quick Seat bot {} must always be online after recovery",
+                    seat.display_name
+                );
+            } else {
+                assert!(!seat.connected, "real human should be marked offline until WS reconnects");
+            }
+        }
+        assert!(actor.wal.state().paused);
+        assert!(actor.recovery_auto_paused);
+
+        let outbound = BoundedWsOutbound::new();
+        let res = actor
+            .handle_client_join(
+                ConnId(1),
+                hero_uid,
+                JoinOrResume {
+                    table_id: tid.0.to_string(),
+                    auth_jwt: String::new(),
+                    last_seen_server_seq: 0,
+                    take_over: false,
+                    client_protocol_version: 1,
+                },
+                outbound,
+            )
+            .await;
+        assert!(res.is_ok());
+        assert!(
+            !actor.wal.state().paused,
+            "Quick Seat table must auto-resume immediately when human reconnects"
+        );
+        let _ = ClientEnvelope {
+            client_msg_id: 0,
+            payload: Option::<ClientPayload>::None,
+        };
     }
 }
