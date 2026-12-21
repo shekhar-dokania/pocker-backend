@@ -998,6 +998,23 @@ impl QuickSeatBotController {
         }
     }
 
+    fn human_chat_delay_ms(
+        &mut self,
+        content: &PendingQuickSeatChatContent,
+        base_min_ms: u64,
+        base_spread_ms: u64,
+    ) -> u64 {
+        let base = base_min_ms + u64::from(self.rng.next_u32()) % base_spread_ms.max(1);
+        match content {
+            PendingQuickSeatChatContent::Text(txt) => {
+                let chars = (txt.chars().count() as u64).min(40);
+                let ms_per_char = 120 + u64::from(self.rng.next_u32() % 66);
+                base.saturating_add(chars.saturating_mul(ms_per_char))
+            }
+            PendingQuickSeatChatContent::PresetReaction(_) => base,
+        }
+    }
+
     /// Picks a seated Quick Seat opponent to reply naturally to a chat message from Hero.
     pub fn schedule_reply_to_hero_chat(
         &mut self,
@@ -1005,7 +1022,7 @@ impl QuickSeatBotController {
         hero_text: &str,
         now_ms: u64,
     ) {
-        if self.pending_chat.is_some() || now_ms < self.last_bot_chat_at_ms.saturating_add(8_000) {
+        if self.pending_chat.is_some() || now_ms < self.last_bot_chat_at_ms.saturating_add(12_000) {
             return;
         }
         let lower = hero_text.trim().to_ascii_lowercase();
@@ -1105,13 +1122,14 @@ impl QuickSeatBotController {
         let pick_idx = (self.rng.next_u32() as usize) % candidates.len();
         let (seat, user_id, display_name) = candidates[pick_idx].clone();
         let text = pool[(self.rng.next_u32() as usize) % pool.len()].to_owned();
-        let delay_ms = 1_300 + u64::from(self.rng.next_u32() % 1_401);
+        let content = PendingQuickSeatChatContent::Text(text);
+        let delay_ms = self.human_chat_delay_ms(&content, 3_200, 3_301);
         self.pending_chat = Some(PendingQuickSeatChat {
             fire_at_ms: now_ms.saturating_add(delay_ms),
             seat,
             user_id,
             display_name,
-            content: PendingQuickSeatChatContent::Text(text),
+            content,
         });
     }
 
@@ -1122,7 +1140,7 @@ impl QuickSeatBotController {
         reaction_id: u32,
         now_ms: u64,
     ) {
-        if self.pending_chat.is_some() || now_ms < self.last_bot_chat_at_ms.saturating_add(8_000) {
+        if self.pending_chat.is_some() || now_ms < self.last_bot_chat_at_ms.saturating_add(10_000) {
             return;
         }
         if (self.rng.next_u32() % 100) >= 55 {
@@ -1166,7 +1184,12 @@ impl QuickSeatBotController {
                 )
             }
         };
-        let delay_ms = 1_100 + u64::from(self.rng.next_u32() % 1_200);
+        let delay_ms = match &content {
+            PendingQuickSeatChatContent::Text(_) => self.human_chat_delay_ms(&content, 3_000, 3_001),
+            PendingQuickSeatChatContent::PresetReaction(_) => {
+                self.human_chat_delay_ms(&content, 2_200, 2_501)
+            }
+        };
         self.pending_chat = Some(PendingQuickSeatChat {
             fire_at_ms: now_ms.saturating_add(delay_ms),
             seat,
@@ -1202,12 +1225,14 @@ impl QuickSeatBotController {
         // 35 = One Time!, 30 = Drama!, 4 = 😅, 22 = 🍿, 31 = River Magic!
         let sweat_ids = [35u32, 30, 4, 22, 31];
         let rid = sweat_ids[(self.rng.next_u32() as usize) % sweat_ids.len()];
+        let content = PendingQuickSeatChatContent::PresetReaction(rid);
+        let delay_ms = self.human_chat_delay_ms(&content, 1_400, 1_601);
         self.pending_chat = Some(PendingQuickSeatChat {
-            fire_at_ms: now_ms.saturating_add(700 + u64::from(self.rng.next_u32() % 700)),
+            fire_at_ms: now_ms.saturating_add(delay_ms),
             seat,
             user_id,
             display_name,
-            content: PendingQuickSeatChatContent::PresetReaction(rid),
+            content,
         });
     }
 
@@ -1405,12 +1430,14 @@ impl QuickSeatBotController {
                         let name = participant_names.get(&bluff_uid).cloned().unwrap_or_default();
                         let quips = ["😉", "had to try", "got one through"];
                         let text = quips[(self.rng.next_u32() as usize) % quips.len()].to_owned();
+                        let content = PendingQuickSeatChatContent::Text(text);
+                        let delay_ms = self.human_chat_delay_ms(&content, 2_400, 2_201);
                         self.pending_chat = Some(PendingQuickSeatChat {
-                            fire_at_ms: now_ms.saturating_add(1_150),
+                            fire_at_ms: now_ms.saturating_add(delay_ms),
                             seat: bluff_seat,
                             user_id: bluff_uid,
                             display_name: name,
-                            content: PendingQuickSeatChatContent::Text(text),
+                            content,
                         });
                     }
                     return;
@@ -1462,12 +1489,14 @@ impl QuickSeatBotController {
                     } else {
                         4 // 😅
                     };
+                    let content = PendingQuickSeatChatContent::PresetReaction(rid);
+                    let delay_ms = self.human_chat_delay_ms(&content, 1_800, 1_801);
                     self.pending_chat = Some(PendingQuickSeatChat {
-                        fire_at_ms: now_ms.saturating_add(1_000),
+                        fire_at_ms: now_ms.saturating_add(delay_ms),
                         seat,
                         user_id,
                         display_name,
-                        content: PendingQuickSeatChatContent::PresetReaction(rid),
+                        content,
                     });
                     return;
                 }
@@ -1516,8 +1545,16 @@ impl QuickSeatBotController {
                         t_pool[(self.rng.next_u32() as usize) % t_pool.len()].to_owned(),
                     )
                 };
+                let delay_ms = match &content {
+                    PendingQuickSeatChatContent::Text(_) => {
+                        self.human_chat_delay_ms(&content, 2_800, 2_701)
+                    }
+                    PendingQuickSeatChatContent::PresetReaction(_) => {
+                        self.human_chat_delay_ms(&content, 1_900, 2_001)
+                    }
+                };
                 self.pending_chat = Some(PendingQuickSeatChat {
-                    fire_at_ms: now_ms.saturating_add(1_100 + u64::from(self.rng.next_u32() % 900)),
+                    fire_at_ms: now_ms.saturating_add(delay_ms),
                     seat,
                     user_id,
                     display_name,
@@ -1610,7 +1647,7 @@ impl QuickSeatBotController {
                     self.last_roster_change_at_ms = cur_ms;
                     self.record_bot_departed(uid, &name);
                     let farewell_chat = farewell.map(|txt| PendingQuickSeatChat {
-                        fire_at_ms: cur_ms.saturating_add(300),
+                        fire_at_ms: cur_ms.saturating_add(900 + u64::from(self.rng.next_u32() % 701)),
                         seat,
                         user_id: uid,
                         display_name: name,
@@ -1797,12 +1834,14 @@ impl QuickSeatBotController {
                     let greetings = ["hey all", "gl everyone!", "hey, gl"];
                     let txt =
                         greetings[(self.rng.next_u32() as usize) % greetings.len()].to_owned();
+                    let content = PendingQuickSeatChatContent::Text(txt);
+                    let delay_ms = self.human_chat_delay_ms(&content, 3_000, 3_001);
                     Some(PendingQuickSeatChat {
-                        fire_at_ms: cur_ms.saturating_add(1_500),
+                        fire_at_ms: cur_ms.saturating_add(delay_ms),
                         seat,
                         user_id,
                         display_name: picked_name.clone(),
-                        content: PendingQuickSeatChatContent::Text(txt),
+                        content,
                     })
                 } else {
                     None
@@ -2903,7 +2942,7 @@ mod tests {
         // 2. Reply to Hero chat schedules natural non-forbidden message with cooldown.
         let mut ctrl = QuickSeatBotController::new([9u8; 32], &QUICK_SEAT_PERSONAS, 2_000);
         let mut replied = false;
-        for t in (1_000..=30_000).step_by(9_000) {
+        for t in (1_000..=46_000).step_by(15_000) {
             ctrl.schedule_reply_to_hero_chat(&state, "nice bluff!", t);
             if let Some(chat) = ctrl.pending_chat.clone() {
                 if let PendingQuickSeatChatContent::Text(txt) = &chat.content {
@@ -2912,6 +2951,15 @@ mod tests {
                     assert!(!lower.contains("bot"));
                     assert!(!lower.contains("practice"));
                 }
+                assert!(
+                    chat.fire_at_ms >= t + 3_200,
+                    "expected human read/typing delay >= 3200ms, got {}ms",
+                    chat.fire_at_ms.saturating_sub(t)
+                );
+                assert!(
+                    ctrl.take_due_chat(t + 1_500).is_none(),
+                    "chat reply must not fire immediately"
+                );
                 let due = ctrl.take_due_chat(chat.fire_at_ms);
                 assert!(due.is_some());
                 replied = true;
