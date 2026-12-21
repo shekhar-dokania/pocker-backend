@@ -427,3 +427,245 @@ fn table_topup_between_hands_mid_hand_and_max_buyin_cap() {
 
     handle.shutdown();
 }
+
+#[test]
+fn club_tables_and_combined_ledger_aggregate_live_and_terminated_with_idor_protection() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let login = |phone: &str| -> (u64, String) {
+        block_on(auth.request_phone_otp(phone, "127.0.0.1")).unwrap();
+        let code = sms.last_otp_for(phone).unwrap();
+        let sess = auth.verify_phone_otp(phone, &code, None).unwrap();
+        auth.confirm_age_18_plus(sess.account.user_id).unwrap();
+        let refreshed = auth.refresh_session(&sess.tokens.refresh_token).unwrap();
+        (sess.account.user_id.0, refreshed.access_token)
+    };
+    let (owner_id, owner_jwt) = login("+14155550301");
+    let (member_id, member_jwt) = login("+14155550302");
+    let (other_owner_id, other_jwt) = login("+14155550303");
+
+    for uid in [owner_id, other_owner_id] {
+        block_on(
+            billing
+                .grant_starter_credits(poker_billing::UserId::from(uid.to_string()), 1_700_000_000),
+        )
+        .unwrap();
+    }
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        Arc::clone(&ledger),
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        Arc::clone(&wal) as Arc<dyn WalStore>,
+        Arc::clone(&history),
+    );
+    let cfg = ServerConfig::local_dev("127.0.0.1:0");
+    let handle = PokerServer::start_production(cfg, services, ProductionExtras::default())
+        .expect("start server");
+    let addr = handle.local_addr();
+
+    // Create Club A and Club B directly via InMemoryClubService (POST /v1/clubs requires pg_club)
+    let (club_a, inv_a) =
+        block_on(clubs.create_club(poker_auth::UserId(owner_id), "Friday Crew", "Boss")).unwrap();
+    let (club_b, _) = block_on(clubs.create_club(
+        poker_auth::UserId(other_owner_id),
+        "Other Club",
+        "OtherBoss",
+    ))
+    .unwrap();
+    let cid_a = club_a.club_id.0;
+    let cid_b = club_b.club_id.0;
+
+    // Join & approve member_id as regular Member in Club A
+    block_on(clubs.redeem_invite(&inv_a.code, poker_auth::UserId(member_id), "Member Nick"))
+        .unwrap();
+    clubs
+        .approve_member(
+            club_a.club_id,
+            poker_auth::UserId(owner_id),
+            poker_auth::UserId(member_id),
+        )
+        .unwrap();
+
+    // Launch Table 1 (will be terminated) and Table 2 (stays live) in Club A, plus Table B in Club B
+    let (st, t1) = http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&owner_jwt),
+        Some(serde_json::json!({
+            "club_id": cid_a,
+            "table_name": "Friday Night Hold'em",
+            "variant": "nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000
+        })),
+    );
+    assert_eq!(st, 201, "t1={t1}");
+    let tid1 = t1["table_id"].as_u64().unwrap();
+
+    let (st, t2) = http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&owner_jwt),
+        Some(serde_json::json!({
+            "club_id": cid_a,
+            "table_name": "Friday Night Hold'em #2",
+            "variant": "nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000
+        })),
+    );
+    assert_eq!(st, 201, "t2={t2}");
+    let tid2 = t2["table_id"].as_u64().unwrap();
+
+    let (st, tb) = http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&other_jwt),
+        Some(serde_json::json!({
+            "club_id": cid_b,
+            "table_name": "Other Game",
+            "variant": "nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000
+        })),
+    );
+    assert_eq!(st, 201, "tb={tb}");
+    let tid_b = tb["table_id"].as_u64().unwrap();
+
+    // Seat Owner in both Club A tables (500 in Table 1, 700 in Table 2), terminate Table 1
+    assert_eq!(
+        http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{tid1}/seat"),
+            Some(&owner_jwt),
+            Some(serde_json::json!({ "seat": 0, "buyin": 500, "display_name": "Boss" })),
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http_json(
+            addr,
+            "DELETE",
+            &format!("/v1/tables/{tid1}"),
+            Some(&owner_jwt),
+            None
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        http_json(
+            addr,
+            "POST",
+            &format!("/v1/tables/{tid2}/seat"),
+            Some(&owner_jwt),
+            Some(serde_json::json!({ "seat": 0, "buyin": 700, "display_name": "Boss" })),
+        )
+        .0,
+        200
+    );
+
+    // 1. GET /v1/clubs/{cid_a}/tables returns BOTH live tid2 and terminated tid1, excludes Club B's tid_b
+    let (st, list_json) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/clubs/{cid_a}/tables"),
+        Some(&owner_jwt),
+        None,
+    );
+    assert_eq!(st, 200, "list_json={list_json}");
+    let tbls = list_json["tables"].as_array().unwrap();
+    let returned_ids: Vec<u64> = tbls
+        .iter()
+        .map(|t| t["table_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(returned_ids.len(), 2);
+    assert_eq!(returned_ids[0], tid2); // Live first
+    assert_eq!(returned_ids[1], tid1); // Ended second
+    assert!(!returned_ids.contains(&tid_b));
+
+    // 2. Empty table_ids rejected (400)
+    let (st_empty, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/clubs/{cid_a}/ledger/combined"),
+        Some(&owner_jwt),
+        Some(serde_json::json!({ "table_ids": [] })),
+    );
+    assert_eq!(st_empty, 400);
+
+    // 3. Cross-club IDOR rejected (403)
+    let (st_idor, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/clubs/{cid_a}/ledger/combined"),
+        Some(&owner_jwt),
+        Some(serde_json::json!({ "table_ids": [tid1, tid_b] })),
+    );
+    assert_eq!(st_idor, 403);
+
+    // 4. Regular member rejected (403) while show_ledger_to_all defaults to false
+    let (st_member, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/clubs/{cid_a}/ledger/combined"),
+        Some(&member_jwt),
+        Some(serde_json::json!({ "table_ids": [tid1, tid2] })),
+    );
+    assert_eq!(st_member, 403);
+
+    // 5. Owner combines live + terminated accurately
+    let (st_comb, comb) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/clubs/{cid_a}/ledger/combined"),
+        Some(&owner_jwt),
+        Some(serde_json::json!({ "table_ids": [tid1, tid2] })),
+    );
+    assert_eq!(st_comb, 200, "comb={comb}");
+    assert_eq!(comb["table_count"], 2);
+    assert_eq!(comb["has_live_tables"], true);
+    assert_eq!(comb["total_buy_in"], 1200);
+    assert_eq!(comb["total_chips_out"], 1200);
+    let owner_row = comb["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["user_id"] == owner_id)
+        .unwrap();
+    assert_eq!(owner_row["chips_in"], 1200);
+    assert_eq!(owner_row["tables_played"], 2);
+    assert_eq!(owner_row["is_seated"], true);
+
+    handle.shutdown();
+}

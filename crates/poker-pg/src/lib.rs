@@ -36,5 +36,7 @@ pub use notification_repo::{
     PgNotificationRepo,
 };
 pub use pool::{connect_and_migrate, run_migrations, PgPoolConfig};
-pub use table_repo::{PersistedTableRecord, PgTableRepo, TableLedgerSessionRecord};
+pub use table_repo::{
+    ClubTableStatsRow, PersistedTableRecord, PgTableRepo, TableLedgerSessionRecord,
+};
 pub use wal_repo::PgWalStore;

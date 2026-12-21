@@ -572,9 +572,11 @@ impl From<ServerError> for ApiError {
 impl From<HistoryError> for ApiError {
     fn from(err: HistoryError) -> Self {
         match err {
-            HistoryError::NotFound => {
-                Self::new(StatusCode::NOT_FOUND, "not_found", "Hand history not found.")
-            }
+            HistoryError::NotFound => Self::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Hand history not found.",
+            ),
             HistoryError::NotParticipant => Self::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -585,9 +587,11 @@ impl From<HistoryError> for ApiError {
                 "history_error",
                 format!("You've reached the maximum of {limit} saved hands."),
             ),
-            HistoryError::InvalidShareSlug => {
-                Self::new(StatusCode::BAD_REQUEST, "history_error", "Invalid share link.")
-            }
+            HistoryError::InvalidShareSlug => Self::new(
+                StatusCode::BAD_REQUEST,
+                "history_error",
+                "Invalid share link.",
+            ),
         }
     }
 }
@@ -694,7 +698,10 @@ pub fn build_router(
             "/.well-known/apple-app-site-association",
             get(apple_app_site_association_handler),
         )
-        .route("/.well-known/assetlinks.json", get(android_assetlinks_handler))
+        .route(
+            "/.well-known/assetlinks.json",
+            get(android_assetlinks_handler),
+        )
         .route("/h/{slug}", get(public_share_handler))
         .route("/t/{room_code}", get(public_table_invite_landing_handler))
         .route("/join/{club_code}", get(public_club_invite_landing_handler))
@@ -720,6 +727,11 @@ pub fn build_router(
         .route(
             "/v1/clubs/{club_id}/ledger/tables",
             get(list_club_cycle_tables_handler),
+        )
+        .route("/v1/clubs/{club_id}/tables", get(list_club_tables_handler))
+        .route(
+            "/v1/clubs/{club_id}/ledger/combined",
+            post(combined_club_ledger_handler),
         )
         .route(
             "/v1/clubs/{club_id}/leaderboard",
@@ -811,8 +823,14 @@ pub fn build_router(
         .route("/v1/tables/active", get(list_active_tables_handler))
         .route("/v1/tables/terminated", get(list_terminated_tables_handler))
         .route("/v1/tables/club", post(launch_club_table_handler))
-        .route("/v1/tables/standalone", post(launch_standalone_table_handler))
-        .route("/v1/tables/quick-seat", post(launch_quick_seat_table_handler))
+        .route(
+            "/v1/tables/standalone",
+            post(launch_standalone_table_handler),
+        )
+        .route(
+            "/v1/tables/quick-seat",
+            post(launch_quick_seat_table_handler),
+        )
         .route(
             "/v1/tables/{id_or_code}",
             get(get_table_view_handler).delete(terminate_table_handler),
@@ -1594,27 +1612,44 @@ const fn format_variant_wire(variant: Variant) -> &'static str {
     }
 }
 
+fn format_readable_session_name(variant: Variant, ts_secs: u64) -> String {
+    let days_since_epoch = ts_secs / 86_400;
+    // 1970-01-01 was Thursday (index 4 where 0 = Sunday).
+    let weekday = match (days_since_epoch + 4) % 7 {
+        0 => "Sunday",
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        _ => "Saturday",
+    };
+    let hour = (ts_secs % 86_400) / 3_600;
+    let time_of_day = match hour {
+        5..=11 => "Morning",
+        12..=16 => "Afternoon",
+        17..=20 => "Evening",
+        _ => "Night",
+    };
+    let game = match variant {
+        Variant::Nlh => "Hold'em",
+        Variant::Plo4 => "Omaha",
+        Variant::Roe => "Mixed",
+    };
+    format!("{weekday} {time_of_day} {game}")
+}
+
 fn resolve_table_name(
     raw: Option<String>,
     variant: Variant,
-    small_blind: u64,
-    big_blind: u64,
+    _small_blind: u64,
+    _big_blind: u64,
     ts_secs: u64,
 ) -> String {
     if let Some(name) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return name.to_owned();
     }
-    let secs_in_day = ts_secs % 86_400;
-    let hours = secs_in_day / 3_600;
-    let minutes = (secs_in_day % 3_600) / 60;
-    format!(
-        "{} {}/{} • {:02}:{:02} UTC",
-        format_variant_wire(variant),
-        small_blind,
-        big_blind,
-        hours,
-        minutes
-    )
+    format_readable_session_name(variant, ts_secs)
 }
 
 fn render_card_html(card_idx: u8, highlight: bool, mini: bool) -> String {
@@ -1677,7 +1712,11 @@ fn render_shared_hand_html(
     let winners_title = if winner_names.is_empty() {
         "Hand Complete".to_owned()
     } else {
-        format!("{} won {}", escape_html(&winner_names.join(" & ")), replay.total_pot)
+        format!(
+            "{} won {}",
+            escape_html(&winner_names.join(" & ")),
+            replay.total_pot
+        )
     };
     let badge_class = if winning_hand.eq_ignore_ascii_case("Won without showdown") {
         "badge muted"
@@ -5556,28 +5595,28 @@ async fn get_table_ledger_handler(
         // Merge persisted closed sessions (if PG is present and table restarted) with live actor entries.
         let mut entries = snap.entries;
         if let Some(pg_tables) = &state.pg_tables {
-                if let Ok(pg_sessions) = pg_tables.list_table_sessions(tid).await {
-                    // Only add PG sessions whose closed_at_ms isn't already represented in actor's in-memory closed list.
-                    let existing_closed: std::collections::HashSet<(u64, u64)> = entries
-                        .iter()
-                        .filter(|e| !e.is_seated)
-                        .filter_map(|e| e.closed_at_ms.map(|ts| (e.user_id.0, ts)))
-                        .collect();
-                    for s in pg_sessions {
-                        if !existing_closed.contains(&(s.user_id.0, s.closed_at_ms)) {
-                            entries.push(crate::actor::TableLedgerSessionEntry {
-                                user_id: s.user_id,
-                                display_name: s.display_name,
-                                chips_in: s.chips_in,
-                                chips_out: s.chips_out,
-                                net_delta: s.net_delta,
-                                hands_played: s.hands_played,
-                                is_seated: false,
-                                closed_at_ms: Some(s.closed_at_ms),
-                            });
-                        }
+            if let Ok(pg_sessions) = pg_tables.list_table_sessions(tid).await {
+                // Only add PG sessions whose closed_at_ms isn't already represented in actor's in-memory closed list.
+                let existing_closed: std::collections::HashSet<(u64, u64)> = entries
+                    .iter()
+                    .filter(|e| !e.is_seated)
+                    .filter_map(|e| e.closed_at_ms.map(|ts| (e.user_id.0, ts)))
+                    .collect();
+                for s in pg_sessions {
+                    if !existing_closed.contains(&(s.user_id.0, s.closed_at_ms)) {
+                        entries.push(crate::actor::TableLedgerSessionEntry {
+                            user_id: s.user_id,
+                            display_name: s.display_name,
+                            chips_in: s.chips_in,
+                            chips_out: s.chips_out,
+                            net_delta: s.net_delta,
+                            hands_played: s.hands_played,
+                            is_seated: false,
+                            closed_at_ms: Some(s.closed_at_ms),
+                        });
                     }
                 }
+            }
         }
         let total_buy_in: u64 = entries.iter().map(|e| e.chips_in).sum();
         let total_chips_out: u64 = entries.iter().map(|e| e.chips_out).sum();
@@ -5708,6 +5747,541 @@ async fn get_table_ledger_handler(
         "not_found",
         "table not found",
     ))
+}
+
+#[derive(Deserialize)]
+struct ClubTablesQuery {
+    limit: Option<i64>,
+}
+
+async fn list_club_tables_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    Query(q): Query<ClubTablesQuery>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .clubs
+        .verify_table_join_eligible(AuthClubId(club_id), claims.sub)
+        .await?;
+
+    let limit = q.limit.unwrap_or(150).clamp(1, 250);
+    let can_floor_terminate = state
+        .handle
+        .services()
+        .clubs
+        .authorize_floor_action(
+            AuthClubId(club_id),
+            claims.sub,
+            FloorPermission::LaunchOrCloseTable,
+        )
+        .await
+        .is_ok();
+
+    let mut live_rows: Vec<(u64, serde_json::Value)> = Vec::new();
+    let mut ended_rows: Vec<(u64, serde_json::Value)> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for m in state.handle.list_active_tables() {
+        if m.club_id != Some(ClubId(club_id)) || m.is_quick_seat {
+            continue;
+        }
+        seen_ids.insert(m.table_id.0);
+        let ledger_snap = state
+            .handle
+            .snapshot_table_ledger_async(m.table_id)
+            .await
+            .ok();
+        let terminating = ledger_snap.as_ref().map(|s| s.terminating).unwrap_or(false);
+        let mut entries = ledger_snap.map(|s| s.entries).unwrap_or_default();
+        if let Some(pg_tables) = &state.pg_tables {
+            if let Ok(pg_sessions) = pg_tables.list_table_sessions(m.table_id).await {
+                let existing_closed: std::collections::HashSet<(u64, u64)> = entries
+                    .iter()
+                    .filter(|e| !e.is_seated)
+                    .filter_map(|e| e.closed_at_ms.map(|ts| (e.user_id.0, ts)))
+                    .collect();
+                for s in pg_sessions {
+                    if !existing_closed.contains(&(s.user_id.0, s.closed_at_ms)) {
+                        entries.push(crate::actor::TableLedgerSessionEntry {
+                            user_id: s.user_id,
+                            display_name: s.display_name,
+                            chips_in: s.chips_in,
+                            chips_out: s.chips_out,
+                            net_delta: s.net_delta,
+                            hands_played: s.hands_played,
+                            is_seated: false,
+                            closed_at_ms: Some(s.closed_at_ms),
+                        });
+                    }
+                }
+            }
+        }
+        let distinct_players: std::collections::HashSet<u64> =
+            entries.iter().map(|e| e.user_id.0).collect();
+        let total_buy_in: u64 = entries.iter().map(|e| e.chips_in).sum();
+        let hands_played: u64 = entries.iter().map(|e| e.hands_played as u64).sum();
+
+        let (
+            variant,
+            small_blind,
+            big_blind,
+            min_buyin,
+            max_buyin,
+            max_seats,
+            seated_players,
+            is_hero_seated,
+            is_hero_turn,
+        ) = if let Ok(view) = state
+            .handle
+            .project_table_view_async(m.table_id, None)
+            .await
+        {
+            let hero_seat = view
+                .seats
+                .iter()
+                .flatten()
+                .find(|s| s.player_id.0 == claims.sub.0 && !s.leaving_after_hand)
+                .map(|s| s.seat);
+            (
+                format_variant_wire(view.config.variant),
+                view.config.small_blind,
+                view.config.big_blind,
+                view.config.min_buyin,
+                view.config.max_buyin,
+                view.config.max_seats,
+                view.seats.iter().flatten().count(),
+                hero_seat.is_some(),
+                hero_seat.is_some() && view.acting_seat == hero_seat,
+            )
+        } else {
+            continue;
+        };
+
+        let can_terminate = can_floor_terminate || m.launched_by.0 == claims.sub.0;
+        let status = if terminating {
+            "Terminating"
+        } else {
+            "Running"
+        };
+        live_rows.push((
+            m.created_at_ms,
+            serde_json::json!({
+                "table_id": m.table_id.0,
+                "table_name": m.table_name,
+                "club_id": club_id,
+                "room_code": m.room_code,
+                "status": status,
+                "variant": variant,
+                "small_blind": small_blind,
+                "big_blind": big_blind,
+                "min_buyin": min_buyin,
+                "max_buyin": max_buyin,
+                "max_seats": max_seats,
+                "seated_players": seated_players,
+                "player_count": distinct_players.len().max(seated_players),
+                "total_buy_in": total_buy_in,
+                "hands_played": hands_played,
+                "created_at_ms": m.created_at_ms,
+                "terminated_at_ms": serde_json::Value::Null,
+                "is_hero_seated": is_hero_seated,
+                "is_hero_turn": is_hero_turn,
+                "can_terminate": can_terminate,
+                "terminating": terminating,
+            }),
+        ));
+    }
+
+    if let Some(pg_tables) = &state.pg_tables {
+        if let Ok(records) = pg_tables.list_club_tables(ClubId(club_id), limit).await {
+            for (rec, stats) in records {
+                if seen_ids.contains(&rec.table_id.0) || rec.status != "Terminated" {
+                    continue;
+                }
+                seen_ids.insert(rec.table_id.0);
+                let sort_ts = rec.terminated_at_ms.unwrap_or(rec.created_at_ms);
+                ended_rows.push((
+                    sort_ts,
+                    serde_json::json!({
+                        "table_id": rec.table_id.0,
+                        "table_name": rec.table_name,
+                        "club_id": club_id,
+                        "room_code": rec.room_code,
+                        "status": "Terminated",
+                        "variant": format_variant_wire(rec.config.variant),
+                        "small_blind": rec.config.small_blind,
+                        "big_blind": rec.config.big_blind,
+                        "min_buyin": rec.config.min_buyin,
+                        "max_buyin": rec.config.max_buyin,
+                        "max_seats": rec.config.max_seats,
+                        "seated_players": 0,
+                        "player_count": stats.player_count,
+                        "total_buy_in": stats.total_buy_in,
+                        "hands_played": stats.hands_played,
+                        "created_at_ms": rec.created_at_ms,
+                        "terminated_at_ms": rec.terminated_at_ms,
+                        "is_hero_seated": false,
+                        "is_hero_turn": false,
+                        "can_terminate": false,
+                        "terminating": false,
+                    }),
+                ));
+            }
+        }
+    }
+
+    for rec in state.handle.list_terminated_tables_in_memory() {
+        if rec.meta.club_id != Some(ClubId(club_id))
+            || rec.meta.is_quick_seat
+            || seen_ids.contains(&rec.meta.table_id.0)
+        {
+            continue;
+        }
+        seen_ids.insert(rec.meta.table_id.0);
+        let distinct_players: std::collections::HashSet<u64> =
+            rec.sessions.iter().map(|e| e.user_id.0).collect();
+        let total_buy_in: u64 = rec.sessions.iter().map(|e| e.chips_in).sum();
+        let hands_played: u64 = rec.sessions.iter().map(|e| e.hands_played as u64).sum();
+        let sort_ts = rec.terminated_at_ms;
+        ended_rows.push((
+            sort_ts,
+            serde_json::json!({
+                "table_id": rec.meta.table_id.0,
+                "table_name": rec.meta.table_name,
+                "club_id": club_id,
+                "room_code": rec.meta.room_code,
+                "status": "Terminated",
+                "variant": format_variant_wire(rec.config.variant),
+                "small_blind": rec.config.small_blind,
+                "big_blind": rec.config.big_blind,
+                "min_buyin": rec.config.min_buyin,
+                "max_buyin": rec.config.max_buyin,
+                "max_seats": rec.config.max_seats,
+                "seated_players": 0,
+                "player_count": distinct_players.len(),
+                "total_buy_in": total_buy_in,
+                "hands_played": hands_played,
+                "created_at_ms": rec.meta.created_at_ms,
+                "terminated_at_ms": rec.terminated_at_ms,
+                "is_hero_seated": false,
+                "is_hero_turn": false,
+                "can_terminate": false,
+                "terminating": false,
+            }),
+        ));
+    }
+
+    live_rows.sort_by_key(|a| std::cmp::Reverse(a.0));
+    ended_rows.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut tables: Vec<serde_json::Value> = live_rows
+        .into_iter()
+        .map(|(_, v)| v)
+        .chain(ended_rows.into_iter().map(|(_, v)| v))
+        .collect();
+    tables.truncate(limit as usize);
+
+    Ok(Json(serde_json::json!({
+        "club_id": club_id,
+        "tables": tables,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CombinedClubLedgerPayload {
+    table_ids: Vec<u64>,
+}
+
+async fn combined_club_ledger_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    State(state): State<ApiState>,
+    Json(body): Json<CombinedClubLedgerPayload>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+    authorize_view_club_ledger(&state, club_id, claims.sub).await?;
+
+    let mut seen_tids = std::collections::HashSet::new();
+    let mut table_ids = Vec::new();
+    for tid in body.table_ids {
+        if seen_tids.insert(tid) {
+            table_ids.push(tid);
+        }
+    }
+    if table_ids.is_empty() || table_ids.len() > 100 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_table_selection",
+            "Select between 1 and 100 tables to combine.",
+        ));
+    }
+
+    let mut member_nicknames: HashMap<u64, String> = HashMap::new();
+    let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
+    if let Some(pg_club) = &state.pg_club {
+        if let Ok(members) = pg_club
+            .list_club_members(AuthClubId(club_id), claims.sub)
+            .await
+        {
+            for m in members {
+                let nick = m.nickname.trim();
+                if !nick.is_empty() {
+                    member_nicknames.insert(m.user_id.0, nick.to_owned());
+                }
+            }
+        }
+    }
+    let club_name = resolve_club_name(&state, Some(ClubId(club_id)), &mut club_names).await;
+
+    struct CombinedPlayerAgg {
+        user_id: u64,
+        display_name: String,
+        chips_in: u64,
+        chips_out: u64,
+        net_delta: i64,
+        hands_played: u32,
+        sessions_count: u32,
+        tables_played: std::collections::HashSet<u64>,
+        is_seated: bool,
+    }
+
+    let mut by_user: std::collections::BTreeMap<u64, CombinedPlayerAgg> =
+        std::collections::BTreeMap::new();
+    let mut table_summaries: Vec<serde_json::Value> = Vec::with_capacity(table_ids.len());
+    let mut has_live_tables = false;
+    let mut total_buy_in: u64 = 0;
+    let mut total_chips_out: u64 = 0;
+
+    for tid_u64 in table_ids {
+        let tid = poker_core::TableId(tid_u64);
+        let (
+            table_name,
+            status,
+            variant,
+            small_blind,
+            big_blind,
+            created_at_ms,
+            terminated_at_ms,
+            entries,
+        ) = if let Some(meta) = state.handle.table_metadata(tid) {
+            if meta.club_id != Some(ClubId(club_id)) || meta.is_quick_seat {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "cross_club_table",
+                    "Selected table does not belong to this club.",
+                ));
+            }
+            let view = state.handle.project_table_view_async(tid, None).await?;
+            let snap = state.handle.snapshot_table_ledger_async(tid).await?;
+            let mut entries = snap.entries;
+            if let Some(pg_tables) = &state.pg_tables {
+                if let Ok(pg_sessions) = pg_tables.list_table_sessions(tid).await {
+                    let existing_closed: std::collections::HashSet<(u64, u64)> = entries
+                        .iter()
+                        .filter(|e| !e.is_seated)
+                        .filter_map(|e| e.closed_at_ms.map(|ts| (e.user_id.0, ts)))
+                        .collect();
+                    for s in pg_sessions {
+                        if !existing_closed.contains(&(s.user_id.0, s.closed_at_ms)) {
+                            entries.push(crate::actor::TableLedgerSessionEntry {
+                                user_id: s.user_id,
+                                display_name: s.display_name,
+                                chips_in: s.chips_in,
+                                chips_out: s.chips_out,
+                                net_delta: s.net_delta,
+                                hands_played: s.hands_played,
+                                is_seated: false,
+                                closed_at_ms: Some(s.closed_at_ms),
+                            });
+                        }
+                    }
+                }
+            }
+            has_live_tables = true;
+            let status = if snap.terminating {
+                "Terminating"
+            } else {
+                "Running"
+            };
+            (
+                meta.table_name,
+                status,
+                format_variant_wire(view.config.variant),
+                view.config.small_blind,
+                view.config.big_blind,
+                meta.created_at_ms,
+                None,
+                entries,
+            )
+        } else if let Some(rec) = match &state.pg_tables {
+            Some(pg_tables) => pg_tables.get_table_record(tid).await.ok().flatten(),
+            None => None,
+        } {
+            if rec.club_id != Some(ClubId(club_id)) || rec.is_quick_seat {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "cross_club_table",
+                    "Selected table does not belong to this club.",
+                ));
+            }
+            let pg_sessions = state
+                .pg_tables
+                .as_ref()
+                .map(|pg| pg.list_table_sessions(tid))
+                .expect("pg_tables checked")
+                .await
+                .unwrap_or_default();
+            let entries: Vec<crate::actor::TableLedgerSessionEntry> = pg_sessions
+                .into_iter()
+                .map(|s| crate::actor::TableLedgerSessionEntry {
+                    user_id: s.user_id,
+                    display_name: s.display_name,
+                    chips_in: s.chips_in,
+                    chips_out: s.chips_out,
+                    net_delta: s.net_delta,
+                    hands_played: s.hands_played,
+                    is_seated: false,
+                    closed_at_ms: Some(s.closed_at_ms),
+                })
+                .collect();
+            (
+                rec.table_name,
+                "Terminated",
+                format_variant_wire(rec.config.variant),
+                rec.config.small_blind,
+                rec.config.big_blind,
+                rec.created_at_ms,
+                rec.terminated_at_ms,
+                entries,
+            )
+        } else if let Some(rec) = state.handle.get_terminated_table_in_memory(tid) {
+            if rec.meta.club_id != Some(ClubId(club_id)) || rec.meta.is_quick_seat {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "cross_club_table",
+                    "Selected table does not belong to this club.",
+                ));
+            }
+            (
+                rec.meta.table_name,
+                "Terminated",
+                format_variant_wire(rec.config.variant),
+                rec.config.small_blind,
+                rec.config.big_blind,
+                rec.meta.created_at_ms,
+                Some(rec.terminated_at_ms),
+                rec.sessions,
+            )
+        } else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "One or more selected tables could not be found.",
+            ));
+        };
+
+        let tbl_players: std::collections::HashSet<u64> =
+            entries.iter().map(|e| e.user_id.0).collect();
+        let tbl_in: u64 = entries.iter().map(|e| e.chips_in).sum();
+        let tbl_out: u64 = entries.iter().map(|e| e.chips_out).sum();
+        let tbl_hands: u64 = entries.iter().map(|e| e.hands_played as u64).sum();
+        total_buy_in = total_buy_in.saturating_add(tbl_in);
+        total_chips_out = total_chips_out.saturating_add(tbl_out);
+
+        for e in entries {
+            let agg = by_user
+                .entry(e.user_id.0)
+                .or_insert_with(|| CombinedPlayerAgg {
+                    user_id: e.user_id.0,
+                    display_name: member_nicknames
+                        .get(&e.user_id.0)
+                        .cloned()
+                        .unwrap_or_else(|| e.display_name.clone()),
+                    chips_in: 0,
+                    chips_out: 0,
+                    net_delta: 0,
+                    hands_played: 0,
+                    sessions_count: 0,
+                    tables_played: std::collections::HashSet::new(),
+                    is_seated: false,
+                });
+            if !member_nicknames.contains_key(&e.user_id.0)
+                && !e.display_name.is_empty()
+                && !e.display_name.starts_with("Player #")
+            {
+                agg.display_name = e.display_name;
+            }
+            agg.chips_in = agg.chips_in.saturating_add(e.chips_in);
+            agg.chips_out = agg.chips_out.saturating_add(e.chips_out);
+            agg.net_delta = agg.net_delta.saturating_add(e.net_delta);
+            agg.hands_played = agg.hands_played.saturating_add(e.hands_played);
+            agg.sessions_count = agg.sessions_count.saturating_add(1);
+            agg.tables_played.insert(tid_u64);
+            if e.is_seated {
+                agg.is_seated = true;
+            }
+        }
+
+        table_summaries.push(serde_json::json!({
+            "table_id": tid_u64,
+            "table_name": table_name,
+            "status": status,
+            "variant": variant,
+            "small_blind": small_blind,
+            "big_blind": big_blind,
+            "created_at_ms": created_at_ms,
+            "terminated_at_ms": terminated_at_ms,
+            "player_count": tbl_players.len(),
+            "total_buy_in": tbl_in,
+            "total_chips_out": tbl_out,
+            "hands_played": tbl_hands,
+        }));
+    }
+
+    let mut sorted: Vec<CombinedPlayerAgg> = by_user.into_values().collect();
+    sorted.sort_by(|a, b| {
+        b.net_delta
+            .cmp(&a.net_delta)
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+    let player_rows: Vec<serde_json::Value> = sorted
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "user_id": r.user_id,
+                "display_name": format_display_name_for_read(&r.display_name),
+                "chips_in": r.chips_in,
+                "chips_out": r.chips_out,
+                "net_delta": r.net_delta,
+                "hands_played": r.hands_played,
+                "sessions_count": r.sessions_count,
+                "tables_played": r.tables_played.len(),
+                "is_seated": r.is_seated,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "club_id": club_id,
+        "club_name": club_name,
+        "table_count": table_summaries.len(),
+        "has_live_tables": has_live_tables,
+        "total_buy_in": total_buy_in,
+        "total_chips_out": total_chips_out,
+        "net_check": total_chips_out as i64 - total_buy_in as i64,
+        "tables": table_summaries,
+        "rows": player_rows,
+    }))
+    .into_response())
 }
 
 async fn list_active_tables_handler(
@@ -5878,6 +6452,7 @@ async fn list_active_tables_handler(
                 "can_terminate": can_terminate,
                 "terminating": terminating,
                 "is_quick_seat": m.is_quick_seat,
+                "created_at_ms": m.created_at_ms,
             }));
         }
     }
@@ -6815,7 +7390,9 @@ fn build_hand_replay_json(
     };
     let evaluated_winner_a = eval_for_board(&replay.board_a, board_a_seats_ref);
     let had_showdown = !winning_categories.is_empty()
-        || (replay.board_a.len() >= 5 && revealed_player_count >= 2 && evaluated_winner_a.is_some());
+        || (replay.board_a.len() >= 5
+            && revealed_player_count >= 2
+            && evaluated_winner_a.is_some());
     let winning_cards: Vec<u8> = evaluated_winner_a
         .map(|ev| ev.best_five.iter().map(|c| c.0).collect())
         .unwrap_or_default();
@@ -8126,7 +8703,10 @@ mod tests {
         let tid = created_json["table_id"].as_u64().unwrap();
         let table_name = created_json["table_name"].as_str().unwrap();
         let lower_name = table_name.to_ascii_lowercase();
-        assert_ne!(tid, _private_tid.0, "Quick Seat must never match private tables");
+        assert_ne!(
+            tid, _private_tid.0,
+            "Quick Seat must never match private tables"
+        );
         assert_eq!(table_name, "NLH 10/20");
         assert!(!lower_name.contains("ai"));
         assert!(!lower_name.contains("bot"));
@@ -8267,5 +8847,36 @@ mod tests {
         .unwrap();
         assert_eq!(del2_json["terminated"], true);
         assert_eq!(handle.quick_seat_table_count(), 0);
+    }
+
+    #[test]
+    fn resolve_table_name_uses_readable_day_time_and_game() {
+        use super::{resolve_table_name, Variant};
+        // 1970-01-01 18:00 UTC -> Thursday Evening Mixed
+        assert_eq!(
+            resolve_table_name(None, Variant::Roe, 10, 20, 18 * 3_600),
+            "Thursday Evening Mixed"
+        );
+        // 1970-01-02 22:00 UTC -> Friday Night Hold'em
+        assert_eq!(
+            resolve_table_name(
+                Some("   ".to_owned()),
+                Variant::Nlh,
+                25,
+                50,
+                86_400 + 22 * 3_600
+            ),
+            "Friday Night Hold'em"
+        );
+        // 1970-01-04 14:00 UTC -> Sunday Afternoon Omaha
+        assert_eq!(
+            resolve_table_name(None, Variant::Plo4, 5, 10, 3 * 86_400 + 14 * 3_600),
+            "Sunday Afternoon Omaha"
+        );
+        // Custom name is preserved trimmed
+        assert_eq!(
+            resolve_table_name(Some("  Main Game  ".to_owned()), Variant::Nlh, 10, 20, 0),
+            "Main Game"
+        );
     }
 }

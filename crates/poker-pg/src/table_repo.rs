@@ -153,6 +153,19 @@ impl From<TableConfigDto> for TableConfig {
     }
 }
 
+/// Persisted table metadata paired with aggregated session stats for club table lists.
+#[derive(Debug, Clone, Default)]
+pub struct ClubTableStatsRow {
+    /// Distinct players who bought into this table.
+    pub player_count: u64,
+    /// Total chips bought in across all recorded sessions.
+    pub total_buy_in: u64,
+    /// Total chips cashed out across all recorded sessions.
+    pub total_chips_out: u64,
+    /// Total hands played summed across recorded sessions.
+    pub hands_played: u64,
+}
+
 /// PostgreSQL repository for durable active table metadata.
 pub struct PgTableRepo {
     pool: PgPool,
@@ -251,59 +264,116 @@ impl PgTableRepo {
         }
     }
 
+    /// List non-quick-seat tables belonging to `club_id` with aggregated session stats,
+    /// ordered live-first then newest-first.
+    pub async fn list_club_tables(
+        &self,
+        club_id: ClubId,
+        limit: i64,
+    ) -> Result<Vec<(PersistedTableRecord, ClubTableStatsRow)>, String> {
+        let rows = sqlx::query(
+            "SELECT t.table_id, t.table_name, t.club_id, t.owner_id, t.launched_by,
+                    t.tier, t.region, t.room_code, t.config_json, t.created_at_ms,
+                    t.status, t.terminated_at_ms, t.pending_terminate,
+                    t.pending_chip_requests_json, t.next_chip_request_id, t.is_quick_seat,
+                    COALESCE(s.player_count, 0)::BIGINT AS player_count,
+                    COALESCE(s.total_buy_in, 0)::BIGINT AS total_buy_in,
+                    COALESCE(s.total_chips_out, 0)::BIGINT AS total_chips_out,
+                    COALESCE(s.hands_played, 0)::BIGINT AS hands_played
+             FROM active_tables t
+             LEFT JOIN (
+                 SELECT table_id,
+                        COUNT(DISTINCT user_id) AS player_count,
+                        COALESCE(SUM(chips_in), 0)::BIGINT AS total_buy_in,
+                        COALESCE(SUM(chips_out), 0)::BIGINT AS total_chips_out,
+                        COALESCE(SUM(hands_played), 0)::BIGINT AS hands_played
+                 FROM table_ledger_sessions
+                 WHERE club_id = $1
+                 GROUP BY table_id
+             ) s ON s.table_id = t.table_id
+             WHERE t.club_id = $1 AND t.is_quick_seat = FALSE
+             ORDER BY (CASE WHEN t.status = 'Active' THEN 0 ELSE 1 END) ASC,
+                      COALESCE(t.terminated_at_ms, t.created_at_ms) DESC
+             LIMIT $2",
+        )
+        .bind(club_id.0 as i64)
+        .bind(limit.clamp(1, 250))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list_club_tables: {e}"))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let rec = Self::decode_table_row(row)?;
+            let player_count: i64 = row.try_get("player_count").unwrap_or(0);
+            let total_buy_in: i64 = row.try_get("total_buy_in").unwrap_or(0);
+            let total_chips_out: i64 = row.try_get("total_chips_out").unwrap_or(0);
+            let hands_played: i64 = row.try_get("hands_played").unwrap_or(0);
+            out.push((
+                rec,
+                ClubTableStatsRow {
+                    player_count: player_count.max(0) as u64,
+                    total_buy_in: total_buy_in.max(0) as u64,
+                    total_chips_out: total_chips_out.max(0) as u64,
+                    hands_played: hands_played.max(0) as u64,
+                },
+            ));
+        }
+        Ok(out)
+    }
+
+    fn decode_table_row(row: &sqlx::postgres::PgRow) -> Result<PersistedTableRecord, String> {
+        let tid: i64 = row.try_get("table_id").map_err(|e| format!("{e}"))?;
+        let table_name: String = row.try_get("table_name").map_err(|e| format!("{e}"))?;
+        let club_id: Option<i64> = row.try_get("club_id").map_err(|e| format!("{e}"))?;
+        let owner_id: i64 = row.try_get("owner_id").map_err(|e| format!("{e}"))?;
+        let launched_by: i64 = row.try_get("launched_by").map_err(|e| format!("{e}"))?;
+        let tier_str: String = row.try_get("tier").map_err(|e| format!("{e}"))?;
+        let region: String = row.try_get("region").map_err(|e| format!("{e}"))?;
+        let room_code: Option<String> = row.try_get("room_code").map_err(|e| format!("{e}"))?;
+        let cfg_val: serde_json::Value = row.try_get("config_json").map_err(|e| format!("{e}"))?;
+        let created_at_ms: i64 = row.try_get("created_at_ms").map_err(|e| format!("{e}"))?;
+        let status: String = row
+            .try_get("status")
+            .unwrap_or_else(|_| "Active".to_owned());
+        let terminated_at_ms: Option<i64> = row.try_get("terminated_at_ms").ok().flatten();
+        let pending_terminate: bool = row.try_get("pending_terminate").unwrap_or(false);
+        let pending_chip_requests_json: serde_json::Value = row
+            .try_get("pending_chip_requests_json")
+            .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+        let next_chip_request_id: i64 = row.try_get("next_chip_request_id").unwrap_or(1);
+        let is_quick_seat: bool = row.try_get("is_quick_seat").unwrap_or(false);
+
+        let cfg_dto: TableConfigDto =
+            serde_json::from_value(cfg_val).map_err(|e| format!("decode config_json: {e}"))?;
+        Ok(PersistedTableRecord {
+            table_id: TableId(tid as u64),
+            table_name,
+            club_id: club_id.map(|c| ClubId(c as u64)),
+            owner_id: UserId(owner_id as u64),
+            launched_by: UserId(launched_by as u64),
+            tier: if tier_str == "Pro" {
+                TableTier::Pro
+            } else {
+                TableTier::Standard
+            },
+            region,
+            room_code,
+            config: cfg_dto.into(),
+            created_at_ms: created_at_ms as u64,
+            status,
+            terminated_at_ms: terminated_at_ms.map(|v| v as u64),
+            pending_terminate,
+            pending_chip_requests_json,
+            next_chip_request_id: next_chip_request_id.max(1) as u64,
+            is_quick_seat,
+        })
+    }
+
     fn decode_table_rows(
         rows: Vec<sqlx::postgres::PgRow>,
     ) -> Result<Vec<PersistedTableRecord>, String> {
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let tid: i64 = row.try_get("table_id").map_err(|e| format!("{e}"))?;
-            let table_name: String = row.try_get("table_name").map_err(|e| format!("{e}"))?;
-            let club_id: Option<i64> = row.try_get("club_id").map_err(|e| format!("{e}"))?;
-            let owner_id: i64 = row.try_get("owner_id").map_err(|e| format!("{e}"))?;
-            let launched_by: i64 = row.try_get("launched_by").map_err(|e| format!("{e}"))?;
-            let tier_str: String = row.try_get("tier").map_err(|e| format!("{e}"))?;
-            let region: String = row.try_get("region").map_err(|e| format!("{e}"))?;
-            let room_code: Option<String> = row.try_get("room_code").map_err(|e| format!("{e}"))?;
-            let cfg_val: serde_json::Value =
-                row.try_get("config_json").map_err(|e| format!("{e}"))?;
-            let created_at_ms: i64 = row.try_get("created_at_ms").map_err(|e| format!("{e}"))?;
-            let status: String = row
-                .try_get("status")
-                .unwrap_or_else(|_| "Active".to_owned());
-            let terminated_at_ms: Option<i64> = row.try_get("terminated_at_ms").ok().flatten();
-            let pending_terminate: bool = row.try_get("pending_terminate").unwrap_or(false);
-            let pending_chip_requests_json: serde_json::Value = row
-                .try_get("pending_chip_requests_json")
-                .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
-            let next_chip_request_id: i64 = row.try_get("next_chip_request_id").unwrap_or(1);
-            let is_quick_seat: bool = row.try_get("is_quick_seat").unwrap_or(false);
-
-            let cfg_dto: TableConfigDto =
-                serde_json::from_value(cfg_val).map_err(|e| format!("decode config_json: {e}"))?;
-            out.push(PersistedTableRecord {
-                table_id: TableId(tid as u64),
-                table_name,
-                club_id: club_id.map(|c| ClubId(c as u64)),
-                owner_id: UserId(owner_id as u64),
-                launched_by: UserId(launched_by as u64),
-                tier: if tier_str == "Pro" {
-                    TableTier::Pro
-                } else {
-                    TableTier::Standard
-                },
-                region,
-                room_code,
-                config: cfg_dto.into(),
-                created_at_ms: created_at_ms as u64,
-                status,
-                terminated_at_ms: terminated_at_ms.map(|v| v as u64),
-                pending_terminate,
-                pending_chip_requests_json,
-                next_chip_request_id: next_chip_request_id.max(1) as u64,
-                is_quick_seat,
-            });
-        }
-        Ok(out)
+        rows.iter().map(Self::decode_table_row).collect()
     }
 
     /// Persist updated runtime table metadata (`pending_terminate`, `pending_chip_requests`).
