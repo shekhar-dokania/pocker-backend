@@ -1198,6 +1198,7 @@ struct QuickSeatPlayerMeter {
     active_elapsed_ms: u64,
     next_tick_index: u64,
     activated: bool,
+    retry_after_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1588,21 +1589,59 @@ impl TableActor {
                     }
                 }
             }
-            for seat in self.wal.state().seats.iter().flatten() {
-                if !crate::quick_seat_bots::is_quick_seat_bot_id(seat.player_id) {
-                    let b_tid = poker_billing::TableId::from(format!(
-                        "qs:{}:{}:recovered",
-                        self.metadata.table_id.0, seat.player_id.0
-                    ));
-                    self.quick_seat_player_meters
-                        .entry(seat.player_id)
-                        .or_insert(QuickSeatPlayerMeter {
-                            billing_table_id: b_tid,
-                            active_elapsed_ms: 0,
-                            next_tick_index: 0,
-                            activated: true,
-                        });
+            let seated_humans: Vec<UserId> = self
+                .wal
+                .state()
+                .seats
+                .iter()
+                .flatten()
+                .filter(|s| !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id))
+                .map(|s| s.player_id)
+                .collect();
+            for uid in seated_humans {
+                if self.quick_seat_player_meters.contains_key(&uid) {
+                    continue;
                 }
+                let b_tid = poker_billing::TableId::from(format!(
+                    "qs:{}:{}:rec:{}",
+                    self.metadata.table_id.0, uid.0, recovery_now_ms
+                ));
+                let uid_str = poker_billing::UserId::from(uid.0.to_string());
+                let activated = match self
+                    .ports
+                    .billing
+                    .preflight_table_launch(poker_billing::LaunchBillingCheck {
+                        owner_id: uid_str.clone(),
+                        launched_by: uid_str,
+                        club_id: None,
+                        table_id: b_tid.clone(),
+                        tier: TableTier::Standard,
+                        region: Some(RegionId::from(self.metadata.region.clone())),
+                        timestamp_secs: now_secs(),
+                    })
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            table_id = self.metadata.table_id.0,
+                            user_id = uid.0,
+                            ?err,
+                            "quick seat recovery billing preflight failed"
+                        );
+                        false
+                    }
+                };
+                self.quick_seat_player_meters.insert(
+                    uid,
+                    QuickSeatPlayerMeter {
+                        billing_table_id: b_tid,
+                        active_elapsed_ms: 0,
+                        next_tick_index: 0,
+                        activated,
+                        retry_after_ms: 0,
+                    },
+                );
             }
         }
 
@@ -2482,6 +2521,7 @@ impl TableActor {
                         active_elapsed_ms: 0,
                         next_tick_index: 0,
                         activated: false,
+                        retry_after_ms: 0,
                     },
                 );
                 self.last_quick_seat_billing_ms = t_ms;
@@ -5452,6 +5492,7 @@ impl TableActor {
                     active_elapsed_ms: 0,
                     next_tick_index: 0,
                     activated: false,
+                    retry_after_ms: 0,
                 },
             );
             return Ok(QuickSeatJoinOutcome::SeatedImmediately(seat));
@@ -5499,6 +5540,7 @@ impl TableActor {
                     active_elapsed_ms: 0,
                     next_tick_index: 0,
                     activated: false,
+                    retry_after_ms: 0,
                 },
             );
             return Ok(QuickSeatJoinOutcome::SeatedImmediately(seat));
@@ -5541,6 +5583,7 @@ impl TableActor {
                     active_elapsed_ms: 0,
                     next_tick_index: 0,
                     activated: false,
+                    retry_after_ms: 0,
                 },
             );
             return Ok(QuickSeatJoinOutcome::QueuedForNextHand);
@@ -5659,7 +5702,7 @@ impl TableActor {
         let mut due_charges: Vec<(UserId, poker_billing::TableId, u64)> = Vec::new();
         for uid in active_humans {
             if let Some(meter) = self.quick_seat_player_meters.get_mut(&uid) {
-                if !meter.activated {
+                if !meter.activated || cur_ms < meter.retry_after_ms {
                     continue;
                 }
                 meter.active_elapsed_ms = meter.active_elapsed_ms.saturating_add(elapsed_ms);
@@ -5748,6 +5791,9 @@ impl TableActor {
                 }
                 Err(e) => {
                     crate::telemetry::inc_billing_tick_failure();
+                    if let Some(meter) = self.quick_seat_player_meters.get_mut(&uid) {
+                        meter.retry_after_ms = cur_ms.saturating_add(60_000);
+                    }
                     tracing::warn!(table_id = self.metadata.table_id.0, user_id = uid.0, error = ?e, "quick seat billing tick failed");
                 }
             }

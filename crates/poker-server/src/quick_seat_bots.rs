@@ -976,8 +976,8 @@ pub struct QuickSeatBotController {
     recent_chat_log: VecDeque<String>,
     /// Normalized recent opponent text phrases for deduplication (capped at 15).
     recent_bot_phrases: VecDeque<String>,
-    /// Whether an async LLM chat request is currently in flight for this table.
-    llm_in_flight: bool,
+    /// Timestamp when an async LLM chat request started (`None` when idle; auto-heals after 15s).
+    llm_in_flight_since_ms: Option<u64>,
     /// Timestamp of the last LLM call initiated on this table.
     last_llm_call_at_ms: u64,
     /// Sliding 1-hour window of LLM call timestamps on this table.
@@ -1046,7 +1046,7 @@ impl QuickSeatBotController {
             last_hand_summary: None,
             recent_chat_log: VecDeque::with_capacity(10),
             recent_bot_phrases: VecDeque::with_capacity(15),
-            llm_in_flight: false,
+            llm_in_flight_since_ms: None,
             last_llm_call_at_ms: 0,
             llm_calls_window: VecDeque::with_capacity(30),
         }
@@ -1154,6 +1154,26 @@ impl QuickSeatBotController {
                     self.allocated_ids.push(seat.player_id);
                 }
                 avatar_entries.push((seat.player_id, av));
+            }
+        }
+        // Ensure a recovered table always has at least one Social seat so chat never goes dead.
+        let seated_bot_uids: Vec<UserId> = state
+            .seats
+            .iter()
+            .flatten()
+            .filter(|s| is_quick_seat_bot_id(s.player_id))
+            .map(|s| s.player_id)
+            .collect();
+        if !seated_bot_uids.is_empty()
+            && !seated_bot_uids.iter().any(|uid| {
+                self.sessions
+                    .get(uid)
+                    .is_some_and(|s| s.chattiness == ChatChattiness::Social)
+            })
+        {
+            let pick = seated_bot_uids[(self.rng.next_u32() as usize) % seated_bot_uids.len()];
+            if let Some(sess) = self.sessions.get_mut(&pick) {
+                sess.chattiness = ChatChattiness::Social;
             }
         }
         if self.next_join_at_ms.is_none() {
@@ -1439,11 +1459,16 @@ impl QuickSeatBotController {
     }
 
     /// Returns `true` if a new async LLM chat call is allowed under cooldown and hourly caps.
+    /// Automatically clears stale `llm_in_flight_since_ms` flags older than 15s so chat can never
+    /// permanently wedge.
     pub fn can_start_llm_call(&mut self, now_ms: u64, is_hero_chat: bool) -> bool {
-        if self.llm_in_flight {
-            return false;
+        if let Some(started_at) = self.llm_in_flight_since_ms {
+            if now_ms < started_at.saturating_add(15_000) {
+                return false;
+            }
+            self.llm_in_flight_since_ms = None;
         }
-        let cooldown_ms = if is_hero_chat { 10_000 } else { 25_000 };
+        let cooldown_ms = if is_hero_chat { 5_000 } else { 25_000 };
         if self.last_llm_call_at_ms > 0 && now_ms < self.last_llm_call_at_ms.saturating_add(cooldown_ms)
         {
             return false;
@@ -1452,19 +1477,19 @@ impl QuickSeatBotController {
         while self.llm_calls_window.front().is_some_and(|&t| t < cutoff) {
             self.llm_calls_window.pop_front();
         }
-        self.llm_calls_window.len() < 40
+        self.llm_calls_window.len() < 120
     }
 
     /// Marks an async LLM call as started for rate-limiting and concurrency control.
     pub fn mark_llm_call_started(&mut self, now_ms: u64) {
-        self.llm_in_flight = true;
+        self.llm_in_flight_since_ms = Some(now_ms);
         self.last_llm_call_at_ms = now_ms;
         self.llm_calls_window.push_back(now_ms);
     }
 
     /// Marks the active async LLM call as completed.
     pub fn finish_llm_call(&mut self) {
-        self.llm_in_flight = false;
+        self.llm_in_flight_since_ms = None;
     }
 
     /// Schedules a validated LLM reply once it returns from the async task, absorbing API
@@ -1593,10 +1618,14 @@ impl QuickSeatBotController {
         now_ms: u64,
         llm_enabled: bool,
     ) -> QuickSeatChatDispatch {
-        if self.pending_chat.is_some()
-            || (self.last_bot_chat_at_ms > 0
-                && now_ms < self.last_bot_chat_at_ms.saturating_add(10_000))
+        if self.pending_chat.is_some() {
+            tracing::info!(reason = "pending_chat", "quick seat hero chat reply skipped");
+            return QuickSeatChatDispatch::None;
+        }
+        if self.last_bot_chat_at_ms > 0
+            && now_ms < self.last_bot_chat_at_ms.saturating_add(2_500)
         {
+            tracing::info!(reason = "cooldown", "quick seat hero chat reply skipped");
             return QuickSeatChatDispatch::None;
         }
         let lower = hero_text.trim().to_ascii_lowercase();
@@ -1799,15 +1828,25 @@ impl QuickSeatBotController {
             let pick = if !cands.is_empty() {
                 Some(cands[(self.rng.next_u32() as usize) % cands.len()].clone())
             } else {
-                None
+                // If all talkative seats rotated out, promote one active seat to Social so
+                // the table never becomes permanently mute.
+                let mut promoted =
+                    active_bots[(self.rng.next_u32() as usize) % active_bots.len()].clone();
+                if let Some(sess) = self.sessions.get_mut(&promoted.1) {
+                    sess.chattiness = ChatChattiness::Social;
+                }
+                promoted.3 = ChatChattiness::Social;
+                Some(promoted)
             };
             (pick, None, 95, None)
         };
 
         let Some((seat, user_id, display_name, chattiness, _voice)) = target else {
+            tracing::info!(reason = "no_target", "quick seat hero chat reply skipped");
             return QuickSeatChatDispatch::None;
         };
         if (self.rng.next_u32() % 100) >= reply_chance {
+            tracing::info!(reason = "roll_missed", speaker = %display_name, "quick seat hero chat reply skipped");
             return QuickSeatChatDispatch::None;
         }
 
@@ -1855,6 +1894,11 @@ impl QuickSeatBotController {
 
         // Local exact-intent fallback only (freeform unmatched text stays naturally silent).
         let Some(text) = fallback_text else {
+            tracing::info!(
+                reason = if llm_enabled { "llm_rate_limited" } else { "no_local_fallback" },
+                speaker = %display_name,
+                "quick seat hero chat reply skipped"
+            );
             return QuickSeatChatDispatch::None;
         };
         let content = PendingQuickSeatChatContent::Text(text);
@@ -2664,7 +2708,18 @@ impl QuickSeatBotController {
                 .clamp(state.config.min_buyin, state.config.max_buyin);
                 let user_id = allocate_quick_seat_opponent_id();
                 self.personas.insert(user_id, persona);
-                let chattiness = sample_chattiness(&mut self.rng);
+                let has_social = state.seats.iter().flatten().any(|s| {
+                    is_quick_seat_bot_id(s.player_id)
+                        && self
+                            .sessions
+                            .get(&s.player_id)
+                            .is_some_and(|x| x.chattiness == ChatChattiness::Social)
+                });
+                let chattiness = if has_social {
+                    sample_chattiness(&mut self.rng)
+                } else {
+                    ChatChattiness::Social
+                };
                 let voice = sample_voice_style(&mut self.rng);
                 self.sessions.insert(
                     user_id,
@@ -4401,9 +4456,11 @@ mod tests {
         assert_eq!(req.speaker_own_cards.as_deref(), Some("7s 6s"));
         // Rate limit blocks immediate second call while in flight.
         assert!(!ctrl.can_start_llm_call(6_000, true));
+        // Stale in-flight flag self-heals after 15s even without finish_llm_call().
+        assert!(ctrl.can_start_llm_call(21_000, true));
         ctrl.finish_llm_call();
-        assert!(!ctrl.can_start_llm_call(12_000, true)); // inside 10s cooldown
-        assert!(ctrl.can_start_llm_call(16_000, true)); // past 10s cooldown
+        assert!(!ctrl.can_start_llm_call(8_000, true)); // inside 5s cooldown
+        assert!(ctrl.can_start_llm_call(11_000, true)); // past 5s cooldown
 
         // 3. Compliment "nh" targets the hand winner (Vikram), not a random bystander.
         let mut nh_sender = None;

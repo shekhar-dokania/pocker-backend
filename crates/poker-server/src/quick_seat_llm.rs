@@ -9,8 +9,8 @@ use std::time::Duration;
 use poker_core::UserId;
 use serde::{Deserialize, Serialize};
 
-/// Default latest Gemini Flash-Lite model ID used for Quick Seat organic chat.
-pub const DEFAULT_QUICK_SEAT_LLM_MODEL: &str = "gemini-3.5-flash-lite";
+/// Default fastest low-cost Gemini Flash-Lite model ID used for Quick Seat organic chat.
+pub const DEFAULT_QUICK_SEAT_LLM_MODEL: &str = "gemini-3.1-flash-lite";
 
 /// Default HTTP request timeout (ms) for a single Gemini Flash-Lite call.
 /// `gemini-3.5-flash-lite` routinely takes ~4.5-7s per call, which fits naturally
