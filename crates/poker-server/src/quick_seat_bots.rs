@@ -10,6 +10,10 @@ use poker_eval::{
     eval_5, eval_nlh_7, eval_plo4, plo_max_street_bet, Card, ChaCha20Rng, HandCategory,
 };
 
+use crate::quick_seat_llm::{
+    normalize_phrase, ChatVoiceStyle, QuickSeatLlmRequest, QuickSeatLlmTrigger,
+};
+
 /// Starting synthetic `UserId` reserved for Quick Seat opponents.
 /// Positive `i64` and exact in JSON (`< 2^53`), completely disjoint from real `users.user_id`.
 pub const QUICK_SEAT_BOT_ID_BASE: u64 = 900_000_000_000_001;
@@ -414,6 +418,11 @@ pub enum QuickSeatRosterAction {
         /// Optional greeting line to send shortly after sitting down.
         greeting_chat: Option<PendingQuickSeatChat>,
     },
+    /// Say goodbye visibly while still seated, before vacating the seat a few seconds later.
+    SayFarewell {
+        /// Farewell chat line to broadcast immediately.
+        chat: PendingQuickSeatChat,
+    },
     /// Have an opponent stand up and cash out.
     StandUpOpponent {
         /// Target opponent user ID.
@@ -444,10 +453,350 @@ pub enum QuickSeatRosterAction {
     },
 }
 
+/// How chatty a seated Quick Seat opponent is over their session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatChattiness {
+    /// Never types text; only very rare passive emoji reaction.
+    Silent,
+    /// Never types text; occasionally taps contextual emojis or stickers.
+    EmojiOnly,
+    /// Types only when directly involved or addressed.
+    Rare,
+    /// Occasionally chats on notable hands or responds to table banter.
+    Social,
+}
+
+impl ChatChattiness {
+    /// Returns `true` if this opponent is allowed to send typed text chat.
+    #[must_use]
+    pub const fn can_text(self) -> bool {
+        matches!(self, Self::Rare | Self::Social)
+    }
+}
+
+/// Result of attempting to schedule a Quick Seat opponent chat/reaction.
+#[derive(Clone, Debug)]
+pub enum QuickSeatChatDispatch {
+    /// Stay silent (most natural choice or cooldown active).
+    None,
+    /// Local reaction or exact-intent text was scheduled into `pending_chat`.
+    ScheduledLocal,
+    /// Dispatch an async LLM request off the actor loop.
+    RequestLlm(Box<QuickSeatLlmRequest>),
+}
+
+/// Public-only summary of the last completed hand used for context-accurate chat.
+/// `speaker_cards_by_uid` stores a bot's own hole cards privately so it can only ever
+/// be revealed to *that specific speaker* — never another player's cards.
+#[derive(Clone, Debug)]
+struct LastHandChatContext {
+    winner_uid: Option<UserId>,
+    biggest_loser_uid: Option<UserId>,
+    last_aggressor_uid: Option<UserId>,
+    involved_uids: HashSet<UserId>,
+    public_summary_line: String,
+    speaker_cards_by_uid: HashMap<UserId, String>,
+}
+
+fn format_hand_category(cat: HandCategory) -> &'static str {
+    match cat {
+        HandCategory::HighCard => "high card",
+        HandCategory::OnePair => "one pair",
+        HandCategory::TwoPair => "two pair",
+        HandCategory::ThreeOfAKind => "trips/set",
+        HandCategory::Straight => "a straight",
+        HandCategory::Flush => "a flush",
+        HandCategory::FullHouse => "a full house",
+        HandCategory::FourOfAKind => "quads",
+        HandCategory::StraightFlush => "a straight flush",
+    }
+}
+
+fn sample_chattiness(rng: &mut ChaCha20Rng) -> ChatChattiness {
+    match rng.next_u32() % 100 {
+        0..35 => ChatChattiness::Silent,
+        35..55 => ChatChattiness::EmojiOnly,
+        55..80 => ChatChattiness::Rare,
+        _ => ChatChattiness::Social,
+    }
+}
+
+fn format_cards(cards: &[Card]) -> String {
+    cards
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_street_label(street: poker_core::Street) -> &'static str {
+    match street {
+        poker_core::Street::Preflop => "Preflop",
+        poker_core::Street::Flop => "Flop",
+        poker_core::Street::Turn => "Turn",
+        poker_core::Street::River => "River",
+    }
+}
+
+fn summarize_table_roster(state: &TableState) -> String {
+    let bb = state.config.big_blind.max(1);
+    state
+        .seats
+        .iter()
+        .flatten()
+        .filter(|s| !s.sitting_out)
+        .map(|s| format!("{} ({}BB)", s.display_name, s.stack / bb))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Public-only summary of the currently active hand plus **only** `speaker_uid`'s own hole cards.
+fn summarize_live_hand(state: &TableState, speaker_uid: UserId) -> (Option<String>, Option<String>) {
+    let Some(hand) = state.hand.as_ref() else {
+        return (None, None);
+    };
+    let bb = state.config.big_blind.max(1);
+    let pot_total: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
+        + hand.dead_pot
+        + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
+    let pot_bb = pot_total as f64 / bb as f64;
+    let board_str = if hand.board_a.is_empty() {
+        String::new()
+    } else {
+        format!(", board [{}]", format_cards(&hand.board_a))
+    };
+    let acting = hand
+        .acting_seat
+        .and_then(|idx| state.seats.get(idx as usize).and_then(|s| s.as_ref()))
+        .map(|s| format!(", {} to act", s.display_name))
+        .unwrap_or_default();
+    let active_names: Vec<&str> = state
+        .seats
+        .iter()
+        .flatten()
+        .filter(|s| s.in_hand && !s.folded)
+        .map(|s| s.display_name.as_str())
+        .collect();
+    let summary = format!(
+        "{}{}, pot {:.1}BB, bet {}BB, in hand: [{}]{}",
+        format_street_label(hand.street),
+        board_str,
+        pot_bb,
+        hand.current_bet / bb,
+        active_names.join(", "),
+        acting,
+    );
+    let own_cards = state
+        .seats
+        .iter()
+        .flatten()
+        .find(|s| s.player_id == speaker_uid && s.in_hand && !s.hole_cards.is_empty())
+        .map(|s| format_cards(&s.hole_cards));
+    (Some(summary), own_cards)
+}
+
+/// Builds a rich, strictly public-only hand context from a completed hand.
+/// `speaker_cards_by_uid` stores each bot's own dealt hole cards privately keyed by `UserId`
+/// so a speaker can only ever see their own cards — never another player's unrevealed cards.
+fn build_last_hand_context(
+    record: &CompletedHandRecord,
+    state: &TableState,
+    last_aggressor_uid: Option<UserId>,
+) -> LastHandChatContext {
+    let bb = record.big_blind.max(1);
+    let total_pot: u64 = record
+        .participants
+        .iter()
+        .filter_map(|p| (p.net_delta > 0).then_some(p.net_delta as u64))
+        .sum();
+    let pot_bb = total_pot / bb;
+    let had_showdown = record
+        .timeline
+        .iter()
+        .any(|e| matches!(e.kind, poker_core::TimelineEventKind::ShowdownEval { .. }));
+
+    let mut seat_name_map: HashMap<u8, String> = HashMap::new();
+    let mut involved_uids = HashSet::new();
+    let mut speaker_cards_by_uid = HashMap::new();
+    let mut revealed_parts = Vec::new();
+    let mut winner_uid = None;
+    let mut winner_name = None;
+    let mut best_delta = 0i64;
+    let mut biggest_loser_uid = None;
+    let mut worst_delta = 0i64;
+
+    for p in &record.participants {
+        seat_name_map.insert(p.seat, p.display_name.clone());
+        involved_uids.insert(p.player_id);
+        if is_quick_seat_bot_id(p.player_id) && !p.dealt_hole_cards.is_empty() {
+            speaker_cards_by_uid.insert(p.player_id, format_cards(&p.dealt_hole_cards));
+        }
+        // Publicly revealed cards ONLY — strictly filtered by bitmask.
+        if p.revealed_mask != 0 && !p.dealt_hole_cards.is_empty() {
+            let shown: Vec<Card> = p
+                .dealt_hole_cards
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (p.revealed_mask & (1u8 << *i)) != 0)
+                .map(|(_, &c)| c)
+                .collect();
+            if !shown.is_empty() {
+                revealed_parts.push(format!("{} showed [{}]", p.display_name, format_cards(&shown)));
+            }
+        }
+        if p.net_delta > best_delta {
+            best_delta = p.net_delta;
+            winner_uid = Some(p.player_id);
+            winner_name = Some(p.display_name.clone());
+        }
+        if p.net_delta < worst_delta {
+            worst_delta = p.net_delta;
+            biggest_loser_uid = Some(p.player_id);
+        }
+    }
+
+    // Compact street-by-street key action digest (capped to keep prompts fast and tight).
+    let mut action_parts = Vec::new();
+    let mut cur_street = None;
+    for entry in &record.timeline {
+        let name = |seat: u8| -> String {
+            seat_name_map
+                .get(&seat)
+                .cloned()
+                .or_else(|| {
+                    state
+                        .seats
+                        .get(seat as usize)
+                        .and_then(|s| s.as_ref())
+                        .map(|s| s.display_name.clone())
+                })
+                .unwrap_or_else(|| format!("S{}", seat + 1))
+        };
+        let snippet = match &entry.kind {
+            poker_core::TimelineEventKind::Straddle { seat, amount, .. } => {
+                Some(format!("{} straddled {}BB", name(*seat), amount / bb))
+            }
+            poker_core::TimelineEventKind::Bet { seat, amount } => {
+                Some(format!("{} bet {}BB", name(*seat), amount / bb))
+            }
+            poker_core::TimelineEventKind::RaiseTo { seat, amount } => {
+                Some(format!("{} raised to {}BB", name(*seat), amount / bb))
+            }
+            poker_core::TimelineEventKind::Call { seat, .. } => {
+                Some(format!("{} called", name(*seat)))
+            }
+            poker_core::TimelineEventKind::Fold { seat } => {
+                Some(format!("{} folded", name(*seat)))
+            }
+            poker_core::TimelineEventKind::Check { seat } => {
+                Some(format!("{} checked", name(*seat)))
+            }
+            poker_core::TimelineEventKind::ShowdownEval { seat, category, .. } => {
+                Some(format!("{} had {}", name(*seat), format_hand_category(*category)))
+            }
+            _ => None,
+        };
+        if let Some(s) = snippet {
+            if cur_street != Some(entry.street) {
+                cur_street = Some(entry.street);
+                action_parts.push(format!("{}:", format_street_label(entry.street)));
+            }
+            action_parts.push(s);
+        }
+    }
+    let mut action_digest = action_parts.join(" ");
+    if action_digest.len() > 280 {
+        action_digest.truncate(277);
+        action_digest.push_str("...");
+    }
+
+    let mut flags = Vec::new();
+    if record.straddle.is_some() {
+        flags.push("straddle");
+    }
+    if record.is_run_it_twice {
+        flags.push("run-it-twice");
+    }
+    if record.is_bomb_pot {
+        flags.push("bomb pot");
+    }
+    let flag_str = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join(", "))
+    };
+    let board_str = if record.board_a.is_empty() {
+        "preflop".to_owned()
+    } else if let Some(bb_cards) = &record.board_b {
+        format!(
+            "board1 [{}] board2 [{}]",
+            format_cards(&record.board_a),
+            format_cards(bb_cards)
+        )
+    } else {
+        format!("board [{}]", format_cards(&record.board_a))
+    };
+    let win_str = match (&winner_name, had_showdown) {
+        (Some(w), true) => format!("{w} won +{:.1}BB at showdown", best_delta as f64 / bb as f64),
+        (Some(w), false) => format!("{w} won +{:.1}BB uncontested", best_delta as f64 / bb as f64),
+        (None, _) => "split/no winner".to_owned(),
+    };
+    let rev_str = if revealed_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" | {}", revealed_parts.join(", "))
+    };
+    let public_summary_line = format!(
+        "{:?} {}/{} {}{}BB pot, {}, {}{}. Action: {}",
+        record.variant,
+        record.small_blind,
+        record.big_blind,
+        flag_str,
+        pot_bb,
+        board_str,
+        win_str,
+        rev_str,
+        action_digest
+    );
+
+    LastHandChatContext {
+        winner_uid,
+        biggest_loser_uid,
+        last_aggressor_uid,
+        involved_uids,
+        public_summary_line,
+        speaker_cards_by_uid,
+    }
+}
+
+fn sample_voice_style(rng: &mut ChaCha20Rng) -> ChatVoiceStyle {
+    match rng.next_u32() % 100 {
+        0..35 => ChatVoiceStyle::TerseLowercase,
+        35..80 => ChatVoiceStyle::Casual,
+        _ => ChatVoiceStyle::Expressive,
+    }
+}
+
+fn playstyle_label_for_persona(p: QuickSeatBotPersona) -> &'static str {
+    if p.vpip >= 28 && p.aggression >= 60 {
+        "loose-aggressive"
+    } else if p.vpip <= 20 && p.aggression <= 48 {
+        "tight-passive"
+    } else if p.vpip >= 30 && p.aggression < 45 {
+        "loose-passive"
+    } else if p.vpip <= 24 && p.aggression >= 55 {
+        "tight-aggressive"
+    } else {
+        "balanced regular"
+    }
+}
+
 #[derive(Clone, Debug)]
 struct OpponentSessionState {
     persona: QuickSeatBotPersona,
     avatar_id: &'static str,
+    chattiness: ChatChattiness,
+    voice: ChatVoiceStyle,
     hands_played: u32,
     target_hands: u32,
     sit_out_hands_remaining: u8,
@@ -457,6 +806,8 @@ struct OpponentSessionState {
     pending_rebuy_amount: u64,
     pending_leave: bool,
     pending_farewell: Option<String>,
+    farewell_sent_at_ms: Option<u64>,
+    leave_after_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -617,6 +968,20 @@ pub struct QuickSeatBotController {
     pub pending_chat: Option<PendingQuickSeatChat>,
     /// Timestamp of the last opponent chat message/reaction for cooldown enforcement.
     last_bot_chat_at_ms: u64,
+    /// Timestamp of the last unprompted opponent text message (sparse pacing).
+    last_unprompted_text_at_ms: u64,
+    /// Public-only summary of the most recent completed hand.
+    last_hand_summary: Option<LastHandChatContext>,
+    /// Rolling recent chat transcript (`"Name: text"`, capped at 10).
+    recent_chat_log: VecDeque<String>,
+    /// Normalized recent opponent text phrases for deduplication (capped at 15).
+    recent_bot_phrases: VecDeque<String>,
+    /// Whether an async LLM chat request is currently in flight for this table.
+    llm_in_flight: bool,
+    /// Timestamp of the last LLM call initiated on this table.
+    last_llm_call_at_ms: u64,
+    /// Sliding 1-hour window of LLM call timestamps on this table.
+    llm_calls_window: VecDeque<u64>,
 }
 
 impl QuickSeatBotController {
@@ -637,6 +1002,8 @@ impl QuickSeatBotController {
                 OpponentSessionState {
                     persona: p,
                     avatar_id: p.avatar_id,
+                    chattiness: sample_chattiness(&mut rng),
+                    voice: sample_voice_style(&mut rng),
                     hands_played: 0,
                     target_hands: 8 + (rng.next_u32() % 19),
                     sit_out_hands_remaining: 0,
@@ -646,6 +1013,8 @@ impl QuickSeatBotController {
                     pending_rebuy_amount: 0,
                     pending_leave: false,
                     pending_farewell: None,
+                    farewell_sent_at_ms: None,
+                    leave_after_ms: None,
                 },
             );
         }
@@ -673,6 +1042,13 @@ impl QuickSeatBotController {
             pending_bluff_show: None,
             pending_chat: None,
             last_bot_chat_at_ms: 0,
+            last_unprompted_text_at_ms: 0,
+            last_hand_summary: None,
+            recent_chat_log: VecDeque::with_capacity(10),
+            recent_bot_phrases: VecDeque::with_capacity(15),
+            llm_in_flight: false,
+            last_llm_call_at_ms: 0,
+            llm_calls_window: VecDeque::with_capacity(30),
         }
     }
 
@@ -681,11 +1057,15 @@ impl QuickSeatBotController {
     pub fn register_initial_roster(&mut self, initial: &[InitialQuickSeatOpponent], now_ms: u64) {
         for opp in initial {
             self.personas.insert(opp.user_id, opp.persona);
+            let chattiness = sample_chattiness(&mut self.rng);
+            let voice = sample_voice_style(&mut self.rng);
             self.sessions.insert(
                 opp.user_id,
                 OpponentSessionState {
                     persona: opp.persona,
                     avatar_id: opp.avatar_id,
+                    chattiness,
+                    voice,
                     hands_played: 0,
                     target_hands: 8 + (self.rng.next_u32() % 19),
                     sit_out_hands_remaining: 0,
@@ -695,6 +1075,8 @@ impl QuickSeatBotController {
                     pending_rebuy_amount: 0,
                     pending_leave: false,
                     pending_farewell: None,
+                    farewell_sent_at_ms: None,
+                    leave_after_ms: None,
                 },
             );
             if !self.allocated_ids.contains(&opp.user_id) {
@@ -733,11 +1115,15 @@ impl QuickSeatBotController {
                 used_avatars.insert(av);
                 persona.avatar_id = av;
                 self.personas.insert(seat.player_id, persona);
+                let chattiness = sample_chattiness(&mut self.rng);
+                let voice = sample_voice_style(&mut self.rng);
                 self.sessions.insert(
                     seat.player_id,
                     OpponentSessionState {
                         persona,
                         avatar_id: av,
+                        chattiness,
+                        voice,
                         hands_played: 0,
                         target_hands: 8 + (self.rng.next_u32() % 19),
                         sit_out_hands_remaining: 0,
@@ -747,6 +1133,8 @@ impl QuickSeatBotController {
                         pending_rebuy_amount: 0,
                         pending_leave: false,
                         pending_farewell: None,
+                        farewell_sent_at_ms: None,
+                        leave_after_ms: None,
                     },
                 );
                 if !self.allocated_ids.contains(&seat.player_id) {
@@ -798,6 +1186,9 @@ impl QuickSeatBotController {
         }
         for s in self.sessions.values() {
             if let Some(dl) = s.pending_rebuy_at_ms {
+                push(dl);
+            }
+            if let Some(dl) = s.leave_after_ms {
                 push(dl);
             }
         }
@@ -1015,113 +1406,444 @@ impl QuickSeatBotController {
         }
     }
 
-    /// Picks a seated Quick Seat opponent to reply naturally to a chat message from Hero.
+    /// Records a chat message or reaction in the rolling table transcript for LLM context
+    /// and phrase deduplication.
+    pub fn record_chat_message(&mut self, sender_name: &str, text_or_reaction: &str, is_bot_text: bool) {
+        let entry = format!("{sender_name}: {text_or_reaction}");
+        self.recent_chat_log.push_back(entry);
+        while self.recent_chat_log.len() > 10 {
+            self.recent_chat_log.pop_front();
+        }
+        if is_bot_text {
+            let norm = normalize_phrase(text_or_reaction);
+            if !norm.is_empty() {
+                self.recent_bot_phrases.push_back(norm);
+                while self.recent_bot_phrases.len() > 15 {
+                    self.recent_bot_phrases.pop_front();
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if a new async LLM chat call is allowed under cooldown and hourly caps.
+    pub fn can_start_llm_call(&mut self, now_ms: u64, is_hero_chat: bool) -> bool {
+        if self.llm_in_flight {
+            return false;
+        }
+        let cooldown_ms = if is_hero_chat { 10_000 } else { 25_000 };
+        if self.last_llm_call_at_ms > 0 && now_ms < self.last_llm_call_at_ms.saturating_add(cooldown_ms)
+        {
+            return false;
+        }
+        let cutoff = now_ms.saturating_sub(3_600_000);
+        while self.llm_calls_window.front().is_some_and(|&t| t < cutoff) {
+            self.llm_calls_window.pop_front();
+        }
+        self.llm_calls_window.len() < 40
+    }
+
+    /// Marks an async LLM call as started for rate-limiting and concurrency control.
+    pub fn mark_llm_call_started(&mut self, now_ms: u64) {
+        self.llm_in_flight = true;
+        self.last_llm_call_at_ms = now_ms;
+        self.llm_calls_window.push_back(now_ms);
+    }
+
+    /// Marks the active async LLM call as completed.
+    pub fn finish_llm_call(&mut self) {
+        self.llm_in_flight = false;
+    }
+
+    /// Schedules a validated LLM reply once it returns from the async task, absorbing API
+    /// latency into the natural human typing delay window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_delivered_llm_chat(
+        &mut self,
+        state: &TableState,
+        seat: u8,
+        user_id: UserId,
+        display_name: String,
+        text: String,
+        scheduled_at_ms: u64,
+        now_ms: u64,
+    ) -> bool {
+        if self.pending_chat.is_some() {
+            return false;
+        }
+        let still_active = state
+            .seats
+            .get(seat as usize)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|s| s.player_id == user_id && !s.sitting_out);
+        if !still_active {
+            return false;
+        }
+        let norm = normalize_phrase(&text);
+        if norm.is_empty() || self.recent_bot_phrases.iter().any(|p| p == &norm) {
+            return false;
+        }
+        let content = PendingQuickSeatChatContent::Text(text);
+        let delay_ms = self.human_chat_delay_ms(&content, 3_200, 3_301);
+        let fire_at_ms = scheduled_at_ms
+            .saturating_add(delay_ms)
+            .max(now_ms.saturating_add(450));
+        self.pending_chat = Some(PendingQuickSeatChat {
+            fire_at_ms,
+            seat,
+            user_id,
+            display_name,
+            content,
+        });
+        true
+    }
+
+    fn pick_fresh_phrase<'a>(&mut self, pool: &[&'a str]) -> Option<&'a str> {
+        let fresh: Vec<&'a str> = pool
+            .iter()
+            .copied()
+            .filter(|&p| {
+                let norm = normalize_phrase(p);
+                !self.recent_bot_phrases.iter().any(|r| r == &norm)
+            })
+            .collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        Some(fresh[(self.rng.next_u32() as usize) % fresh.len()])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_llm_request(
+        &self,
+        state: &TableState,
+        seat: u8,
+        user_id: UserId,
+        display_name: String,
+        trigger: QuickSeatLlmTrigger,
+        scheduled_at_ms: u64,
+        fallback_text: Option<String>,
+    ) -> QuickSeatLlmRequest {
+        let (voice, playstyle_label) = self
+            .sessions
+            .get(&user_id)
+            .map(|s| (s.voice, playstyle_label_for_persona(s.persona)))
+            .unwrap_or((ChatVoiceStyle::Casual, "balanced regular"));
+        let speaker_role = match &self.last_hand_summary {
+            Some(ctx) if ctx.winner_uid == Some(user_id) => "won the last hand".to_owned(),
+            Some(ctx) if ctx.last_aggressor_uid == Some(user_id) => {
+                "was the last postflop aggressor in the last hand".to_owned()
+            }
+            Some(ctx) if ctx.biggest_loser_uid == Some(user_id) => {
+                "lost a big pot in the last hand".to_owned()
+            }
+            Some(ctx) if ctx.involved_uids.contains(&user_id) => {
+                "played in the last hand".to_owned()
+            }
+            _ => "watching / folded early".to_owned(),
+        };
+        let (live_hand_summary, live_own_cards) = summarize_live_hand(state, user_id);
+        let speaker_own_cards = live_own_cards.or_else(|| {
+            self.last_hand_summary
+                .as_ref()
+                .and_then(|ctx| ctx.speaker_cards_by_uid.get(&user_id).cloned())
+        });
+        QuickSeatLlmRequest {
+            seat,
+            user_id,
+            speaker_name: display_name,
+            voice,
+            playstyle_label,
+            speaker_role,
+            speaker_own_cards,
+            table_roster_summary: summarize_table_roster(state),
+            live_hand_summary,
+            public_hand_summary: self
+                .last_hand_summary
+                .as_ref()
+                .map(|c| c.public_summary_line.clone()),
+            recent_chat: self.recent_chat_log.iter().cloned().collect(),
+            recent_phrases: self.recent_bot_phrases.iter().cloned().collect(),
+            trigger,
+            scheduled_at_ms,
+            fallback_text,
+        }
+    }
+
+    /// Selects a role-accurate, non-sitting-out Quick Seat opponent to reply to a real player's
+    /// chat message. Prefers async Gemini Flash-Lite when enabled and within rate caps, and
+    /// stays silent instead of blurting off-topic canned lines when unmatched locally.
     pub fn schedule_reply_to_hero_chat(
         &mut self,
         state: &TableState,
+        sender_name: &str,
         hero_text: &str,
         now_ms: u64,
-    ) {
-        if self.pending_chat.is_some() || now_ms < self.last_bot_chat_at_ms.saturating_add(12_000) {
-            return;
+        llm_enabled: bool,
+    ) -> QuickSeatChatDispatch {
+        if self.pending_chat.is_some()
+            || (self.last_bot_chat_at_ms > 0
+                && now_ms < self.last_bot_chat_at_ms.saturating_add(10_000))
+        {
+            return QuickSeatChatDispatch::None;
         }
         let lower = hero_text.trim().to_ascii_lowercase();
         if lower.is_empty() {
-            return;
+            return QuickSeatChatDispatch::None;
         }
-        let candidates: Vec<(u8, UserId, String)> = state
+
+        // Gather all seated, active (not sitting out) opponents.
+        let active_bots: Vec<(u8, UserId, String, ChatChattiness, ChatVoiceStyle)> = state
             .seats
             .iter()
             .enumerate()
             .filter_map(|(idx, opt)| {
                 let s = opt.as_ref()?;
-                is_quick_seat_bot_id(s.player_id)
-                    .then(|| (idx as u8, s.player_id, s.display_name.clone()))
+                if !is_quick_seat_bot_id(s.player_id) || s.sitting_out {
+                    return None;
+                }
+                let sess = self.sessions.get(&s.player_id);
+                let ch = sess.map_or(ChatChattiness::Rare, |x| x.chattiness);
+                let voice = sess.map_or(ChatVoiceStyle::Casual, |x| x.voice);
+                Some((idx as u8, s.player_id, s.display_name.clone(), ch, voice))
             })
             .collect();
-        if candidates.is_empty() {
-            return;
+        if active_bots.is_empty() {
+            return QuickSeatChatDispatch::None;
         }
-        let roll = self.rng.next_u32() % 100;
-        let (reply_chance, pool): (u32, &[&str]) = if lower.contains("bluff")
-            || lower.contains("cap")
-            || lower.contains("liar")
+
+        let is_word = |needle: &str| -> bool {
+            let n = needle.to_ascii_lowercase();
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == n)
+        };
+
+        // 1. Named callout (e.g. "rohan what was that").
+        let named_target = active_bots
+            .iter()
+            .find(|(_, _, name, _, _)| is_word(name))
+            .cloned();
+
+        let is_bluff_query = lower.contains("bluff")
+            || is_word("cap")
+            || is_word("liar")
             || lower.contains("nothing")
             || lower.contains("what did you have")
-            || lower == "show"
-        {
-            (
-                85,
-                &[
-                    "you'll never know 😉",
-                    "only one way to find out",
-                    "always have it",
-                    "maybe, maybe not",
-                    "next time call me!",
-                ],
-            )
-        } else if lower.contains("nice hand")
-            || lower == "nh"
+            || is_word("show");
+        let is_compliment = lower.contains("nice hand")
+            || is_word("nh")
             || lower.contains("well played")
-            || lower == "wp"
-            || lower == "gg"
+            || is_word("wp")
+            || is_word("gg")
             || lower.contains("nice call")
-            || lower.contains("nice bet")
-        {
-            (
-                80,
-                &["ty!", "thanks", "gg", "appreciate it", "got lucky there"],
-            )
-        } else if lower == "hi"
-            || lower == "hey"
-            || lower == "yo"
-            || lower == "sup"
-            || lower == "gl"
+            || lower.contains("nice bet");
+        let is_greeting = is_word("hi")
+            || is_word("hey")
+            || is_word("yo")
+            || is_word("sup")
+            || is_word("gl")
+            || is_word("glhf")
             || lower.contains("hello")
-            || lower.contains("good luck")
-        {
+            || lower.contains("good luck");
+        let is_drama_word = is_word("lol")
+            || is_word("haha")
+            || is_word("lmao")
+            || is_word("wow")
+            || is_word("omg")
+            || is_word("sick")
+            || is_word("brutal")
+            || is_word("unlucky")
+            || is_word("rigged")
+            || is_word("ouch");
+
+        let last_winner_uid = self.last_hand_summary.as_ref().and_then(|c| c.winner_uid);
+        let last_aggressor_uid = self
+            .last_hand_summary
+            .as_ref()
+            .and_then(|c| c.last_aggressor_uid);
+        let hero_won_last = last_winner_uid.is_some_and(|u| !is_quick_seat_bot_id(u));
+
+        // Pick the right speaker by role in the hand (never random bystander for nh/bluff).
+        type ChatCandidate = (u8, UserId, String, ChatChattiness, ChatVoiceStyle);
+        type ChatIntentPlan<'a> = (
+            Option<ChatCandidate>,
+            Option<&'a [&'a str]>,
+            u32,
+            Option<&'a [u32]>,
+        );
+        let text_eligible = |ch: ChatChattiness| ch.can_text();
+        let (target, local_pool, reply_chance, allow_emoji_only_reaction): ChatIntentPlan<'_> =
+            if let Some(named) = named_target {
+            (Some(named), None, 95, Some(&[5u32, 4, 14]))
+        } else if is_compliment {
+            if let Some(win_bot) = last_winner_uid
+                .and_then(|uid| active_bots.iter().find(|b| b.1 == uid).cloned())
+            {
+                let pool: &[&str] = match win_bot.4 {
+                    ChatVoiceStyle::TerseLowercase => &["ty", "thx", "gg"],
+                    ChatVoiceStyle::Casual => &["thanks!", "appreciate it", "got lucky there"],
+                    ChatVoiceStyle::Expressive => &["thanks! 😉", "got lucky there 😅", "ty gg!"],
+                };
+                (Some(win_bot), Some(pool), 85, Some(&[1u32, 14]))
+            } else if hero_won_last {
+                let cands: Vec<_> = active_bots
+                    .iter()
+                    .filter(|b| text_eligible(b.3))
+                    .cloned()
+                    .collect();
+                let pick = if !cands.is_empty() {
+                    Some(cands[(self.rng.next_u32() as usize) % cands.len()].clone())
+                } else {
+                    None
+                };
+                (pick, Some(&["gg", "wp", "nice hand"]), 55, Some(&[1u32, 14]))
+            } else {
+                (None, None, 0, None)
+            }
+        } else if is_bluff_query {
+            let agg_uid = last_aggressor_uid.or(last_winner_uid);
+            if let Some(agg_bot) =
+                agg_uid.and_then(|uid| active_bots.iter().find(|b| b.1 == uid).cloned())
+            {
+                let pool: &[&str] = match agg_bot.4 {
+                    ChatVoiceStyle::TerseLowercase => &["maybe", "never know", "gotta call to see"],
+                    ChatVoiceStyle::Casual => &[
+                        "you'll never know",
+                        "only one way to find out",
+                        "maybe, maybe not",
+                    ],
+                    ChatVoiceStyle::Expressive => &[
+                        "you'll never know 😉",
+                        "next time call me! 😅",
+                        "always have it 😎",
+                    ],
+                };
+                (Some(agg_bot), Some(pool), 85, Some(&[5u32, 4]))
+            } else {
+                // No bot was the aggressor: let LLM comment as observer or stay silent.
+                let social: Vec<_> = active_bots
+                    .iter()
+                    .filter(|b| b.3 == ChatChattiness::Social)
+                    .cloned()
+                    .collect();
+                let pick = social
+                    .get((self.rng.next_u32() as usize) % social.len().max(1))
+                    .cloned();
+                (pick, None, 50, None)
+            }
+        } else if is_greeting {
+            let cands: Vec<_> = active_bots
+                .iter()
+                .filter(|b| b.3 == ChatChattiness::Social || b.3 == ChatChattiness::Rare)
+                .cloned()
+                .collect();
+            let pick = if !cands.is_empty() {
+                Some(cands[(self.rng.next_u32() as usize) % cands.len()].clone())
+            } else {
+                active_bots
+                    .iter()
+                    .find(|b| b.3 == ChatChattiness::EmojiOnly)
+                    .cloned()
+            };
             (
-                85,
-                &["gl everyone!", "hey! gl", "good luck!", "glhf", "hey, let's play"],
+                pick,
+                Some(&["hey! gl", "gl everyone", "glhf", "hey, let's play"]),
+                75,
+                Some(&[14u32, 3]),
             )
-        } else if lower.contains("lol")
-            || lower.contains("haha")
-            || lower.contains("lmao")
-            || lower.contains("wow")
-            || lower.contains("omg")
-            || lower.contains("sick")
-            || lower.contains("brutal")
-            || lower.contains("unlucky")
-            || lower.contains("rigged")
-            || lower.contains("ouch")
-        {
+        } else if is_drama_word {
+            let cands: Vec<_> = active_bots
+                .iter()
+                .filter(|b| b.3 == ChatChattiness::Social || b.3 == ChatChattiness::Rare)
+                .cloned()
+                .collect();
+            let pick = if !cands.is_empty() {
+                Some(cands[(self.rng.next_u32() as usize) % cands.len()].clone())
+            } else {
+                None
+            };
             (
-                70,
-                &[
-                    "wild runout",
-                    "poker gods 😅",
-                    "that was brutal",
-                    "haha rough spot",
-                    "what a card",
-                ],
+                pick,
+                Some(&["wild runout", "that was brutal", "what a card"]),
+                65,
+                Some(&[4u32, 13, 30]),
             )
         } else {
-            (
-                45,
-                &[
-                    "let's see a flop",
-                    "ready to run it",
-                    "tough table today",
-                    "all good here",
-                ],
-            )
+            // Freeform question/banter: prefer Social seats, then Rare seats involved in hand.
+            // NO off-topic canned fallback! Silence over nonsense if LLM is unavailable.
+            let mut cands: Vec<_> = active_bots
+                .iter()
+                .filter(|b| b.3 == ChatChattiness::Social)
+                .cloned()
+                .collect();
+            if cands.is_empty() {
+                cands = active_bots
+                    .iter()
+                    .filter(|b| b.3 == ChatChattiness::Rare)
+                    .cloned()
+                    .collect();
+            }
+            let pick = if !cands.is_empty() {
+                Some(cands[(self.rng.next_u32() as usize) % cands.len()].clone())
+            } else {
+                None
+            };
+            (pick, None, 85, None)
         };
-        if roll >= reply_chance {
-            return;
+
+        let Some((seat, user_id, display_name, chattiness, _voice)) = target else {
+            return QuickSeatChatDispatch::None;
+        };
+        if (self.rng.next_u32() % 100) >= reply_chance {
+            return QuickSeatChatDispatch::None;
         }
-        let pick_idx = (self.rng.next_u32() as usize) % candidates.len();
-        let (seat, user_id, display_name) = candidates[pick_idx].clone();
-        let text = pool[(self.rng.next_u32() as usize) % pool.len()].to_owned();
+
+        // Silent / EmojiOnly players never emit typed text — at most a contextual emoji/sticker.
+        if !chattiness.can_text() {
+            if chattiness == ChatChattiness::EmojiOnly {
+                if let Some(r_pool) = allow_emoji_only_reaction {
+                    let rid = r_pool[(self.rng.next_u32() as usize) % r_pool.len()];
+                    let content = PendingQuickSeatChatContent::PresetReaction(rid);
+                    let delay_ms = self.human_chat_delay_ms(&content, 2_000, 2_400);
+                    self.pending_chat = Some(PendingQuickSeatChat {
+                        fire_at_ms: now_ms.saturating_add(delay_ms),
+                        seat,
+                        user_id,
+                        display_name,
+                        content,
+                    });
+                    return QuickSeatChatDispatch::ScheduledLocal;
+                }
+            }
+            return QuickSeatChatDispatch::None;
+        }
+
+        let fallback_text = local_pool
+            .and_then(|pool| self.pick_fresh_phrase(pool))
+            .map(ToOwned::to_owned);
+
+        // Use async Gemini Flash-Lite whenever enabled and within rate caps for organic replies.
+        if llm_enabled && self.can_start_llm_call(now_ms, true) {
+            self.mark_llm_call_started(now_ms);
+            let req = self.build_llm_request(
+                state,
+                seat,
+                user_id,
+                display_name,
+                QuickSeatLlmTrigger::HeroChat {
+                    sender_name: sender_name.to_owned(),
+                    text: hero_text.to_owned(),
+                },
+                now_ms,
+                fallback_text,
+            );
+            return QuickSeatChatDispatch::RequestLlm(Box::new(req));
+        }
+
+        // Local exact-intent fallback only (freeform unmatched text stays naturally silent).
+        let Some(text) = fallback_text else {
+            return QuickSeatChatDispatch::None;
+        };
         let content = PendingQuickSeatChatContent::Text(text);
         let delay_ms = self.human_chat_delay_ms(&content, 3_200, 3_301);
         self.pending_chat = Some(PendingQuickSeatChat {
@@ -1131,65 +1853,60 @@ impl QuickSeatBotController {
             display_name,
             content,
         });
+        QuickSeatChatDispatch::ScheduledLocal
     }
 
-    /// Picks a seated opponent to occasionally respond to a real player's emoji or sticker reaction.
+    /// Picks a seated, active opponent to occasionally respond to a real player's emoji or sticker.
     pub fn schedule_reply_to_hero_reaction(
         &mut self,
         state: &TableState,
         reaction_id: u32,
         now_ms: u64,
     ) {
-        if self.pending_chat.is_some() || now_ms < self.last_bot_chat_at_ms.saturating_add(10_000) {
+        if self.pending_chat.is_some()
+            || (self.last_bot_chat_at_ms > 0
+                && now_ms < self.last_bot_chat_at_ms.saturating_add(10_000))
+        {
             return;
         }
-        if (self.rng.next_u32() % 100) >= 55 {
+        if (self.rng.next_u32() % 100) >= 50 {
             return;
         }
-        let candidates: Vec<(u8, UserId, String)> = state
+        let candidates: Vec<(u8, UserId, String, ChatChattiness)> = state
             .seats
             .iter()
             .enumerate()
             .filter_map(|(idx, opt)| {
                 let s = opt.as_ref()?;
-                is_quick_seat_bot_id(s.player_id)
-                    .then(|| (idx as u8, s.player_id, s.display_name.clone()))
+                if !is_quick_seat_bot_id(s.player_id) || s.sitting_out {
+                    return None;
+                }
+                let ch = self
+                    .sessions
+                    .get(&s.player_id)
+                    .map_or(ChatChattiness::EmojiOnly, |x| x.chattiness);
+                if ch == ChatChattiness::Silent {
+                    return None;
+                }
+                Some((idx as u8, s.player_id, s.display_name.clone(), ch))
             })
             .collect();
         if candidates.is_empty() {
             return;
         }
-        let (seat, user_id, display_name) =
+        let (seat, user_id, display_name, _ch) =
             candidates[(self.rng.next_u32() as usize) % candidates.len()].clone();
-        let content = match reaction_id {
-            23 | 27 => {
-                if self.rng.next_u32().is_multiple_of(2) {
-                    PendingQuickSeatChatContent::Text("haha maybe 😉".to_owned())
-                } else {
-                    PendingQuickSeatChatContent::PresetReaction(5) // 😎
-                }
-            }
-            1 | 2 | 14 | 3 => {
-                let choices = [1u32, 2, 14, 3];
-                PendingQuickSeatChatContent::PresetReaction(
-                    choices[(self.rng.next_u32() as usize) % choices.len()],
-                )
-            }
-            29 | 20 => PendingQuickSeatChatContent::Text("tough spot 😅".to_owned()),
-            35 | 10 => PendingQuickSeatChatContent::PresetReaction(30), // 🍿🔥 Drama!
-            _ => {
-                let choices = [3u32, 4, 5, 14, 22];
-                PendingQuickSeatChatContent::PresetReaction(
-                    choices[(self.rng.next_u32() as usize) % choices.len()],
-                )
-            }
+        let choices: &[u32] = match reaction_id {
+            23 | 27 => &[5u32, 4, 27],
+            1 | 2 | 14 | 3 => &[1u32, 2, 14, 3],
+            29 | 20 => &[4u32, 13],
+            35 | 10 => &[30u32, 22],
+            _ => &[3u32, 4, 5, 14, 22],
         };
-        let delay_ms = match &content {
-            PendingQuickSeatChatContent::Text(_) => self.human_chat_delay_ms(&content, 3_000, 3_001),
-            PendingQuickSeatChatContent::PresetReaction(_) => {
-                self.human_chat_delay_ms(&content, 2_200, 2_501)
-            }
-        };
+        let content = PendingQuickSeatChatContent::PresetReaction(
+            choices[(self.rng.next_u32() as usize) % choices.len()],
+        );
+        let delay_ms = self.human_chat_delay_ms(&content, 2_200, 2_501);
         self.pending_chat = Some(PendingQuickSeatChat {
             fire_at_ms: now_ms.saturating_add(delay_ms),
             seat,
@@ -1237,13 +1954,15 @@ impl QuickSeatBotController {
     }
 
     /// Handles post-hand lifecycle (hands played, tilt, departures, delayed rebuys, sit-outs),
-    /// bluff/value card flashes, and natural table chat/reactions.
+    /// stores public-only hand context, schedules bluff/value card flashes, and emits sparse
+    /// role-accurate chat/reactions (or an async LLM remark on notable pots).
     pub fn on_hand_completed(
         &mut self,
         state: &TableState,
         record: &CompletedHandRecord,
         now_ms: u64,
-    ) {
+        llm_enabled: bool,
+    ) -> QuickSeatChatDispatch {
         let had_showdown = record
             .timeline
             .iter()
@@ -1254,6 +1973,12 @@ impl QuickSeatBotController {
             .filter_map(|p| (p.net_delta > 0).then_some(p.net_delta as u64))
             .sum();
         let bb = record.big_blind.max(1);
+        let picked_off_bluff = self.last_aggressor_was_bluff.take();
+        let monster_uncontested = self.last_aggressor_was_monster.take();
+        let last_agg_uid = picked_off_bluff
+            .map(|(_, u)| u)
+            .or_else(|| monster_uncontested.map(|(_, u)| u));
+        self.last_hand_summary = Some(build_last_hand_context(record, state, last_agg_uid));
 
         // Track recent human aggression so opponents adapt instead of blindly over-folding.
         let hero_was_aggressive = record.timeline.iter().any(|e| match &e.kind {
@@ -1384,11 +2109,11 @@ impl QuickSeatBotController {
                     || (human_crowding && roll < 35);
                 if leave {
                     sess.pending_leave = true;
-                    if (self.rng.next_u32() % 100) < 32 {
+                    if sess.chattiness.can_text() && (self.rng.next_u32() % 100) < 25 {
                         let quips = if big_win {
                             &["cashing out, gl!", "gg everyone, great run"][..]
                         } else {
-                            &["gg all", "gotta run, gl", "nice playing with you all"][..]
+                            &["gg all", "gotta run, gl", "nice playing"][..]
                         };
                         sess.pending_farewell =
                             Some(quips[(self.rng.next_u32() as usize) % quips.len()].to_owned());
@@ -1399,8 +2124,6 @@ impl QuickSeatBotController {
         }
 
         // Occasional "show the bluff" (mix 2-card and 1-card blocker flashes).
-        let picked_off_bluff = self.last_aggressor_was_bluff.take();
-        let monster_uncontested = self.last_aggressor_was_monster.take();
         if !had_showdown {
             if let Some((bluff_seat, bluff_uid)) = picked_off_bluff {
                 let won = record
@@ -1423,24 +2146,68 @@ impl QuickSeatBotController {
                         CoreShowMask::Both
                     };
                     self.pending_bluff_show = Some((now_ms.saturating_add(650), bluff_uid, mask));
+                    let bluffer_ch = self
+                        .sessions
+                        .get(&bluff_uid)
+                        .map_or(ChatChattiness::Silent, |s| s.chattiness);
                     if self.pending_chat.is_none()
-                        && now_ms >= self.last_bot_chat_at_ms.saturating_add(16_000)
-                        && (self.rng.next_u32() % 100) < 45
+                        && now_ms >= self.last_unprompted_text_at_ms.saturating_add(45_000)
+                        && bluffer_ch.can_text()
+                        && (self.rng.next_u32() % 100) < 35
                     {
                         let name = participant_names.get(&bluff_uid).cloned().unwrap_or_default();
-                        let quips = ["😉", "had to try", "got one through"];
-                        let text = quips[(self.rng.next_u32() as usize) % quips.len()].to_owned();
-                        let content = PendingQuickSeatChatContent::Text(text);
-                        let delay_ms = self.human_chat_delay_ms(&content, 2_400, 2_201);
-                        self.pending_chat = Some(PendingQuickSeatChat {
-                            fire_at_ms: now_ms.saturating_add(delay_ms),
-                            seat: bluff_seat,
-                            user_id: bluff_uid,
-                            display_name: name,
-                            content,
-                        });
+                        if let Some(text) =
+                            self.pick_fresh_phrase(&["😉", "had to try", "got one through"])
+                        {
+                            let content = PendingQuickSeatChatContent::Text(text.to_owned());
+                            let delay_ms = self.human_chat_delay_ms(&content, 2_400, 2_201);
+                            self.last_unprompted_text_at_ms = now_ms.saturating_add(delay_ms);
+                            self.pending_chat = Some(PendingQuickSeatChat {
+                                fire_at_ms: now_ms.saturating_add(delay_ms),
+                                seat: bluff_seat,
+                                user_id: bluff_uid,
+                                display_name: name,
+                                content,
+                            });
+                            return QuickSeatChatDispatch::ScheduledLocal;
+                        }
+                    } else if self.pending_chat.is_none()
+                        && now_ms >= self.last_bot_chat_at_ms.saturating_add(20_000)
+                        && (self.rng.next_u32() % 100) < 18
+                    {
+                        // Occasional 2-beat reaction from a DIFFERENT active seat watching the bluff.
+                        let others: Vec<(u8, UserId, String)> = state
+                            .seats
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, opt)| {
+                                let s = opt.as_ref()?;
+                                (is_quick_seat_bot_id(s.player_id)
+                                    && !s.sitting_out
+                                    && s.player_id != bluff_uid
+                                    && self
+                                        .sessions
+                                        .get(&s.player_id)
+                                        .is_some_and(|x| x.chattiness != ChatChattiness::Silent))
+                                    .then(|| (idx as u8, s.player_id, s.display_name.clone()))
+                            })
+                            .collect();
+                        if !others.is_empty() {
+                            let (seat, user_id, display_name) =
+                                others[(self.rng.next_u32() as usize) % others.len()].clone();
+                            let content = PendingQuickSeatChatContent::PresetReaction(4);
+                            let delay_ms = self.human_chat_delay_ms(&content, 1_900, 1_800);
+                            self.pending_chat = Some(PendingQuickSeatChat {
+                                fire_at_ms: now_ms.saturating_add(delay_ms),
+                                seat,
+                                user_id,
+                                display_name,
+                                content,
+                            });
+                            return QuickSeatChatDispatch::ScheduledLocal;
+                        }
                     }
-                    return;
+                    return QuickSeatChatDispatch::None;
                 }
             }
             // Rare monster flash after everyone folds to a big value bet.
@@ -1457,18 +2224,18 @@ impl QuickSeatBotController {
                     };
                     self.pending_bluff_show = Some((now_ms.saturating_add(650), m_uid, mask));
                     let _ = m_seat;
-                    return;
+                    return QuickSeatChatDispatch::None;
                 }
             }
         } else if let Some((_, bluff_uid)) = picked_off_bluff {
-            // Caught bluff at showdown: occasional animated sticker reaction!
+            // Caught bluff at showdown: occasional animated sticker reaction from an active seat.
             let bluff_lost = record
                 .participants
                 .iter()
                 .any(|p| p.player_id == bluff_uid && p.net_delta < 0);
             if bluff_lost
                 && self.pending_chat.is_none()
-                && now_ms >= self.last_bot_chat_at_ms.saturating_add(15_000)
+                && now_ms >= self.last_bot_chat_at_ms.saturating_add(18_000)
                 && (self.rng.next_u32() % 100) < 35
             {
                 let candidates: Vec<(u8, UserId, String)> = state
@@ -1477,7 +2244,12 @@ impl QuickSeatBotController {
                     .enumerate()
                     .filter_map(|(idx, opt)| {
                         let s = opt.as_ref()?;
-                        is_quick_seat_bot_id(s.player_id)
+                        (is_quick_seat_bot_id(s.player_id)
+                            && !s.sitting_out
+                            && self
+                                .sessions
+                                .get(&s.player_id)
+                                .is_some_and(|x| x.chattiness != ChatChattiness::Silent))
                             .then(|| (idx as u8, s.player_id, s.display_name.clone()))
                     })
                     .collect();
@@ -1498,70 +2270,106 @@ impl QuickSeatBotController {
                         display_name,
                         content,
                     });
-                    return;
+                    return QuickSeatChatDispatch::ScheduledLocal;
                 }
             }
         }
 
-        // Occasional table chat or overhead reaction/sticker after a big pot (>= 14 BB).
-        if total_pot >= bb.saturating_mul(14)
+        // Sparse table chat or overhead reaction/sticker after a big pot (>= 18 BB).
+        if total_pot >= bb.saturating_mul(18)
             && self.pending_chat.is_none()
-            && now_ms >= self.last_bot_chat_at_ms.saturating_add(18_000)
-            && (self.rng.next_u32() % 100) < 28
+            && now_ms >= self.last_bot_chat_at_ms.saturating_add(20_000)
         {
-            let candidates: Vec<(u8, UserId, String)> = state
+            let hero_won = record
+                .participants
+                .iter()
+                .any(|p| !is_quick_seat_bot_id(p.player_id) && p.net_delta > 0);
+            let pot_bb = total_pot / bb;
+            let text_candidates: Vec<(u8, UserId, String)> = state
                 .seats
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, opt)| {
                     let s = opt.as_ref()?;
-                    is_quick_seat_bot_id(s.player_id)
+                    (is_quick_seat_bot_id(s.player_id)
+                        && !s.sitting_out
+                        && self
+                            .sessions
+                            .get(&s.player_id)
+                            .is_some_and(|x| x.chattiness == ChatChattiness::Social))
                         .then(|| (idx as u8, s.player_id, s.display_name.clone()))
                 })
                 .collect();
-            if !candidates.is_empty() {
-                let hero_won = record
-                    .participants
-                    .iter()
-                    .any(|p| !is_quick_seat_bot_id(p.player_id) && p.net_delta > 0);
-                let (seat, user_id, display_name) =
-                    candidates[(self.rng.next_u32() as usize) % candidates.len()].clone();
-                let content = if (self.rng.next_u32() % 100) < 50 {
-                    let r_pool: &[u32] = if hero_won {
-                        &[1, 3, 14, 25] // Nice hand!, 🔥, 👏, Ship It!
-                    } else {
-                        &[4, 13, 30, 31, 34] // 😅, 🤯, Drama!, River Magic!, Ice Cold!
-                    };
-                    PendingQuickSeatChatContent::PresetReaction(
-                        r_pool[(self.rng.next_u32() as usize) % r_pool.len()],
-                    )
+
+            if llm_enabled
+                && pot_bb >= 20
+                && !text_candidates.is_empty()
+                && now_ms >= self.last_unprompted_text_at_ms.saturating_add(45_000)
+                && self.can_start_llm_call(now_ms, false)
+                && (self.rng.next_u32() % 100) < 28
+            {
+                let (seat, user_id, display_name) = text_candidates
+                    [(self.rng.next_u32() as usize) % text_candidates.len()]
+                .clone();
+                self.mark_llm_call_started(now_ms);
+                self.last_unprompted_text_at_ms = now_ms;
+                let reason = if hero_won {
+                    format!("A real player just dragged a {pot_bb}BB pot")
                 } else {
-                    let t_pool: &[&str] = if hero_won {
-                        &["nh", "nice hand", "wp", "nice call"]
-                    } else {
-                        &["wild pot", "tough beat 😅", "huge pot", "what a hand"]
-                    };
-                    PendingQuickSeatChatContent::Text(
-                        t_pool[(self.rng.next_u32() as usize) % t_pool.len()].to_owned(),
-                    )
+                    format!("A big {pot_bb}BB pot just finished")
                 };
-                let delay_ms = match &content {
-                    PendingQuickSeatChatContent::Text(_) => {
-                        self.human_chat_delay_ms(&content, 2_800, 2_701)
-                    }
-                    PendingQuickSeatChatContent::PresetReaction(_) => {
-                        self.human_chat_delay_ms(&content, 1_900, 2_001)
-                    }
-                };
-                self.pending_chat = Some(PendingQuickSeatChat {
-                    fire_at_ms: now_ms.saturating_add(delay_ms),
+                let req = self.build_llm_request(
+                    state,
                     seat,
                     user_id,
                     display_name,
-                    content,
-                });
+                    QuickSeatLlmTrigger::NotableHand { reason },
+                    now_ms,
+                    None,
+                );
+                return QuickSeatChatDispatch::RequestLlm(Box::new(req));
+            }
+
+            if (self.rng.next_u32() % 100) < 26 {
+                let r_candidates: Vec<(u8, UserId, String)> = state
+                    .seats
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, opt)| {
+                        let s = opt.as_ref()?;
+                        (is_quick_seat_bot_id(s.player_id)
+                            && !s.sitting_out
+                            && self
+                                .sessions
+                                .get(&s.player_id)
+                                .is_some_and(|x| x.chattiness != ChatChattiness::Silent))
+                            .then(|| (idx as u8, s.player_id, s.display_name.clone()))
+                    })
+                    .collect();
+                if !r_candidates.is_empty() {
+                    let (seat, user_id, display_name) =
+                        r_candidates[(self.rng.next_u32() as usize) % r_candidates.len()].clone();
+                    let r_pool: &[u32] = if hero_won {
+                        &[1, 3, 14, 25]
+                    } else {
+                        &[4, 13, 30, 31, 34]
+                    };
+                    let content = PendingQuickSeatChatContent::PresetReaction(
+                        r_pool[(self.rng.next_u32() as usize) % r_pool.len()],
+                    );
+                    let delay_ms = self.human_chat_delay_ms(&content, 1_900, 2_001);
+                    self.pending_chat = Some(PendingQuickSeatChat {
+                        fire_at_ms: now_ms.saturating_add(delay_ms),
+                        seat,
+                        user_id,
+                        display_name,
+                        content,
+                    });
+                    return QuickSeatChatDispatch::ScheduledLocal;
+                }
             }
         }
+        QuickSeatChatDispatch::None
     }
 
     /// Emits at most one due roster lifecycle action (newcomer arrival, departure, sit-out,
@@ -1632,7 +2440,24 @@ impl QuickSeatBotController {
                 });
             }
 
-            // Voluntary / bust-out departures (rate-limited to avoid churn).
+            // Voluntary / bust-out departures (farewell fires 1.8s-3.2s BEFORE standing up).
+            if let Some(ready_uid) = state.seats.iter().flatten().find_map(|s| {
+                if !is_quick_seat_bot_id(s.player_id) {
+                    return None;
+                }
+                let sess = self.sessions.get(&s.player_id)?;
+                let leave_at = sess.leave_after_ms?;
+                (cur_ms >= leave_at).then_some((s.player_id, s.display_name.clone()))
+            }) {
+                let (uid, name) = ready_uid;
+                self.last_roster_change_at_ms = cur_ms;
+                self.record_bot_departed(uid, &name);
+                return Some(QuickSeatRosterAction::StandUpOpponent {
+                    user_id: uid,
+                    farewell_chat: None,
+                });
+            }
+
             if cur_ms >= self.last_roster_change_at_ms.saturating_add(10_000) {
                 let leave_info = state.seats.iter().enumerate().find_map(|(idx, opt)| {
                     let s = opt.as_ref()?;
@@ -1640,22 +2465,39 @@ impl QuickSeatBotController {
                         return None;
                     }
                     let sess = self.sessions.get(&s.player_id)?;
-                    sess.pending_leave
-                        .then(|| (idx as u8, s.player_id, s.display_name.clone(), sess.pending_farewell.clone()))
+                    (sess.pending_leave && sess.leave_after_ms.is_none()).then(|| {
+                        (
+                            idx as u8,
+                            s.player_id,
+                            s.display_name.clone(),
+                            sess.pending_farewell.clone(),
+                            sess.farewell_sent_at_ms.is_some(),
+                        )
+                    })
                 });
-                if let Some((seat, uid, name, farewell)) = leave_info {
+                if let Some((seat, uid, name, farewell, already_said)) = leave_info {
+                    if let (Some(txt), false) = (farewell, already_said) {
+                        let leave_delay = 1_800 + u64::from(self.rng.next_u32() % 1_401);
+                        if let Some(sess) = self.sessions.get_mut(&uid) {
+                            sess.farewell_sent_at_ms = Some(cur_ms);
+                            sess.leave_after_ms = Some(cur_ms.saturating_add(leave_delay));
+                            sess.pending_farewell = None;
+                        }
+                        return Some(QuickSeatRosterAction::SayFarewell {
+                            chat: PendingQuickSeatChat {
+                                fire_at_ms: cur_ms,
+                                seat,
+                                user_id: uid,
+                                display_name: name,
+                                content: PendingQuickSeatChatContent::Text(txt),
+                            },
+                        });
+                    }
                     self.last_roster_change_at_ms = cur_ms;
                     self.record_bot_departed(uid, &name);
-                    let farewell_chat = farewell.map(|txt| PendingQuickSeatChat {
-                        fire_at_ms: cur_ms.saturating_add(900 + u64::from(self.rng.next_u32() % 701)),
-                        seat,
-                        user_id: uid,
-                        display_name: name,
-                        content: PendingQuickSeatChatContent::Text(txt),
-                    });
                     return Some(QuickSeatRosterAction::StandUpOpponent {
                         user_id: uid,
-                        farewell_chat,
+                        farewell_chat: None,
                     });
                 }
             }
@@ -1809,11 +2651,15 @@ impl QuickSeatBotController {
                 .clamp(state.config.min_buyin, state.config.max_buyin);
                 let user_id = allocate_quick_seat_opponent_id();
                 self.personas.insert(user_id, persona);
+                let chattiness = sample_chattiness(&mut self.rng);
+                let voice = sample_voice_style(&mut self.rng);
                 self.sessions.insert(
                     user_id,
                     OpponentSessionState {
                         persona,
                         avatar_id,
+                        chattiness,
+                        voice,
                         hands_played: 0,
                         target_hands: 8 + (self.rng.next_u32() % 19),
                         sit_out_hands_remaining: 0,
@@ -1823,25 +2669,28 @@ impl QuickSeatBotController {
                         pending_rebuy_amount: 0,
                         pending_leave: false,
                         pending_farewell: None,
+                        farewell_sent_at_ms: None,
+                        leave_after_ms: None,
                     },
                 );
                 self.allocated_ids.push(user_id);
 
-                let greeting_chat = if (self.rng.next_u32() % 100) < 25
+                let greeting_chat = if chattiness == ChatChattiness::Social
+                    && (self.rng.next_u32() % 100) < 20
                     && self.pending_chat.is_none()
-                    && cur_ms >= self.last_bot_chat_at_ms.saturating_add(14_000)
+                    && cur_ms >= self.last_unprompted_text_at_ms.saturating_add(45_000)
                 {
-                    let greetings = ["hey all", "gl everyone!", "hey, gl"];
-                    let txt =
-                        greetings[(self.rng.next_u32() as usize) % greetings.len()].to_owned();
-                    let content = PendingQuickSeatChatContent::Text(txt);
-                    let delay_ms = self.human_chat_delay_ms(&content, 3_000, 3_001);
-                    Some(PendingQuickSeatChat {
-                        fire_at_ms: cur_ms.saturating_add(delay_ms),
-                        seat,
-                        user_id,
-                        display_name: picked_name.clone(),
-                        content,
+                    self.pick_fresh_phrase(&["hey all", "gl everyone", "hey, gl"]).map(|txt| {
+                        let content = PendingQuickSeatChatContent::Text(txt.to_owned());
+                        let delay_ms = self.human_chat_delay_ms(&content, 3_000, 3_001);
+                        self.last_unprompted_text_at_ms = cur_ms.saturating_add(delay_ms);
+                        PendingQuickSeatChat {
+                            fire_at_ms: cur_ms.saturating_add(delay_ms),
+                            seat,
+                            user_id,
+                            display_name: picked_name.clone(),
+                            content,
+                        }
                     })
                 } else {
                     None
@@ -2939,12 +3788,26 @@ mod tests {
         // BTN (seat 0) should get negative adj (wider), UTG (seat 3) should get positive adj (tighter).
         assert!(preflop_position_adj(&state, 0) < preflop_position_adj(&state, 3));
 
-        // 2. Reply to Hero chat schedules natural non-forbidden message with cooldown.
+        // 2. Reply to Hero chat schedules natural non-forbidden message with cooldown & human delay.
         let mut ctrl = QuickSeatBotController::new([9u8; 32], &QUICK_SEAT_PERSONAS, 2_000);
+        // Ensure a known bot is the aggressor & Social so the test deterministically checks reply timing.
+        let rohan_uid = QUICK_SEAT_PERSONAS[2].user_id();
+        if let Some(sess) = ctrl.sessions.get_mut(&rohan_uid) {
+            sess.chattiness = ChatChattiness::Social;
+        }
+        ctrl.last_hand_summary = Some(LastHandChatContext {
+            winner_uid: Some(rohan_uid),
+            biggest_loser_uid: None,
+            last_aggressor_uid: Some(rohan_uid),
+            involved_uids: [rohan_uid].into_iter().collect(),
+            public_summary_line: "NLH 10/20 18BB pot, board As 9c 2d, Rohan won".to_owned(),
+            speaker_cards_by_uid: HashMap::new(),
+        });
         let mut replied = false;
         for t in (1_000..=46_000).step_by(15_000) {
-            ctrl.schedule_reply_to_hero_chat(&state, "nice bluff!", t);
+            let _ = ctrl.schedule_reply_to_hero_chat(&state, "Hero", "nice bluff!", t, false);
             if let Some(chat) = ctrl.pending_chat.clone() {
+                assert_eq!(chat.user_id, rohan_uid, "only the aggressor should answer bluff?");
                 if let PendingQuickSeatChatContent::Text(txt) = &chat.content {
                     let lower = txt.to_ascii_lowercase();
                     assert!(!lower.contains("ai"));
@@ -3432,5 +4295,157 @@ mod tests {
             }
         }
         assert!(saw_reaction, "expected sweat reaction on all-in runout");
+    }
+
+    #[test]
+    fn quick_seat_chat_is_role_accurate_private_sparse_and_llm_ready() {
+        let cfg = poker_core::TableConfig {
+            variant: Variant::Nlh,
+            max_seats: 9,
+            small_blind: 10,
+            big_blind: 20,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 400,
+            max_buyin: 4_000,
+            action_clock_ms: Some(20_000),
+            timebank_initial_ms: 15_000,
+            timebank_max_chips: 3,
+            timebank_replenish_hands: 10,
+            disconnect_grace_ms: 10_000,
+            allow_utg_straddle: true,
+            allow_mississippi_straddle: false,
+            allow_run_it_twice: true,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: true,
+            require_buyin_approval: false,
+        };
+        let mut state = TableState::new(TableId(77), None, cfg).unwrap();
+        let hero_uid = UserId(42);
+        let rohan = QUICK_SEAT_PERSONAS[2];
+        let maya = QUICK_SEAT_PERSONAS[3];
+        let vikram = QUICK_SEAT_PERSONAS[0];
+        for (uid, name, seat) in [
+            (hero_uid, "Shekhar", 0),
+            (rohan.user_id(), rohan.display_name, 1),
+            (maya.user_id(), maya.display_name, 2),
+            (vikram.user_id(), vikram.display_name, 3),
+        ] {
+            let _ = apply(
+                &mut state,
+                EngineCommand::SeatPlayer {
+                    player_id: uid,
+                    display_name: name.to_owned(),
+                    seat,
+                    buyin: 2_000,
+                    now_ms: 1_000,
+                },
+            );
+        }
+
+        let mut ctrl = QuickSeatBotController::new([21; 32], &QUICK_SEAT_PERSONAS, 2_000);
+        ctrl.sessions.get_mut(&rohan.user_id()).unwrap().chattiness = ChatChattiness::Social;
+        ctrl.sessions.get_mut(&maya.user_id()).unwrap().chattiness = ChatChattiness::Silent;
+        ctrl.sessions.get_mut(&vikram.user_id()).unwrap().chattiness = ChatChattiness::Rare;
+        ctrl.last_hand_summary = Some(LastHandChatContext {
+            winner_uid: Some(vikram.user_id()),
+            biggest_loser_uid: Some(hero_uid),
+            last_aggressor_uid: Some(rohan.user_id()),
+            involved_uids: [hero_uid, vikram.user_id(), rohan.user_id()]
+                .into_iter()
+                .collect(),
+            public_summary_line: "NLH 10/20 24BB pot, board Qh 9c 2d 5s 3c, Vikram won".to_owned(),
+            speaker_cards_by_uid: [(rohan.user_id(), "7s 6s".to_owned())].into_iter().collect(),
+        });
+        ctrl.record_chat_message("Shekhar", "nice river!", false);
+
+        // 1. Unmatched freeform Hero chat stays silent locally (no off-topic canned fallback).
+        let local = ctrl.schedule_reply_to_hero_chat(
+            &state,
+            "Shekhar",
+            "where are you guys playing from?",
+            5_000,
+            false,
+        );
+        assert!(matches!(local, QuickSeatChatDispatch::None));
+
+        // 2. With LLM enabled, freeform Hero chat emits RequestLlm with full context & NO other player's cards.
+        let llm_dispatch = ctrl.schedule_reply_to_hero_chat(
+            &state,
+            "Shekhar",
+            "where are you guys playing from?",
+            5_000,
+            true,
+        );
+        let QuickSeatChatDispatch::RequestLlm(req) = llm_dispatch else {
+            panic!("expected RequestLlm for freeform hero chat when LLM is enabled");
+        };
+        assert_eq!(req.user_id, rohan.user_id());
+        assert!(req.fallback_text.is_none());
+        assert!(req.table_roster_summary.contains("Shekhar"));
+        assert!(req.public_hand_summary.as_deref().unwrap_or("").contains("24BB"));
+        assert!(req.recent_chat.iter().any(|l| l.contains("Shekhar: nice river!")));
+        assert_eq!(req.speaker_own_cards.as_deref(), Some("7s 6s"));
+        // Rate limit blocks immediate second call while in flight.
+        assert!(!ctrl.can_start_llm_call(6_000, true));
+        ctrl.finish_llm_call();
+        assert!(!ctrl.can_start_llm_call(12_000, true)); // inside 10s cooldown
+        assert!(ctrl.can_start_llm_call(16_000, true)); // past 10s cooldown
+
+        // 3. Compliment "nh" targets the hand winner (Vikram), not a random bystander.
+        let mut nh_sender = None;
+        for t in (20_000..=100_000).step_by(15_000) {
+            let _ = ctrl.schedule_reply_to_hero_chat(&state, "Shekhar", "nh", t, false);
+            if let Some(chat) = ctrl.pending_chat.take() {
+                nh_sender = Some(chat.user_id);
+                break;
+            }
+        }
+        assert_eq!(nh_sender, Some(vikram.user_id()));
+
+        // 4. Sitting-out players never respond.
+        let _ = apply(
+            &mut state,
+            EngineCommand::SetSitOut {
+                player_id: rohan.user_id(),
+                sitting_out: true,
+                now_ms: 110_000,
+            },
+        );
+        let d_sitout = ctrl.schedule_reply_to_hero_chat(
+            &state,
+            "Shekhar",
+            "rohan what was that?",
+            120_000,
+            true,
+        );
+        assert!(matches!(d_sitout, QuickSeatChatDispatch::None));
+
+        // 5. Pre-standup farewell fires BEFORE StandUpOpponent.
+        let _ = apply(
+            &mut state,
+            EngineCommand::SetSitOut {
+                player_id: rohan.user_id(),
+                sitting_out: false,
+                now_ms: 125_000,
+            },
+        );
+        {
+            let sess = ctrl.sessions.get_mut(&rohan.user_id()).unwrap();
+            sess.pending_leave = true;
+            sess.pending_farewell = Some("gg all".to_owned());
+        }
+        let act1 = ctrl.take_due_roster_action(&state, 200_000);
+        assert!(matches!(act1, Some(QuickSeatRosterAction::SayFarewell { .. })));
+        let act2_too_early = ctrl.take_due_roster_action(&state, 200_500);
+        assert!(
+            !matches!(act2_too_early, Some(QuickSeatRosterAction::StandUpOpponent { user_id, .. }) if user_id == rohan.user_id()),
+            "opponent must not stand up immediately after farewell"
+        );
+        let act3 = ctrl.take_due_roster_action(&state, 205_000);
+        assert!(matches!(
+            act3,
+            Some(QuickSeatRosterAction::StandUpOpponent { user_id, .. }) if user_id == rohan.user_id()
+        ));
     }
 }

@@ -103,6 +103,8 @@ pub struct ServerServices {
     pub avatars: AvatarRegistry,
     /// Optional out-of-band notification callback for table events (kicks, low credits).
     pub on_notify: Option<TableNotificationHook>,
+    /// Optional async LLM client for organic Quick Seat opponent chat.
+    pub quick_seat_llm: Option<Arc<crate::quick_seat_llm::QuickSeatLlmClient>>,
 }
 
 /// Concrete in-memory [`InMemoryClubService`] alias used by [`ServerServices::in_memory`].
@@ -178,6 +180,7 @@ impl ServerServices {
             directory,
             avatars: Arc::new(std::sync::RwLock::new(HashMap::new())),
             on_notify: None,
+            quick_seat_llm: crate::quick_seat_llm::QuickSeatLlmClient::from_env().map(Arc::new),
         }
     }
 
@@ -210,6 +213,7 @@ impl ServerServices {
             directory,
             avatars: Arc::new(std::sync::RwLock::new(HashMap::new())),
             on_notify: None,
+            quick_seat_llm: None,
         }
     }
 }
@@ -1836,6 +1840,7 @@ impl ServerHandle {
             on_notify: self.services.on_notify.clone(),
             avatars: Arc::clone(&self.services.avatars),
             on_quick_seat_expired: None,
+            quick_seat_llm: self.services.quick_seat_llm.clone(),
         }
     }
 }

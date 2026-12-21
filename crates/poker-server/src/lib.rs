@@ -12,6 +12,7 @@ pub mod fairness;
 pub mod http_api;
 pub mod notifications;
 pub mod quick_seat_bots;
+pub mod quick_seat_llm;
 pub mod routing;
 pub mod server;
 pub mod telemetry;

@@ -306,6 +306,8 @@ pub struct ActorPorts {
     pub avatars: AvatarRegistry,
     /// Optional cleanup callback invoked when an abandoned Quick Seat table expires.
     pub on_quick_seat_expired: Option<Arc<dyn Fn(TableId) + Send + Sync>>,
+    /// Optional async LLM client for organic Quick Seat opponent chat.
+    pub quick_seat_llm: Option<Arc<crate::quick_seat_llm::QuickSeatLlmClient>>,
 }
 
 #[derive(Clone)]
@@ -525,6 +527,21 @@ pub enum ActorInput {
         user_id: UserId,
         /// Reply channel with remaining human count.
         reply: oneshot::Sender<QuickSeatLeaveOutcome>,
+    },
+    /// Delivers the result of an off-loop async Quick Seat LLM chat request.
+    DeliverQuickSeatLlmChat {
+        /// Target opponent seat index.
+        seat: u8,
+        /// Target opponent synthetic user ID.
+        user_id: UserId,
+        /// Target opponent display name.
+        display_name: String,
+        /// Validated LLM reply text (`None` if `[NO_REPLY]`, error, or timeout).
+        text: Option<String>,
+        /// Timestamp (ms) when the reply was initiated.
+        scheduled_at_ms: u64,
+        /// Optional exact-intent fallback text if `text` is `None`.
+        fallback_text: Option<String>,
     },
     /// Inspect current occupancy and match eligibility of a shared Quick Seat table.
     InspectQuickSeatMatchState {
@@ -913,6 +930,7 @@ fn spawn_actor_loop(
     runtime_state: Option<RecoveredRuntimeState>,
 ) -> TableActorHandle {
     let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let weak_tx = tx.downgrade();
     let alive = Arc::new(AtomicBool::new(true));
     let alive_clone = Arc::clone(&alive);
     let table_id = metadata.table_id;
@@ -921,6 +939,7 @@ fn spawn_actor_loop(
     spawn_task(async move {
         let mut actor =
             TableActor::new(wal_session, meta_clone, node_id, ports, initial_server_seq);
+        actor.self_tx = Some(weak_tx);
         let mark_seats_disconnected = runtime_state.is_some();
         if let Some(rt) = runtime_state {
             actor.pending_terminate = rt.pending_terminate;
@@ -1125,6 +1144,8 @@ struct TableActor {
     quick_seat_player_meters: HashMap<UserId, QuickSeatPlayerMeter>,
     /// Last timestamp when per-player Quick Seat billing was advanced.
     last_quick_seat_billing_ms: u64,
+    /// Weak handle to this actor's inbox so async background tasks can deliver results safely.
+    self_tx: Option<tokio_mpsc::WeakUnboundedSender<ActorInput>>,
 }
 
 /// Outcome of joining a real player into a shared Quick Seat table.
@@ -1428,6 +1449,7 @@ impl TableActor {
             pending_quick_seat_humans: Vec::new(),
             quick_seat_player_meters: HashMap::new(),
             last_quick_seat_billing_ms: init_ms,
+            self_tx: None,
         }
     }
 
@@ -2445,6 +2467,23 @@ impl TableActor {
             ActorInput::LeaveQuickSeatHuman { user_id, reply } => {
                 let res = self.handle_leave_quick_seat_human(user_id).await;
                 let _ = reply.send(res);
+            }
+            ActorInput::DeliverQuickSeatLlmChat {
+                seat,
+                user_id,
+                display_name,
+                text,
+                scheduled_at_ms,
+                fallback_text,
+            } => {
+                self.handle_delivered_quick_seat_llm_chat(
+                    seat,
+                    user_id,
+                    display_name,
+                    text,
+                    scheduled_at_ms,
+                    fallback_text,
+                );
             }
             ActorInput::InspectQuickSeatMatchState { reply } => {
                 let _ = reply.send(self.build_quick_seat_match_info());
@@ -3785,15 +3824,30 @@ impl TableActor {
 
         self.record_human_activity(t_ms);
         if self.metadata.is_quick_seat && !crate::quick_seat_bots::is_quick_seat_bot_id(user_id) {
-            if let Some(qs) = self.quick_seat.as_mut() {
+            let llm_enabled = self.ports.quick_seat_llm.is_some();
+            let dispatch = if let Some(qs) = self.quick_seat.as_mut() {
                 match &sanitized {
                     ChatContent::Text(txt) => {
-                        qs.schedule_reply_to_hero_chat(self.wal.state(), txt, t_ms);
+                        qs.record_chat_message(&sender_name, txt, false);
+                        qs.schedule_reply_to_hero_chat(
+                            self.wal.state(),
+                            &sender_name,
+                            txt,
+                            t_ms,
+                            llm_enabled,
+                        )
                     }
                     ChatContent::PresetReactionId(rid) => {
+                        qs.record_chat_message(&sender_name, &format!("[reaction #{rid}]"), false);
                         qs.schedule_reply_to_hero_reaction(self.wal.state(), *rid, t_ms);
+                        crate::quick_seat_bots::QuickSeatChatDispatch::None
                     }
                 }
+            } else {
+                crate::quick_seat_bots::QuickSeatChatDispatch::None
+            };
+            if let crate::quick_seat_bots::QuickSeatChatDispatch::RequestLlm(req) = dispatch {
+                self.spawn_quick_seat_llm_task(*req);
             }
         }
         let delta = TableDelta {
@@ -3806,6 +3860,63 @@ impl TableActor {
             })),
         };
         self.push_and_broadcast_delta(delta, HashMap::new(), t_ms);
+    }
+
+    fn spawn_quick_seat_llm_task(&self, req: crate::quick_seat_llm::QuickSeatLlmRequest) {
+        let (Some(client), Some(weak_tx)) =
+            (self.ports.quick_seat_llm.clone(), self.self_tx.clone())
+        else {
+            return;
+        };
+        spawn_task(async move {
+            let text = client.generate_reply(&req).await;
+            if let Some(tx) = weak_tx.upgrade() {
+                let _ = tx.send(ActorInput::DeliverQuickSeatLlmChat {
+                    seat: req.seat,
+                    user_id: req.user_id,
+                    display_name: req.speaker_name,
+                    text,
+                    scheduled_at_ms: req.scheduled_at_ms,
+                    fallback_text: req.fallback_text,
+                });
+            }
+        });
+    }
+
+    fn handle_delivered_quick_seat_llm_chat(
+        &mut self,
+        seat: u8,
+        user_id: UserId,
+        display_name: String,
+        text: Option<String>,
+        scheduled_at_ms: u64,
+        fallback_text: Option<String>,
+    ) {
+        if let Some(qs) = self.quick_seat.as_mut() {
+            qs.finish_llm_call();
+        }
+        let Some(raw) = text.or(fallback_text) else {
+            return;
+        };
+        let Ok(clean) = self
+            .ports
+            .moderation
+            .sanitize_or_reject(&raw, ModerationContext::TableChat)
+        else {
+            return;
+        };
+        let cur_ms = now_ms();
+        if let Some(qs) = self.quick_seat.as_mut() {
+            let _ = qs.schedule_delivered_llm_chat(
+                self.wal.state(),
+                seat,
+                user_id,
+                display_name,
+                clean,
+                scheduled_at_ms,
+                cur_ms,
+            );
+        }
     }
 
     async fn apply_and_broadcast(
@@ -4632,8 +4743,14 @@ impl TableActor {
                 let variant_str = format!("{:?}", record.variant).to_ascii_lowercase();
                 if self.metadata.is_quick_seat {
                     crate::telemetry::inc_quick_seat_hands_completed(&variant_str);
-                    if let Some(qs) = self.quick_seat.as_mut() {
-                        qs.on_hand_completed(self.wal.state(), record, t_ms);
+                    let llm_enabled = self.ports.quick_seat_llm.is_some();
+                    let dispatch = if let Some(qs) = self.quick_seat.as_mut() {
+                        qs.on_hand_completed(self.wal.state(), record, t_ms, llm_enabled)
+                    } else {
+                        crate::quick_seat_bots::QuickSeatChatDispatch::None
+                    };
+                    if let crate::quick_seat_bots::QuickSeatChatDispatch::RequestLlm(req) = dispatch {
+                        self.spawn_quick_seat_llm_task(*req);
                     }
                 } else {
                     crate::telemetry::inc_hands_completed(&variant_str);
@@ -5620,14 +5737,19 @@ impl TableActor {
         // Fire any scheduled natural chat line or overhead reaction/sticker from an opponent.
         let due_chat = self.quick_seat.as_mut().and_then(|qs| qs.take_due_chat(cur_ms));
         if let Some(chat) = due_chat {
-            let content = match chat.content {
+            let (content, log_text, is_text) = match chat.content {
                 crate::quick_seat_bots::PendingQuickSeatChatContent::Text(txt) => {
-                    ChatContent::Text(txt)
+                    (ChatContent::Text(txt.clone()), txt, true)
                 }
-                crate::quick_seat_bots::PendingQuickSeatChatContent::PresetReaction(rid) => {
-                    ChatContent::PresetReactionId(rid)
-                }
+                crate::quick_seat_bots::PendingQuickSeatChatContent::PresetReaction(rid) => (
+                    ChatContent::PresetReactionId(rid),
+                    format!("[reaction #{rid}]"),
+                    false,
+                ),
             };
+            if let Some(qs) = self.quick_seat.as_mut() {
+                qs.record_chat_message(&chat.display_name, &log_text, is_text);
+            }
             let delta = TableDelta {
                 hand_id: self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0),
                 kind: Some(TableDeltaKind::Chat(ChatEvent {
@@ -5693,6 +5815,30 @@ impl TableActor {
                         if qs.pending_chat.is_none() {
                             qs.pending_chat = Some(chat);
                         }
+                    }
+                }
+                crate::quick_seat_bots::QuickSeatRosterAction::SayFarewell { chat } => {
+                    if let crate::quick_seat_bots::PendingQuickSeatChatContent::Text(txt) =
+                        chat.content
+                    {
+                        if let Some(qs) = self.quick_seat.as_mut() {
+                            qs.record_chat_message(&chat.display_name, &txt, true);
+                        }
+                        let delta = TableDelta {
+                            hand_id: self
+                                .wal
+                                .state()
+                                .hand
+                                .as_ref()
+                                .map_or(0, |h| h.hand_id.0),
+                            kind: Some(TableDeltaKind::Chat(ChatEvent {
+                                sender_seat: u32::from(chat.seat),
+                                sender_user_id: chat.user_id.0,
+                                sender_name: chat.display_name,
+                                content: Some(ChatContent::Text(txt)),
+                            })),
+                        };
+                        self.push_and_broadcast_delta(delta, HashMap::new(), cur_ms);
                     }
                 }
                 crate::quick_seat_bots::QuickSeatRosterAction::StandUpOpponent {

@@ -101,6 +101,11 @@ async fn async_main() {
         }
     };
     extras.prometheus = Some(prometheus);
+    if let Some(llm) = &services.quick_seat_llm {
+        tracing::info!(model = %llm.model(), "quick seat organic llm chat enabled");
+    } else {
+        tracing::info!("quick seat organic llm chat disabled (GEMINI_API_KEY not set)");
+    }
 
     let pg_tables_for_restore = extras.pg_tables.clone();
     let grace_secs = config.shutdown_grace_secs;
