@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_QUICK_SEAT_LLM_MODEL: &str = "gemini-3.5-flash-lite";
 
 /// Default HTTP request timeout (ms) for a single Gemini Flash-Lite call.
-pub const DEFAULT_QUICK_SEAT_LLM_TIMEOUT_MS: u64 = 3_500;
+/// `gemini-3.5-flash-lite` routinely takes ~4.5-7s per call, which fits naturally
+/// inside the human read/typing delay window.
+pub const DEFAULT_QUICK_SEAT_LLM_TIMEOUT_MS: u64 = 10_000;
 
 /// Per-opponent consistent texting style used to diversify table voices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +245,7 @@ impl QuickSeatLlmClient {
             },
         };
 
+        let started_at = std::time::Instant::now();
         let resp = match self
             .http
             .post(&url)
@@ -253,15 +256,21 @@ impl QuickSeatLlmClient {
         {
             Ok(r) => r,
             Err(err) => {
-                tracing::debug!(model = %self.model, %err, "quick seat llm request failed");
+                tracing::warn!(
+                    model = %self.model,
+                    elapsed_ms = started_at.elapsed().as_millis() as u64,
+                    %err,
+                    "quick seat llm request failed"
+                );
                 return None;
             }
         };
 
         if !resp.status().is_success() {
-            tracing::debug!(
+            tracing::warn!(
                 model = %self.model,
                 status = %resp.status(),
+                elapsed_ms = started_at.elapsed().as_millis() as u64,
                 "quick seat llm returned non-success status"
             );
             return None;
@@ -270,7 +279,12 @@ impl QuickSeatLlmClient {
         let parsed: GeminiResponse = match resp.json().await {
             Ok(p) => p,
             Err(err) => {
-                tracing::debug!(model = %self.model, %err, "quick seat llm json decode failed");
+                tracing::warn!(
+                    model = %self.model,
+                    elapsed_ms = started_at.elapsed().as_millis() as u64,
+                    %err,
+                    "quick seat llm json decode failed"
+                );
                 return None;
             }
         };
@@ -288,7 +302,25 @@ impl QuickSeatLlmClient {
                     .join(" ")
             })?;
 
-        validate_llm_chat_reply(&raw_text, &req.recent_phrases, &req.speaker_name)
+        let validated = validate_llm_chat_reply(&raw_text, &req.recent_phrases, &req.speaker_name);
+        if let Some(ref reply) = validated {
+            tracing::info!(
+                model = %self.model,
+                speaker = %req.speaker_name,
+                elapsed_ms = started_at.elapsed().as_millis() as u64,
+                chars = reply.chars().count(),
+                "quick seat llm reply generated"
+            );
+        } else {
+            tracing::info!(
+                model = %self.model,
+                speaker = %req.speaker_name,
+                elapsed_ms = started_at.elapsed().as_millis() as u64,
+                raw_len = raw_text.len(),
+                "quick seat llm reply skipped or rejected"
+            );
+        }
+        validated
     }
 }
 

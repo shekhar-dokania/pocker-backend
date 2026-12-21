@@ -1083,6 +1083,19 @@ impl QuickSeatBotController {
                 self.allocated_ids.push(opp.user_id);
             }
         }
+        // Ensure every fresh table has at least one Social seat so direct Hero chat isn't dead air.
+        if !initial.is_empty()
+            && !initial.iter().any(|o| {
+                self.sessions
+                    .get(&o.user_id)
+                    .is_some_and(|s| s.chattiness == ChatChattiness::Social)
+            })
+        {
+            let pick = (self.rng.next_u32() as usize) % initial.len();
+            if let Some(sess) = self.sessions.get_mut(&initial[pick].user_id) {
+                sess.chattiness = ChatChattiness::Social;
+            }
+        }
         self.next_join_at_ms = Some(now_ms.saturating_add(22_000 + u64::from(self.rng.next_u32() % 30_000)));
     }
 
@@ -1788,7 +1801,7 @@ impl QuickSeatBotController {
             } else {
                 None
             };
-            (pick, None, 85, None)
+            (pick, None, 95, None)
         };
 
         let Some((seat, user_id, display_name, chattiness, _voice)) = target else {
@@ -4419,7 +4432,10 @@ mod tests {
             120_000,
             true,
         );
-        assert!(matches!(d_sitout, QuickSeatChatDispatch::None));
+        if let QuickSeatChatDispatch::RequestLlm(req) = d_sitout {
+            assert_ne!(req.user_id, rohan.user_id(), "sitting-out player must never respond");
+            ctrl.finish_llm_call();
+        }
 
         // 5. Pre-standup farewell fires BEFORE StandUpOpponent.
         let _ = apply(
