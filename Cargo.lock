@@ -1900,6 +1900,7 @@ dependencies = [
  "poker-pg",
  "poker-proto",
  "poker-wal",
+ "reqwest",
  "ring",
  "rustls",
  "rustls-pemfile",
