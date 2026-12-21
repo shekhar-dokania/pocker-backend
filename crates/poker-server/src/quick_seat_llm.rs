@@ -416,9 +416,7 @@ pub fn validate_llm_chat_reply(
 
     // Strip accidental "<speaker_name>:" prefix.
     let prefix = format!("{speaker_name}:");
-    if candidate.len() > prefix.len()
-        && candidate[..prefix.len()].eq_ignore_ascii_case(&prefix)
-    {
+    if candidate.len() > prefix.len() && candidate[..prefix.len()].eq_ignore_ascii_case(&prefix) {
         candidate = candidate[prefix.len()..].trim().to_owned();
     }
 

@@ -4837,7 +4837,8 @@ impl TableActor {
                     } else {
                         crate::quick_seat_bots::QuickSeatChatDispatch::None
                     };
-                    if let crate::quick_seat_bots::QuickSeatChatDispatch::RequestLlm(req) = dispatch {
+                    if let crate::quick_seat_bots::QuickSeatChatDispatch::RequestLlm(req) = dispatch
+                    {
                         self.spawn_quick_seat_llm_task(*req);
                     }
                 } else {
@@ -5466,13 +5467,7 @@ impl TableActor {
             return Ok(QuickSeatJoinOutcome::QueuedForNextHand);
         }
         // 3. Empty seat available right now -> seat immediately (works mid-hand!).
-        if let Some(empty_idx) = self
-            .wal
-            .state()
-            .seats
-            .iter()
-            .position(Option::is_none)
-        {
+        if let Some(empty_idx) = self.wal.state().seats.iter().position(Option::is_none) {
             let seat = empty_idx as u8;
             self.apply_and_broadcast(
                 EngineCommand::SeatPlayer {
@@ -5829,7 +5824,10 @@ impl TableActor {
         self.tick_quick_seat_billing(cur_ms).await;
 
         // Fire any scheduled natural chat line or overhead reaction/sticker from an opponent.
-        let due_chat = self.quick_seat.as_mut().and_then(|qs| qs.take_due_chat(cur_ms));
+        let due_chat = self
+            .quick_seat
+            .as_mut()
+            .and_then(|qs| qs.take_due_chat(cur_ms));
         if let Some(chat) = due_chat {
             let (content, log_text, is_text) = match chat.content {
                 crate::quick_seat_bots::PendingQuickSeatChatContent::Text(txt) => {
@@ -5919,12 +5917,7 @@ impl TableActor {
                             qs.record_chat_message(&chat.display_name, &txt, true);
                         }
                         let delta = TableDelta {
-                            hand_id: self
-                                .wal
-                                .state()
-                                .hand
-                                .as_ref()
-                                .map_or(0, |h| h.hand_id.0),
+                            hand_id: self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0),
                             kind: Some(TableDeltaKind::Chat(ChatEvent {
                                 sender_seat: u32::from(chat.seat),
                                 sender_user_id: chat.user_id.0,
@@ -5944,12 +5937,7 @@ impl TableActor {
                             chat.content
                         {
                             let delta = TableDelta {
-                                hand_id: self
-                                    .wal
-                                    .state()
-                                    .hand
-                                    .as_ref()
-                                    .map_or(0, |h| h.hand_id.0),
+                                hand_id: self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0),
                                 kind: Some(TableDeltaKind::Chat(ChatEvent {
                                     sender_seat: u32::from(chat.seat),
                                     sender_user_id: chat.user_id.0,
@@ -5985,10 +5973,7 @@ impl TableActor {
                         )
                         .await;
                 }
-                crate::quick_seat_bots::QuickSeatRosterAction::SetStraddle {
-                    user_id,
-                    enabled,
-                } => {
+                crate::quick_seat_bots::QuickSeatRosterAction::SetStraddle { user_id, enabled } => {
                     let _ = self
                         .apply_and_broadcast(
                             EngineCommand::SetStraddle {
@@ -6247,7 +6232,8 @@ impl TableActor {
                 if eligible_players >= 2 {
                     self.post_hand_cleanup_deadline_ms = None;
                     if self.wal.state().hand_counter > 0 && self.auto_deal_deadline_ms.is_none() {
-                        self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                        self.auto_deal_deadline_ms =
+                            Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
                     }
                 } else if (self.wal.state().phase == TablePhase::BetweenHands
                     || self.wal.state().last_hand.is_some())
@@ -6403,15 +6389,10 @@ impl TableActor {
             timestamp_secs: ts_secs,
         };
 
-        let outcome = self
-            .ports
-            .billing
-            .charge_tick(req)
-            .await
-            .map_err(|e| {
-                crate::telemetry::inc_billing_tick_failure();
-                format!("billing charge_tick error: {e:?}")
-            })?;
+        let outcome = self.ports.billing.charge_tick(req).await.map_err(|e| {
+            crate::telemetry::inc_billing_tick_failure();
+            format!("billing charge_tick error: {e:?}")
+        })?;
 
         match &outcome {
             TickOutcome::Charged {
@@ -7411,7 +7392,10 @@ mod tests {
                     seat.display_name
                 );
             } else {
-                assert!(!seat.connected, "real human should be marked offline until WS reconnects");
+                assert!(
+                    !seat.connected,
+                    "real human should be marked offline until WS reconnects"
+                );
             }
         }
         assert!(actor.wal.state().paused);

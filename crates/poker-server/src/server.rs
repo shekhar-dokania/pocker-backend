@@ -882,7 +882,12 @@ impl ServerHandle {
                 2
             };
             ranked_matches.push((
-                (tier, sub_tier, 0, std::cmp::Reverse(info.real_human_ids.len())),
+                (
+                    tier,
+                    sub_tier,
+                    0,
+                    std::cmp::Reverse(info.real_human_ids.len()),
+                ),
                 tid,
                 tname,
                 handle,
@@ -892,10 +897,8 @@ impl ServerHandle {
 
         // Try matching into the best existing live 9-Max table of the same variant.
         for (_, tid, tname, handle) in ranked_matches {
-            let billing_tid = poker_billing::TableId::from(format!(
-                "qs:{}:{}:{}",
-                tid.0, req.user_id.0, t_ms
-            ));
+            let billing_tid =
+                poker_billing::TableId::from(format!("qs:{}:{}:{}", tid.0, req.user_id.0, t_ms));
             self.services
                 .billing
                 .preflight_table_launch(LaunchBillingCheck {
@@ -938,10 +941,8 @@ impl ServerHandle {
 
         let table_id = TableId(self.next_table_id.fetch_add(1, Ordering::SeqCst));
         let table_name = format!("{variant_label} 10/20");
-        let billing_tid = poker_billing::TableId::from(format!(
-            "qs:{}:{}:{}",
-            table_id.0, req.user_id.0, t_ms
-        ));
+        let billing_tid =
+            poker_billing::TableId::from(format!("qs:{}:{}:{}", table_id.0, req.user_id.0, t_ms));
 
         self.services
             .billing
@@ -1019,8 +1020,7 @@ impl ServerHandle {
             .await;
 
         let mut opp_seed = [0u8; 32];
-        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut opp_seed)
-            .is_err()
+        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut opp_seed).is_err()
         {
             opp_seed[0..8].copy_from_slice(&table_id.0.to_le_bytes());
             opp_seed[8..16].copy_from_slice(&t_ms.to_le_bytes());
@@ -1052,7 +1052,8 @@ impl ServerHandle {
                 )
                 .await;
         }
-        actor_handle.register_quick_seat_initial_roster(initial_opponents, (req.user_id, billing_tid));
+        actor_handle
+            .register_quick_seat_initial_roster(initial_opponents, (req.user_id, billing_tid));
 
         let mut guard = self.registry.write().expect("registry rwlock poisoned");
         guard.table_meta.insert(table_id, meta);
@@ -1070,7 +1071,11 @@ impl ServerHandle {
                 let mut guard = cleanup_registry.write().expect("registry rwlock poisoned");
                 guard.table_meta.remove(&tid);
                 guard.tables.remove(&tid);
-                guard.table_meta.values().filter(|m| m.is_quick_seat).count()
+                guard
+                    .table_meta
+                    .values()
+                    .filter(|m| m.is_quick_seat)
+                    .count()
             };
             if let Some(pg) = cleanup_pg.clone() {
                 let ts = now_ms();
