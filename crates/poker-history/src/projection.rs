@@ -22,6 +22,16 @@ pub fn project_hand(
     record: &CompletedHandRecord,
     viewer: Option<UserId>,
 ) -> RedactedHandReplay {
+    project_hand_with_number(record, viewer, record.hand_id.0)
+}
+
+/// Projects a [`CompletedHandRecord`] while overriding the displayed per-table `hand_number`.
+#[must_use]
+pub fn project_hand_with_number(
+    record: &CompletedHandRecord,
+    viewer: Option<UserId>,
+    hand_number: u64,
+) -> RedactedHandReplay {
     let participants: Vec<RedactedParticipant> = record
         .participants
         .iter()
@@ -59,6 +69,7 @@ pub fn project_hand(
 
     let mut replay = RedactedHandReplay {
         hand_id: record.hand_id,
+        hand_number,
         timestamp_ms: record.timestamp_ms,
         table_id: record.table_id,
         club_id: record.club_id,
@@ -140,7 +151,7 @@ pub fn render_text_summary(replay: &RedactedHandReplay) -> String {
     let _ = writeln!(
         out,
         "Hand #{} | {} {}/{} (Ante {}{}) | Dealer Seat {}{}",
-        replay.hand_id.0,
+        replay.display_hand_number(),
         variant_str,
         replay.small_blind,
         replay.big_blind,

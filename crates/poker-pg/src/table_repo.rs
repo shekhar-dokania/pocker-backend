@@ -38,6 +38,8 @@ pub struct PersistedTableRecord {
     pub pending_chip_requests_json: serde_json::Value,
     /// Next monotonic `request_id` for pending chip requests.
     pub next_chip_request_id: u64,
+    /// Whether this table belongs to the shared Quick Seat matchmaking pool.
+    pub is_quick_seat: bool,
 }
 
 /// Durable per-table player session accounting record.
@@ -172,8 +174,8 @@ impl PgTableRepo {
         };
         sqlx::query(
             "INSERT INTO active_tables
-             (table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             (table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, is_quick_seat)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (table_id) DO NOTHING",
         )
         .bind(rec.table_id.0 as i64)
@@ -186,6 +188,7 @@ impl PgTableRepo {
         .bind(rec.room_code.as_deref())
         .bind(cfg_val)
         .bind(rec.created_at_ms as i64)
+        .bind(rec.is_quick_seat)
         .execute(&self.pool)
         .await
         .map_err(|e| format!("pg save active_table: {e}"))?;
@@ -195,7 +198,7 @@ impl PgTableRepo {
     /// List all persisted active tables ordered by creation time (used on server boot).
     pub async fn list_tables(&self) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat
              FROM active_tables
              WHERE status = 'Active'
              ORDER BY created_at_ms ASC",
@@ -213,7 +216,7 @@ impl PgTableRepo {
         limit: i64,
     ) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat
              FROM active_tables
              WHERE status = 'Terminated'
              ORDER BY COALESCE(terminated_at_ms, created_at_ms) DESC
@@ -233,7 +236,7 @@ impl PgTableRepo {
         table_id: TableId,
     ) -> Result<Option<PersistedTableRecord>, String> {
         let row = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat
              FROM active_tables
              WHERE table_id = $1",
         )
@@ -273,6 +276,7 @@ impl PgTableRepo {
                 .try_get("pending_chip_requests_json")
                 .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
             let next_chip_request_id: i64 = row.try_get("next_chip_request_id").unwrap_or(1);
+            let is_quick_seat: bool = row.try_get("is_quick_seat").unwrap_or(false);
 
             let cfg_dto: TableConfigDto =
                 serde_json::from_value(cfg_val).map_err(|e| format!("decode config_json: {e}"))?;
@@ -296,6 +300,7 @@ impl PgTableRepo {
                 pending_terminate,
                 pending_chip_requests_json,
                 next_chip_request_id: next_chip_request_id.max(1) as u64,
+                is_quick_seat,
             });
         }
         Ok(out)
@@ -361,6 +366,87 @@ impl PgTableRepo {
             .await
             .map_err(|e| format!("pg delete club active_tables: {e}"))?;
         Ok(())
+    }
+
+    /// Purge expired Quick Seat tables and all associated WAL, ledger, and hand history rows.
+    ///
+    /// Removes up to 500 tables per batch whose status is:
+    /// - `'Terminated'` with `COALESCE(terminated_at_ms, created_at_ms) < terminated_cutoff_ms`, OR
+    /// - `'Active'` orphaned rows with `created_at_ms < active_orphan_cutoff_ms`.
+    pub async fn purge_expired_quick_seat_data(
+        &self,
+        terminated_cutoff_ms: u64,
+        active_orphan_cutoff_ms: u64,
+    ) -> Result<u64, String> {
+        let rows = sqlx::query(
+            "SELECT table_id
+             FROM active_tables
+             WHERE is_quick_seat = TRUE
+               AND (
+                   (status = 'Terminated' AND COALESCE(terminated_at_ms, created_at_ms) < $1)
+                   OR (status = 'Active' AND created_at_ms < $2)
+               )
+             LIMIT 500",
+        )
+        .bind(terminated_cutoff_ms as i64)
+        .bind(active_orphan_cutoff_ms as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg select expired quick_seat tables: {e}"))?;
+
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<i64> = rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<i64, _>("table_id").ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("pg begin quick_seat ttl purge: {e}"))?;
+
+        sqlx::query("DELETE FROM wal_entries WHERE table_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("pg purge wal_entries: {e}"))?;
+
+        sqlx::query("DELETE FROM wal_snapshots WHERE table_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("pg purge wal_snapshots: {e}"))?;
+
+        sqlx::query("DELETE FROM table_ledger_sessions WHERE table_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("pg purge table_ledger_sessions: {e}"))?;
+
+        sqlx::query("DELETE FROM hand_records WHERE table_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("pg purge hand_records: {e}"))?;
+
+        let deleted = sqlx::query("DELETE FROM active_tables WHERE table_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("pg purge active_tables: {e}"))?
+            .rows_affected();
+
+        tx.commit()
+            .await
+            .map_err(|e| format!("pg commit quick_seat ttl purge: {e}"))?;
+
+        Ok(deleted)
     }
 
     /// Persist a closed player sit-down session for table-level ledger accounting.

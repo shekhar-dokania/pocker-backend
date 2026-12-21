@@ -233,6 +233,21 @@ pub struct LaunchClubTableRequest {
     pub region: Option<String>,
 }
 
+/// Parameters for launching an ephemeral Quick Seat table with server-side opponents.
+#[derive(Clone, Debug)]
+pub struct LaunchQuickSeatRequest {
+    /// Authenticated player joining or creating a shared 9-Max Quick Seat table.
+    pub user_id: UserId,
+    /// Player display name snapshot.
+    pub display_name: String,
+    /// Game variant (`Nlh`, `Plo4`, or `Roe`).
+    pub variant: poker_core::Variant,
+    /// Seat count (always forced to `9` for shared Quick Seat tables).
+    pub max_seats: u8,
+    /// User IDs blocked by this player (matchmaker avoids tables containing them).
+    pub blocked_user_ids: std::collections::HashSet<u64>,
+}
+
 /// Parameters for launching a Standalone ad-hoc table with a 6-character room code.
 #[derive(Clone, Debug)]
 pub struct LaunchStandaloneTableRequest {
@@ -480,13 +495,26 @@ impl ServerHandle {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// Number of active `TableActor` instances hosted by this node.
+    /// Number of active real hosted `TableActor` instances (excludes Quick Seat tables).
     pub fn active_table_count(&self) -> usize {
         self.registry
             .read()
             .expect("registry rwlock poisoned")
-            .tables
-            .len()
+            .table_meta
+            .values()
+            .filter(|m| !m.is_quick_seat)
+            .count()
+    }
+
+    /// Number of active ephemeral Quick Seat tables hosted by this node.
+    pub fn quick_seat_table_count(&self) -> usize {
+        self.registry
+            .read()
+            .expect("registry rwlock poisoned")
+            .table_meta
+            .values()
+            .filter(|m| m.is_quick_seat)
+            .count()
     }
 
     /// Logical node / machine identifier owning tables launched by this server handle.
@@ -643,6 +671,7 @@ impl ServerHandle {
             region,
             room_code: None,
             created_at_ms: t_ms,
+            is_quick_seat: false,
         };
 
         let actor_handle = spawn_new_table_actor(
@@ -733,6 +762,7 @@ impl ServerHandle {
             region,
             room_code: Some(room_code.clone()),
             created_at_ms: t_ms,
+            is_quick_seat: false,
         };
 
         let actor_handle = spawn_new_table_actor(
@@ -751,6 +781,338 @@ impl ServerHandle {
         drop(guard);
         self.spawn_lease_heartbeat(table_id);
         Ok((table_id, room_code))
+    }
+
+    /// Launch or match into a shared, DB-backed 9-Max Quick Seat table.
+    ///
+    /// Always forces 9-Max tables grouped by `variant` (`Nlh`, `Plo4`, `Roe`), prefers tables
+    /// with active real players (replacing a bot if needed), runs per-real-player credit
+    /// preflight (bots strictly exempt), and persists state/history/ledger to Postgres.
+    ///
+    /// Returns `(table_id, table_name, created_new)`.
+    pub async fn launch_quick_seat_table_async(
+        &self,
+        req: LaunchQuickSeatRequest,
+    ) -> Result<(TableId, String, bool), ServerError> {
+        let max_quick_seat: usize = std::env::var("POKER_MAX_QUICK_SEAT_TABLES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(40);
+
+        let max_seats: u8 = 9;
+        let variant_label = match req.variant {
+            poker_core::Variant::Nlh => "NLH",
+            poker_core::Variant::Plo4 => "PLO4",
+            poker_core::Variant::Roe => "ROE",
+        };
+        let t_ms = now_ms();
+        let ts_secs = now_secs();
+
+        // Snapshot active Quick Seat tables for matching / existing-seat check.
+        let candidates: Vec<(TableId, String, crate::actor::TableActorHandle)> = {
+            let guard = self.registry.read().expect("registry rwlock poisoned");
+            guard
+                .table_meta
+                .values()
+                .filter(|m| m.is_quick_seat && m.club_id.is_none())
+                .filter_map(|m| {
+                    let h = guard.tables.get(&m.table_id)?.clone();
+                    Some((m.table_id, m.table_name.clone(), h))
+                })
+                .collect()
+        };
+
+        type RankedQuickSeatCandidate = (
+            (u8, u8, u8, std::cmp::Reverse<usize>),
+            TableId,
+            String,
+            crate::actor::TableActorHandle,
+        );
+        let mut ranked_matches: Vec<RankedQuickSeatCandidate> = Vec::new();
+        for (tid, tname, handle) in candidates {
+            let Ok(info) = handle.inspect_quick_seat_match_state_async().await else {
+                continue;
+            };
+            if info.pending_terminate {
+                continue;
+            }
+            if info.real_human_ids.contains(&req.user_id) {
+                if info.variant == req.variant && info.max_seats == max_seats {
+                    return Ok((tid, tname, false));
+                }
+                let _ = self.leave_quick_seat_table_async(tid, req.user_id).await;
+                continue;
+            }
+            if info.variant != req.variant || info.max_seats != max_seats {
+                continue;
+            }
+            if info
+                .real_human_ids
+                .iter()
+                .any(|uid| req.blocked_user_ids.contains(&uid.0))
+            {
+                continue;
+            }
+            if info.empty_seats == 0
+                && info.immediately_replaceable_bots == 0
+                && info.mid_hand_replaceable_bots == 0
+            {
+                continue;
+            }
+            let has_humans = !info.real_human_ids.is_empty();
+            let tier: u8 = if has_humans && info.empty_seats > 0 {
+                0
+            } else if has_humans && info.immediately_replaceable_bots > 0 {
+                1
+            } else if info.empty_seats > 0 || info.immediately_replaceable_bots > 0 {
+                2
+            } else {
+                3
+            };
+            let sub_tier: u8 = if info.empty_seats > 0 {
+                0
+            } else if info.immediately_replaceable_bots > 0 {
+                1
+            } else {
+                2
+            };
+            ranked_matches.push((
+                (tier, sub_tier, 0, std::cmp::Reverse(info.real_human_ids.len())),
+                tid,
+                tname,
+                handle,
+            ));
+        }
+        ranked_matches.sort_by_key(|(k, _, _, _)| *k);
+
+        // Try matching into the best existing live 9-Max table of the same variant.
+        for (_, tid, tname, handle) in ranked_matches {
+            let billing_tid = poker_billing::TableId::from(format!(
+                "qs:{}:{}:{}",
+                tid.0, req.user_id.0, t_ms
+            ));
+            self.services
+                .billing
+                .preflight_table_launch(LaunchBillingCheck {
+                    owner_id: poker_billing::UserId::from(req.user_id.0.to_string()),
+                    launched_by: poker_billing::UserId::from(req.user_id.0.to_string()),
+                    club_id: None,
+                    table_id: billing_tid.clone(),
+                    tier: TableTier::Standard,
+                    region: Some(RegionId::from(self.services.default_region.clone())),
+                    timestamp_secs: ts_secs,
+                })
+                .await
+                .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+
+            match handle
+                .join_quick_seat_human_async(
+                    req.user_id,
+                    req.display_name.clone(),
+                    2_000,
+                    billing_tid.clone(),
+                )
+                .await
+            {
+                Ok(crate::actor::QuickSeatJoinOutcome::SeatedImmediately(_))
+                | Ok(crate::actor::QuickSeatJoinOutcome::QueuedForNextHand) => {
+                    return Ok((tid, tname, false));
+                }
+                Ok(crate::actor::QuickSeatJoinOutcome::FullOfHumans) | Err(_) => {
+                    let _ = self.services.billing.close_table_billing(billing_tid).await;
+                }
+            }
+        }
+
+        // No open matching table — bootstrap a brand-new shared 9-Max table.
+        if self.quick_seat_table_count() >= max_quick_seat {
+            return Err(ServerError::Billing(
+                "Quick Seat tables are temporarily full. Please try again shortly.".to_owned(),
+            ));
+        }
+
+        let table_id = TableId(self.next_table_id.fetch_add(1, Ordering::SeqCst));
+        let table_name = format!("{variant_label} 10/20");
+        let billing_tid = poker_billing::TableId::from(format!(
+            "qs:{}:{}:{}",
+            table_id.0, req.user_id.0, t_ms
+        ));
+
+        self.services
+            .billing
+            .preflight_table_launch(LaunchBillingCheck {
+                owner_id: poker_billing::UserId::from(req.user_id.0.to_string()),
+                launched_by: poker_billing::UserId::from(req.user_id.0.to_string()),
+                club_id: None,
+                table_id: billing_tid.clone(),
+                tier: TableTier::Standard,
+                region: Some(RegionId::from(self.services.default_region.clone())),
+                timestamp_secs: ts_secs,
+            })
+            .await
+            .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+
+        let config = TableConfig {
+            variant: req.variant,
+            max_seats,
+            small_blind: 10,
+            big_blind: 20,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 400,
+            max_buyin: 4_000,
+            action_clock_ms: Some(20_000),
+            timebank_initial_ms: 15_000,
+            timebank_max_chips: 3,
+            timebank_replenish_hands: 10,
+            disconnect_grace_ms: 10_000,
+            allow_utg_straddle: true,
+            allow_mississippi_straddle: false,
+            allow_run_it_twice: true,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: true,
+            require_buyin_approval: false,
+        };
+
+        let meta = TableMetadata {
+            table_id,
+            table_name: table_name.clone(),
+            club_id: None,
+            owner_id: req.user_id,
+            launched_by: req.user_id,
+            tier: TableTier::Standard,
+            region: self.services.default_region.clone(),
+            room_code: None,
+            created_at_ms: t_ms,
+            is_quick_seat: true,
+        };
+
+        let mut ports = self.actor_ports();
+        ports.on_quick_seat_expired = Some(self.build_quick_seat_expiry_hook());
+
+        let actor_handle = spawn_new_table_actor(
+            self.services.wal.clone(),
+            meta.clone(),
+            config,
+            self.services.primary_node_id.clone(),
+            ports,
+        )
+        .map_err(ServerError::Wal)?;
+
+        let hero_name_for_filter = req.display_name.clone();
+        let _ = actor_handle
+            .apply_command_async(
+                poker_core::EngineCommand::SeatPlayer {
+                    player_id: req.user_id,
+                    display_name: req.display_name,
+                    seat: 0,
+                    buyin: 2_000,
+                    now_ms: t_ms,
+                },
+                t_ms,
+            )
+            .await;
+
+        let mut opp_seed = [0u8; 32];
+        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut opp_seed)
+            .is_err()
+        {
+            opp_seed[0..8].copy_from_slice(&table_id.0.to_le_bytes());
+            opp_seed[8..16].copy_from_slice(&t_ms.to_le_bytes());
+        }
+        let initial_opponents = crate::quick_seat_bots::sample_initial_quick_seat_roster(
+            max_seats,
+            &[hero_name_for_filter],
+            20,
+            400,
+            4_000,
+            opp_seed,
+        );
+        if let Ok(mut avatars) = self.services.avatars.write() {
+            for opp in &initial_opponents {
+                avatars.insert(opp.user_id, opp.avatar_id.to_owned());
+            }
+        }
+        for opp in &initial_opponents {
+            let _ = actor_handle
+                .apply_command_async(
+                    poker_core::EngineCommand::SeatPlayer {
+                        player_id: opp.user_id,
+                        display_name: opp.display_name.clone(),
+                        seat: opp.seat,
+                        buyin: opp.buyin,
+                        now_ms: t_ms,
+                    },
+                    t_ms,
+                )
+                .await;
+        }
+        actor_handle.register_quick_seat_initial_roster(initial_opponents, (req.user_id, billing_tid));
+
+        let mut guard = self.registry.write().expect("registry rwlock poisoned");
+        guard.table_meta.insert(table_id, meta);
+        guard.tables.insert(table_id, actor_handle);
+        drop(guard);
+        crate::telemetry::record_quick_seat_tables_active(self.quick_seat_table_count());
+        Ok((table_id, table_name, true))
+    }
+
+    fn build_quick_seat_expiry_hook(&self) -> Arc<dyn Fn(TableId) + Send + Sync> {
+        let cleanup_registry = Arc::clone(&self.registry);
+        let cleanup_pg = self.pg_tables.clone();
+        Arc::new(move |tid| {
+            let remaining_qs = {
+                let mut guard = cleanup_registry.write().expect("registry rwlock poisoned");
+                guard.table_meta.remove(&tid);
+                guard.tables.remove(&tid);
+                guard.table_meta.values().filter(|m| m.is_quick_seat).count()
+            };
+            if let Some(pg) = cleanup_pg.clone() {
+                let ts = now_ms();
+                spawn_task(async move {
+                    let _ = pg.mark_table_terminated(tid, ts).await;
+                });
+            }
+            crate::telemetry::record_quick_seat_tables_active(remaining_qs);
+        })
+    }
+
+    /// Leave a shared Quick Seat table for `user_id` without closing it for other real players.
+    /// Shuts down and marks the table `Terminated` in Postgres only when the last human leaves.
+    /// Returns `true` if the table was terminated.
+    pub async fn leave_quick_seat_table_async(
+        &self,
+        table_id: TableId,
+        user_id: UserId,
+    ) -> Result<bool, ServerError> {
+        let handle = match self.get_actor(table_id) {
+            Ok(h) => h,
+            Err(_) => return Ok(false),
+        };
+        if !handle.metadata.is_quick_seat {
+            return Ok(false);
+        }
+        let outcome = handle
+            .leave_quick_seat_human_async(user_id)
+            .await
+            .map_err(ServerError::Engine)?;
+        if outcome.remaining_humans > 0 {
+            return Ok(false);
+        }
+        let removed_actor = {
+            let mut guard = self.registry.write().expect("registry rwlock poisoned");
+            guard.table_meta.remove(&table_id);
+            guard.tables.remove(&table_id)
+        };
+        if let Some(actor) = removed_actor {
+            let _ = actor.tx.send(ActorInput::Shutdown);
+        }
+        if let Some(pg) = &self.pg_tables {
+            let _ = pg.mark_table_terminated(table_id, now_ms()).await;
+        }
+        crate::telemetry::record_quick_seat_tables_active(self.quick_seat_table_count());
+        Ok(true)
     }
 
     /// Resolve a numeric table ID string or 6-char standalone room code (with optional `/t/` prefix).
@@ -860,6 +1222,7 @@ impl ServerHandle {
             region: rec.region,
             room_code: rec.room_code.clone(),
             created_at_ms: rec.created_at_ms,
+            is_quick_seat: rec.is_quick_seat,
         };
         let pending_chip_requests: Vec<PendingChipRequest> =
             serde_json::from_value(rec.pending_chip_requests_json.clone()).unwrap_or_default();
@@ -868,11 +1231,15 @@ impl ServerHandle {
             pending_chip_requests,
             next_chip_request_id: rec.next_chip_request_id.max(1),
         };
+        let mut ports = self.actor_ports();
+        if rec.is_quick_seat {
+            ports.on_quick_seat_expired = Some(self.build_quick_seat_expiry_hook());
+        }
         let actor_handle = match spawn_recovered_table_actor_with_runtime(
             self.services.wal.clone(),
             meta.clone(),
             self.services.primary_node_id.clone(),
-            self.actor_ports(),
+            ports,
             t_ms,
             0,
             Some(runtime_state),
@@ -1388,7 +1755,8 @@ impl ServerHandle {
         let _ = tokio::time::timeout(timeout, drain_fut).await;
     }
 
-    fn get_actor(&self, table_id: TableId) -> Result<TableActorHandle, ServerError> {
+    /// Look up a live table actor handle by `table_id`.
+    pub(crate) fn get_actor(&self, table_id: TableId) -> Result<TableActorHandle, ServerError> {
         self.registry
             .read()
             .expect("registry rwlock poisoned")
@@ -1467,6 +1835,7 @@ impl ServerHandle {
             on_runtime_state_changed,
             on_notify: self.services.on_notify.clone(),
             avatars: Arc::clone(&self.services.avatars),
+            on_quick_seat_expired: None,
         }
     }
 }
@@ -1645,16 +2014,16 @@ async fn handle_http_request<W: tokio::io::AsyncWrite + Unpin>(
 
     if req.method == "GET" && req.path.starts_with("/h/") {
         handle.services.history_query.flush_pending().await;
-        match handle
+        let share_res = handle
             .services
             .history_query
             .get_public_share_replay(&req.path)
-            .await
-        {
+            .await;
+        match share_res {
             Ok(replay) => {
                 let body = format!(
-                    "{{\"hand_id\":{},\"variant\":\"{:?}\",\"text_summary\":{:?}}}",
-                    replay.hand_id.0, replay.variant, replay.text_summary
+                    "{{\"hand_id\":{},\"hand_number\":{},\"variant\":\"{:?}\",\"text_summary\":{:?}}}",
+                    replay.hand_id.0, replay.display_hand_number(), replay.variant, replay.text_summary
                 );
                 let _ = write_http_response_async(
                     writer,

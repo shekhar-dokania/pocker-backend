@@ -256,8 +256,13 @@ impl HistoryQueryPort for PgHistoryRepo {
             let dto: CompletedHandDto =
                 serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
             let mut record = dto.into_record();
+            let table_hand_number = record.hand_id.0;
             record.hand_id = hand_id;
-            Ok(project_hand(&record, Some(viewer)))
+            Ok(poker_history::project_hand_with_number(
+                &record,
+                Some(viewer),
+                table_hand_number,
+            ))
         })
     }
 
@@ -281,6 +286,7 @@ impl HistoryQueryPort for PgHistoryRepo {
             let dto: CompletedHandDto =
                 serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
             let mut record = dto.into_record();
+            let table_hand_number = record.hand_id.0;
             record.hand_id = hand_id;
 
             if !record.participants.iter().any(|p| p.player_id == sharer) {
@@ -292,7 +298,8 @@ impl HistoryQueryPort for PgHistoryRepo {
             } else {
                 None
             };
-            let mut projected = project_hand(&record, viewer);
+            let mut projected =
+                poker_history::project_hand_with_number(&record, viewer, table_hand_number);
             if opts.anonymize_names {
                 projected = anonymize_replay(projected, sharer);
             }

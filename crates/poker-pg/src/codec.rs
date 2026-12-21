@@ -929,6 +929,8 @@ pub(crate) struct RedactedParticipantDto {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RedactedReplayDto {
     pub hand_id: u64,
+    #[serde(default)]
+    pub hand_number: u64,
     pub timestamp_ms: u64,
     pub table_id: u64,
     pub club_id: Option<u64>,
@@ -966,6 +968,7 @@ impl From<&RedactedHandReplay> for RedactedReplayDto {
     fn from(r: &RedactedHandReplay) -> Self {
         Self {
             hand_id: r.hand_id.0,
+            hand_number: r.display_hand_number(),
             timestamp_ms: r.timestamp_ms,
             table_id: r.table_id.0,
             club_id: r.club_id.map(|c| c.0),
@@ -1025,6 +1028,11 @@ impl RedactedReplayDto {
     pub fn into_replay(self) -> RedactedHandReplay {
         RedactedHandReplay {
             hand_id: HandId(self.hand_id),
+            hand_number: if self.hand_number > 0 {
+                self.hand_number
+            } else {
+                self.hand_id
+            },
             timestamp_ms: self.timestamp_ms,
             table_id: TableId(self.table_id),
             club_id: self.club_id.map(ClubId),

@@ -207,6 +207,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "cto_tech_views",
                     include_str!("../../../migrations/0023_cto_tech_views.sql"),
                 ),
+                (
+                    24,
+                    "quick_seat_shared_tables",
+                    include_str!("../../../migrations/0024_quick_seat_shared_tables.sql"),
+                ),
             ];
             Ok(files
                 .iter()

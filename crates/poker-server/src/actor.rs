@@ -1,6 +1,6 @@
 //! Single-writer `TableActor`, delta ring buffer (`N = 128`), `SessionMeter`, and proto projection.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,6 +99,9 @@ pub struct TableMetadata {
     pub room_code: Option<String>,
     /// Creation timestamp in milliseconds.
     pub created_at_ms: u64,
+    /// When `true`, this is an ephemeral Quick Seat table with server-side opponents,
+    /// zero billing, zero Postgres persistence, and bounded in-memory hand history.
+    pub is_quick_seat: bool,
 }
 
 /// One player session row in a table-level ledger (either live seated or closed).
@@ -301,6 +304,8 @@ pub struct ActorPorts {
     pub on_notify: Option<TableNotificationHook>,
     /// Live user avatar lookup (`UserId -> avatar_id`).
     pub avatars: AvatarRegistry,
+    /// Optional cleanup callback invoked when an abandoned Quick Seat table expires.
+    pub on_quick_seat_expired: Option<Arc<dyn Fn(TableId) + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -493,6 +498,38 @@ pub enum ActorInput {
     SetSeedCeremonyTimeoutMs {
         /// Timeout in milliseconds per phase.
         timeout_ms: u64,
+    },
+    /// Register dynamically sampled initial Quick Seat opponents and the creator's billing session.
+    RegisterQuickSeatInitialRoster {
+        /// Initial sampled opponents seated at table launch.
+        opponents: Vec<crate::quick_seat_bots::InitialQuickSeatOpponent>,
+        /// Creator human billing `(user_id, billing_table_id)`.
+        human_billing: (UserId, poker_billing::TableId),
+    },
+    /// Join a real player into a shared Quick Seat table (empty seat, bot replacement, or queued).
+    JoinQuickSeatHuman {
+        /// Joining human player ID.
+        user_id: UserId,
+        /// Joining human display name.
+        display_name: String,
+        /// Starting buy-in chip stack.
+        buyin: u64,
+        /// Dedicated per-player billing table ID (`qs:{table_id}:{user_id}:{ts}`).
+        billing_table_id: poker_billing::TableId,
+        /// Reply channel with join outcome.
+        reply: oneshot::Sender<Result<QuickSeatJoinOutcome, String>>,
+    },
+    /// Remove a real player from a shared Quick Seat table without closing it for others.
+    LeaveQuickSeatHuman {
+        /// Departing human player ID.
+        user_id: UserId,
+        /// Reply channel with remaining human count.
+        reply: oneshot::Sender<QuickSeatLeaveOutcome>,
+    },
+    /// Inspect current occupancy and match eligibility of a shared Quick Seat table.
+    InspectQuickSeatMatchState {
+        /// Reply channel.
+        reply: oneshot::Sender<QuickSeatMatchInfo>,
     },
 }
 
@@ -727,6 +764,63 @@ impl TableActorHandle {
             let _ = rx.await;
         }
     }
+
+    /// Register dynamically sampled initial Quick Seat opponents and creator billing session.
+    pub fn register_quick_seat_initial_roster(
+        &self,
+        opponents: Vec<crate::quick_seat_bots::InitialQuickSeatOpponent>,
+        human_billing: (UserId, poker_billing::TableId),
+    ) {
+        let _ = self.tx.send(ActorInput::RegisterQuickSeatInitialRoster {
+            opponents,
+            human_billing,
+        });
+    }
+
+    /// Join a real player into a shared Quick Seat table (empty seat, bot replacement, or queue).
+    pub async fn join_quick_seat_human_async(
+        &self,
+        user_id: UserId,
+        display_name: String,
+        buyin: u64,
+        billing_table_id: poker_billing::TableId,
+    ) -> Result<QuickSeatJoinOutcome, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::JoinQuickSeatHuman {
+                user_id,
+                display_name,
+                buyin,
+                billing_table_id,
+                reply,
+            })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped quick seat join reply".to_owned())?
+    }
+
+    /// Remove a real player from a shared Quick Seat table without closing it for others.
+    pub async fn leave_quick_seat_human_async(
+        &self,
+        user_id: UserId,
+    ) -> Result<QuickSeatLeaveOutcome, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::LeaveQuickSeatHuman { user_id, reply })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped quick seat leave reply".to_owned())
+    }
+
+    /// Inspect live occupancy and matchmaking eligibility for a shared Quick Seat table.
+    pub async fn inspect_quick_seat_match_state_async(&self) -> Result<QuickSeatMatchInfo, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::InspectQuickSeatMatchState { reply })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped quick seat match state reply".to_owned())
+    }
 }
 
 /// Spawn a new [`TableActor`] backed by a fresh `WalTableSession`.
@@ -913,7 +1007,10 @@ fn spawn_actor_loop(
                         }) => {
                             let cur_ms = now_ms();
                             actor.on_terminated_hook = Some(on_finalized);
-                            if actor.wal.state().hand.is_none() && actor.pending_runout.is_none() {
+                            if actor.metadata.is_quick_seat
+                                || (actor.wal.state().hand.is_none()
+                                    && actor.pending_runout.is_none())
+                            {
                                 actor.finalize_and_close_clients(cur_ms).await;
                                 alive_clone.store(false, Ordering::SeqCst);
                                 let _ = reply.send(TerminateTableOutcome::TerminatedNow);
@@ -936,6 +1033,13 @@ fn spawn_actor_loop(
                     last_wake_was_timer = true;
                     let cur_ms = now_ms();
                     actor.on_timer_tick(cur_ms).await;
+                    if actor.should_expire_quick_seat(cur_ms) {
+                        if let Some(cb) = actor.ports.on_quick_seat_expired.clone() {
+                            cb(actor.metadata.table_id);
+                        }
+                        alive_clone.store(false, Ordering::SeqCst);
+                        break;
+                    }
                     if actor.should_finalize_termination(cur_ms) {
                         actor.finalize_and_close_clients(cur_ms).await;
                         alive_clone.store(false, Ordering::SeqCst);
@@ -953,6 +1057,7 @@ fn spawn_actor_loop(
                 }
             }
         }
+        actor.cleanup_quick_seat_resources().await;
     });
 
     TableActorHandle {
@@ -1010,6 +1115,68 @@ struct TableActor {
     brief_disconnect_grace_ms: u64,
     /// Pending disconnect deadlines (`UserId -> deadline_ms`) for brief app-switch grace.
     pending_disconnects: HashMap<UserId, u64>,
+    /// Optional server-side opponent controller (populated only on Quick Seat tables).
+    quick_seat: Option<crate::quick_seat_bots::QuickSeatBotController>,
+    /// Idle disconnect timeout (ms) before an abandoned Quick Seat table expires from RAM.
+    quick_seat_idle_timeout_ms: u64,
+    /// Real players queued to take a bot's seat at the end of the current hand.
+    pending_quick_seat_humans: Vec<PendingQuickSeatHuman>,
+    /// Per-real-player credit billing meters on shared Quick Seat tables (bots strictly exempt).
+    quick_seat_player_meters: HashMap<UserId, QuickSeatPlayerMeter>,
+    /// Last timestamp when per-player Quick Seat billing was advanced.
+    last_quick_seat_billing_ms: u64,
+}
+
+/// Outcome of joining a real player into a shared Quick Seat table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSeatJoinOutcome {
+    /// Player is seated right away at the returned seat index.
+    SeatedImmediately(u8),
+    /// All bots are mid-hand; one bot was marked `leaving_after_hand` and this human is queued.
+    QueuedForNextHand,
+    /// Table is completely full of real players (including pending humans).
+    FullOfHumans,
+}
+
+/// Outcome of a real player leaving a shared Quick Seat table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickSeatLeaveOutcome {
+    /// Count of remaining real human players seated, queued, or connected.
+    pub remaining_humans: usize,
+}
+
+/// Live matchmaking snapshot for a shared Quick Seat table.
+#[derive(Clone, Debug)]
+pub struct QuickSeatMatchInfo {
+    /// Game variant (`Nlh`, `Plo4`, `Roe`).
+    pub variant: poker_core::Variant,
+    /// Seat capacity (`9` for Quick Seat).
+    pub max_seats: u8,
+    /// All currently seated or queued real human user IDs.
+    pub real_human_ids: Vec<UserId>,
+    /// Empty open seat count.
+    pub empty_seats: usize,
+    /// Bots that can be replaced immediately (between hands or not in current hand).
+    pub immediately_replaceable_bots: usize,
+    /// Bots currently in a hand that can be marked `leaving_after_hand` for swap.
+    pub mid_hand_replaceable_bots: usize,
+    /// Whether the table is terminating.
+    pub pending_terminate: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingQuickSeatHuman {
+    user_id: UserId,
+    display_name: String,
+    buyin: u64,
+}
+
+#[derive(Clone, Debug)]
+struct QuickSeatPlayerMeter {
+    billing_table_id: poker_billing::TableId,
+    active_elapsed_ms: u64,
+    next_tick_index: u64,
+    activated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1115,6 +1282,16 @@ fn configured_all_in_step_override_ms() -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
+const DEFAULT_QUICK_SEAT_IDLE_TIMEOUT_MS: u64 = 120_000;
+
+fn configured_quick_seat_idle_timeout_ms() -> u64 {
+    std::env::var("QUICK_SEAT_IDLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.max(10_000))
+        .unwrap_or(DEFAULT_QUICK_SEAT_IDLE_TIMEOUT_MS)
+}
+
 fn configured_brief_disconnect_grace_ms() -> u64 {
     std::env::var("POKER_BRIEF_DISCONNECT_GRACE_MS")
         .ok()
@@ -1202,6 +1379,17 @@ impl TableActor {
                 player_display_names.insert(seat.player_id, seat.display_name.clone());
             }
         }
+        let quick_seat = if metadata.is_quick_seat {
+            let seed = generate_auto_deal_seed().unwrap_or([0x5Au8; 32]);
+            let starting_stack = wal.state().config.big_blind.saturating_mul(100);
+            Some(crate::quick_seat_bots::QuickSeatBotController::new(
+                seed,
+                &[],
+                starting_stack,
+            ))
+        } else {
+            None
+        };
         Self {
             wal,
             metadata,
@@ -1235,6 +1423,11 @@ impl TableActor {
             recovery_auto_paused: false,
             brief_disconnect_grace_ms: configured_brief_disconnect_grace_ms(),
             pending_disconnects: HashMap::new(),
+            quick_seat,
+            quick_seat_idle_timeout_ms: configured_quick_seat_idle_timeout_ms(),
+            pending_quick_seat_humans: Vec::new(),
+            quick_seat_player_meters: HashMap::new(),
+            last_quick_seat_billing_ms: init_ms,
         }
     }
 
@@ -1323,6 +1516,37 @@ impl TableActor {
                         .to_owned(),
                     exclude_user_id: None,
                 });
+            }
+        }
+
+        if self.metadata.is_quick_seat {
+            let avatars_to_register = self
+                .quick_seat
+                .as_mut()
+                .map(|qs| qs.hydrate_recovered_seats(self.wal.state(), recovery_now_ms))
+                .unwrap_or_default();
+            if !avatars_to_register.is_empty() {
+                if let Ok(mut map) = self.ports.avatars.write() {
+                    for (uid, av) in avatars_to_register {
+                        map.insert(uid, av.to_owned());
+                    }
+                }
+            }
+            for seat in self.wal.state().seats.iter().flatten() {
+                if !crate::quick_seat_bots::is_quick_seat_bot_id(seat.player_id) {
+                    let b_tid = poker_billing::TableId::from(format!(
+                        "qs:{}:{}:recovered",
+                        self.metadata.table_id.0, seat.player_id.0
+                    ));
+                    self.quick_seat_player_meters
+                        .entry(seat.player_id)
+                        .or_insert(QuickSeatPlayerMeter {
+                            billing_table_id: b_tid,
+                            active_elapsed_ms: 0,
+                            next_tick_index: 0,
+                            activated: true,
+                        });
+                }
             }
         }
 
@@ -2064,6 +2288,18 @@ impl TableActor {
                 let res = self
                     .handle_client_join(conn_id, user_id, join, outbound)
                     .await;
+                if res.is_ok() {
+                    if let Some(qs) = self.quick_seat.as_mut() {
+                        qs.empty_since_ms = None;
+                    }
+                    if self.metadata.is_quick_seat
+                        && self.wal.state().hand.is_none()
+                        && self.auto_deal_deadline_ms.is_none()
+                        && self.quick_seat_human_ready(now_ms())
+                    {
+                        self.auto_deal_deadline_ms = Some(now_ms().saturating_add(650));
+                    }
+                }
                 let _ = reply.send(res);
             }
             ActorInput::ClientEnvelope {
@@ -2174,6 +2410,44 @@ impl TableActor {
                     .decide_chip_request(request_id, actor_id, approve, now_ms)
                     .await;
                 let _ = reply.send(res);
+            }
+            ActorInput::RegisterQuickSeatInitialRoster {
+                opponents,
+                human_billing: (human_uid, billing_table_id),
+            } => {
+                let t_ms = now_ms();
+                if let Some(qs) = self.quick_seat.as_mut() {
+                    qs.register_initial_roster(&opponents, t_ms);
+                }
+                self.quick_seat_player_meters.insert(
+                    human_uid,
+                    QuickSeatPlayerMeter {
+                        billing_table_id,
+                        active_elapsed_ms: 0,
+                        next_tick_index: 0,
+                        activated: false,
+                    },
+                );
+                self.last_quick_seat_billing_ms = t_ms;
+            }
+            ActorInput::JoinQuickSeatHuman {
+                user_id,
+                display_name,
+                buyin,
+                billing_table_id,
+                reply,
+            } => {
+                let res = self
+                    .handle_join_quick_seat_human(user_id, display_name, buyin, billing_table_id)
+                    .await;
+                let _ = reply.send(res);
+            }
+            ActorInput::LeaveQuickSeatHuman { user_id, reply } => {
+                let res = self.handle_leave_quick_seat_human(user_id).await;
+                let _ = reply.send(res);
+            }
+            ActorInput::InspectQuickSeatMatchState { reply } => {
+                let _ = reply.send(self.build_quick_seat_match_info());
             }
             ActorInput::RequestTerminate { .. }
             | ActorInput::CrashImmediately
@@ -3510,6 +3784,18 @@ impl TableActor {
             });
 
         self.record_human_activity(t_ms);
+        if self.metadata.is_quick_seat && !crate::quick_seat_bots::is_quick_seat_bot_id(user_id) {
+            if let Some(qs) = self.quick_seat.as_mut() {
+                match &sanitized {
+                    ChatContent::Text(txt) => {
+                        qs.schedule_reply_to_hero_chat(self.wal.state(), txt, t_ms);
+                    }
+                    ChatContent::PresetReactionId(rid) => {
+                        qs.schedule_reply_to_hero_reaction(self.wal.state(), *rid, t_ms);
+                    }
+                }
+            }
+        }
         let delta = TableDelta {
             hand_id: self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0),
             kind: Some(TableDeltaKind::Chat(ChatEvent {
@@ -3618,6 +3904,11 @@ impl TableActor {
             non_hand_seats,
             timestamp_ms,
         ) {
+            if self.metadata.is_quick_seat {
+                if let Some(qs) = self.quick_seat.as_mut() {
+                    qs.on_all_in_runout_started(self.wal.state(), timestamp_ms);
+                }
+            }
             let pre_events: Vec<EngineEvent> = events
                 .iter()
                 .take_while(|ev| !matches!(ev, EngineEvent::BoardDealt { .. }))
@@ -3732,7 +4023,8 @@ impl TableActor {
             .flatten()
             .filter(|s| s.stack > 0 && !s.sitting_out)
             .count();
-        if !self.meter.billing_activated
+        if !self.metadata.is_quick_seat
+            && !self.meter.billing_activated
             && should_start_billing(funded, self.meter.first_hand_dealt)
         {
             let b_tid = poker_billing::TableId::from(self.metadata.table_id.0.to_string());
@@ -3918,6 +4210,17 @@ impl TableActor {
                         .await;
                 }
                 self.record_human_activity(t_ms);
+                if self.metadata.is_quick_seat
+                    && !crate::quick_seat_bots::is_quick_seat_bot_id(*player_id)
+                {
+                    if let Some(meter) = self.quick_seat_player_meters.remove(player_id) {
+                        let _ = self
+                            .ports
+                            .billing
+                            .close_table_billing(meter.billing_table_id)
+                            .await;
+                    }
+                }
                 if self.wal.state().hand.is_none() && self.eligible_non_leaving_count() < 2 {
                     self.demote_auto_deal_to_cleanup(t_ms);
                 }
@@ -3955,6 +4258,27 @@ impl TableActor {
                 self.post_hand_cleanup_deadline_ms = None;
                 self.hand_had_human_action = false;
                 self.meter.first_hand_dealt = true;
+                if self.metadata.is_quick_seat {
+                    let human_uids: Vec<UserId> = state
+                        .seats
+                        .iter()
+                        .flatten()
+                        .filter(|s| !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id))
+                        .map(|s| s.player_id)
+                        .collect();
+                    for h_uid in human_uids {
+                        if let Some(meter) = self.quick_seat_player_meters.get_mut(&h_uid) {
+                            if !meter.activated {
+                                let _ = self
+                                    .ports
+                                    .billing
+                                    .activate_table_billing(meter.billing_table_id.clone(), 2, true)
+                                    .await;
+                                meter.activated = true;
+                            }
+                        }
+                    }
+                }
                 let mut viewer_cards = HashMap::new();
                 for s in state.seats.iter().flatten() {
                     if s.in_hand && !s.hole_cards.is_empty() {
@@ -4305,9 +4629,15 @@ impl TableActor {
                 self.broadcast_snapshots_to_all(t_ms);
             }
             EngineEvent::HandCompleted(record) => {
-                crate::telemetry::inc_hands_completed(
-                    &format!("{:?}", record.variant).to_ascii_lowercase(),
-                );
+                let variant_str = format!("{:?}", record.variant).to_ascii_lowercase();
+                if self.metadata.is_quick_seat {
+                    crate::telemetry::inc_quick_seat_hands_completed(&variant_str);
+                    if let Some(qs) = self.quick_seat.as_mut() {
+                        qs.on_hand_completed(self.wal.state(), record, t_ms);
+                    }
+                } else {
+                    crate::telemetry::inc_hands_completed(&variant_str);
+                }
                 self.active_seed_proofs.remove(&record.hand_id);
                 self.ports.history_sink.enqueue_hand_record(record.clone());
                 if !self.hand_had_human_action {
@@ -4784,7 +5114,818 @@ impl TableActor {
                     .saturating_add(self.inactivity_pause_ms),
             );
         }
+        if let Some(qs) = &self.quick_seat {
+            if let Some(dl) = qs.next_wake_ms(self.quick_seat_idle_timeout_ms) {
+                wake_at = wake_at.min(dl);
+            }
+        }
         wake_at
+    }
+
+    fn should_expire_quick_seat(&self, cur_ms: u64) -> bool {
+        if !self.metadata.is_quick_seat {
+            return false;
+        }
+        self.quick_seat
+            .as_ref()
+            .and_then(|qs| qs.empty_since_ms)
+            .is_some_and(|since| cur_ms >= since.saturating_add(self.quick_seat_idle_timeout_ms))
+    }
+
+    fn quick_seat_human_ready(&self, cur_ms: u64) -> bool {
+        if !self.metadata.is_quick_seat {
+            return true;
+        }
+        if self.clients.is_empty() {
+            return false;
+        }
+        let has_active_human = self.wal.state().seats.iter().flatten().any(|s| {
+            !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                && !s.sitting_out
+                && !s.leaving_after_hand
+                && s.stack > 0
+        });
+        if has_active_human {
+            return true;
+        }
+        // Keep 6-max opponents playing while the connected player sits out or reloads,
+        // unless the foreground screen has been completely idle for 10 minutes.
+        cur_ms.saturating_sub(self.last_human_activity_ms) < 600_000
+    }
+
+    async fn cleanup_quick_seat_resources(&mut self) {
+        if !self.metadata.is_quick_seat {
+            return;
+        }
+        if let Some(qs) = self.quick_seat.as_ref() {
+            let ids = qs.allocated_bot_ids();
+            if !ids.is_empty() {
+                if let Ok(mut map) = self.ports.avatars.write() {
+                    for uid in ids {
+                        map.remove(uid);
+                    }
+                }
+            }
+        }
+        let meters: Vec<QuickSeatPlayerMeter> = self
+            .quick_seat_player_meters
+            .drain()
+            .map(|(_, m)| m)
+            .collect();
+        for meter in meters {
+            let _ = self
+                .ports
+                .billing
+                .close_table_billing(meter.billing_table_id)
+                .await;
+        }
+        self.pending_quick_seat_humans.clear();
+    }
+
+    fn build_quick_seat_match_info(&self) -> QuickSeatMatchInfo {
+        let state = self.wal.state();
+        let hand_active = state.hand.is_some();
+        let mut real_human_ids: Vec<UserId> = state
+            .seats
+            .iter()
+            .flatten()
+            .filter(|s| !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id))
+            .map(|s| s.player_id)
+            .collect();
+        for p in &self.pending_quick_seat_humans {
+            if !real_human_ids.contains(&p.user_id) {
+                real_human_ids.push(p.user_id);
+            }
+        }
+        let empty_seats = state.seats.iter().filter(|s| s.is_none()).count();
+        let immediately_replaceable_bots = state
+            .seats
+            .iter()
+            .flatten()
+            .filter(|s| {
+                crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                    && !s.leaving_after_hand
+                    && (!hand_active || !s.in_hand)
+            })
+            .count();
+        let mid_hand_replaceable_bots = if hand_active {
+            state
+                .seats
+                .iter()
+                .flatten()
+                .filter(|s| {
+                    crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                        && !s.leaving_after_hand
+                        && s.in_hand
+                })
+                .count()
+        } else {
+            0
+        };
+        QuickSeatMatchInfo {
+            variant: state.config.variant,
+            max_seats: state.config.max_seats,
+            real_human_ids,
+            empty_seats,
+            immediately_replaceable_bots,
+            mid_hand_replaceable_bots,
+            pending_terminate: self.pending_terminate,
+        }
+    }
+
+    async fn handle_join_quick_seat_human(
+        &mut self,
+        user_id: UserId,
+        display_name: String,
+        buyin: u64,
+        billing_table_id: poker_billing::TableId,
+    ) -> Result<QuickSeatJoinOutcome, String> {
+        let t_ms = now_ms();
+        // 1. Already seated -> rejoin seamlessly.
+        if let Some((seat_idx, _)) = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .enumerate()
+            .find(|(_, opt)| opt.as_ref().is_some_and(|s| s.player_id == user_id))
+        {
+            return Ok(QuickSeatJoinOutcome::SeatedImmediately(seat_idx as u8));
+        }
+        // 2. Already queued -> idempotent.
+        if self
+            .pending_quick_seat_humans
+            .iter()
+            .any(|p| p.user_id == user_id)
+        {
+            return Ok(QuickSeatJoinOutcome::QueuedForNextHand);
+        }
+        // 3. Empty seat available right now -> seat immediately (works mid-hand!).
+        if let Some(empty_idx) = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .position(Option::is_none)
+        {
+            let seat = empty_idx as u8;
+            self.apply_and_broadcast(
+                EngineCommand::SeatPlayer {
+                    player_id: user_id,
+                    display_name,
+                    seat,
+                    buyin,
+                    now_ms: t_ms,
+                },
+                t_ms,
+            )
+            .await?;
+            self.quick_seat_player_meters.insert(
+                user_id,
+                QuickSeatPlayerMeter {
+                    billing_table_id,
+                    active_elapsed_ms: 0,
+                    next_tick_index: 0,
+                    activated: false,
+                },
+            );
+            return Ok(QuickSeatJoinOutcome::SeatedImmediately(seat));
+        }
+        // 4. Immediately replaceable bot (between hands or not in current hand).
+        let imm_bot = self
+            .quick_seat
+            .as_ref()
+            .and_then(|qs| qs.pick_replaceable_bot(self.wal.state(), true));
+        if let Some((seat, bot_uid)) = imm_bot {
+            let bot_name = self
+                .wal
+                .state()
+                .seats
+                .get(seat as usize)
+                .and_then(|s| s.as_ref())
+                .map(|s| s.display_name.clone())
+                .unwrap_or_default();
+            self.apply_and_broadcast(
+                EngineCommand::StandUp {
+                    player_id: bot_uid,
+                    now_ms: t_ms,
+                },
+                t_ms,
+            )
+            .await?;
+            if let Some(qs) = self.quick_seat.as_mut() {
+                qs.record_bot_departed(bot_uid, &bot_name);
+            }
+            self.apply_and_broadcast(
+                EngineCommand::SeatPlayer {
+                    player_id: user_id,
+                    display_name,
+                    seat,
+                    buyin,
+                    now_ms: t_ms,
+                },
+                t_ms,
+            )
+            .await?;
+            self.quick_seat_player_meters.insert(
+                user_id,
+                QuickSeatPlayerMeter {
+                    billing_table_id,
+                    active_elapsed_ms: 0,
+                    next_tick_index: 0,
+                    activated: false,
+                },
+            );
+            return Ok(QuickSeatJoinOutcome::SeatedImmediately(seat));
+        }
+        // 5. All bots mid-hand: mark one bot `leaving_after_hand` and queue this human.
+        let mid_bot = self
+            .quick_seat
+            .as_ref()
+            .and_then(|qs| qs.pick_replaceable_bot(self.wal.state(), false));
+        if let Some((seat, bot_uid)) = mid_bot {
+            let bot_name = self
+                .wal
+                .state()
+                .seats
+                .get(seat as usize)
+                .and_then(|s| s.as_ref())
+                .map(|s| s.display_name.clone())
+                .unwrap_or_default();
+            let _ = self
+                .apply_and_broadcast(
+                    EngineCommand::StandUp {
+                        player_id: bot_uid,
+                        now_ms: t_ms,
+                    },
+                    t_ms,
+                )
+                .await;
+            if let Some(qs) = self.quick_seat.as_mut() {
+                qs.record_bot_departed(bot_uid, &bot_name);
+            }
+            self.pending_quick_seat_humans.push(PendingQuickSeatHuman {
+                user_id,
+                display_name,
+                buyin,
+            });
+            self.quick_seat_player_meters.insert(
+                user_id,
+                QuickSeatPlayerMeter {
+                    billing_table_id,
+                    active_elapsed_ms: 0,
+                    next_tick_index: 0,
+                    activated: false,
+                },
+            );
+            return Ok(QuickSeatJoinOutcome::QueuedForNextHand);
+        }
+        Ok(QuickSeatJoinOutcome::FullOfHumans)
+    }
+
+    async fn handle_leave_quick_seat_human(&mut self, user_id: UserId) -> QuickSeatLeaveOutcome {
+        let t_ms = now_ms();
+        let was_pending = self
+            .pending_quick_seat_humans
+            .iter()
+            .any(|p| p.user_id == user_id);
+        self.pending_quick_seat_humans
+            .retain(|p| p.user_id != user_id);
+        if was_pending {
+            if let Some(meter) = self.quick_seat_player_meters.remove(&user_id) {
+                let _ = self
+                    .ports
+                    .billing
+                    .close_table_billing(meter.billing_table_id)
+                    .await;
+            }
+        }
+        let is_seated = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .any(|s| s.player_id == user_id);
+        if is_seated {
+            let _ = self
+                .apply_and_broadcast(
+                    EngineCommand::StandUp {
+                        player_id: user_id,
+                        now_ms: t_ms,
+                    },
+                    t_ms,
+                )
+                .await;
+        }
+        let mut remaining: HashSet<UserId> = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .filter(|s| {
+                !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                    && s.player_id != user_id
+                    && !s.leaving_after_hand
+            })
+            .map(|s| s.player_id)
+            .collect();
+        for p in &self.pending_quick_seat_humans {
+            if p.user_id != user_id {
+                remaining.insert(p.user_id);
+            }
+        }
+        QuickSeatLeaveOutcome {
+            remaining_humans: remaining.len(),
+        }
+    }
+
+    async fn seat_pending_quick_seat_humans(&mut self, cur_ms: u64) {
+        if self.wal.state().hand.is_some() || self.pending_quick_seat_humans.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_quick_seat_humans);
+        for human in pending {
+            if let Some(empty_idx) = self.wal.state().seats.iter().position(Option::is_none) {
+                let _ = self
+                    .apply_and_broadcast(
+                        EngineCommand::SeatPlayer {
+                            player_id: human.user_id,
+                            display_name: human.display_name,
+                            seat: empty_idx as u8,
+                            buyin: human.buyin,
+                            now_ms: cur_ms,
+                        },
+                        cur_ms,
+                    )
+                    .await;
+            } else {
+                // Keep queued if another hand hadn't freed the seat yet.
+                self.pending_quick_seat_humans.push(human);
+            }
+        }
+    }
+
+    async fn tick_quick_seat_billing(&mut self, cur_ms: u64) {
+        if !self.metadata.is_quick_seat {
+            return;
+        }
+        let elapsed_ms = cur_ms.saturating_sub(self.last_quick_seat_billing_ms);
+        self.last_quick_seat_billing_ms = cur_ms;
+        if self.wal.state().paused || self.pending_terminate || elapsed_ms == 0 {
+            return;
+        }
+        let active_humans: Vec<UserId> = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .filter(|s| {
+                !crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                    && s.stack > 0
+                    && !s.sitting_out
+                    && !s.leaving_after_hand
+            })
+            .map(|s| s.player_id)
+            .collect();
+
+        let mut due_charges: Vec<(UserId, poker_billing::TableId, u64)> = Vec::new();
+        for uid in active_humans {
+            if let Some(meter) = self.quick_seat_player_meters.get_mut(&uid) {
+                if !meter.activated {
+                    continue;
+                }
+                meter.active_elapsed_ms = meter.active_elapsed_ms.saturating_add(elapsed_ms);
+                let expected_tick =
+                    meter.active_elapsed_ms / poker_billing::BILLING_TICK_DURATION_MS;
+                if meter.next_tick_index <= expected_tick {
+                    due_charges.push((uid, meter.billing_table_id.clone(), meter.next_tick_index));
+                }
+            }
+        }
+
+        for (uid, billing_tid, tick_index) in due_charges {
+            let req = ChargeTickRequest {
+                owner_id: poker_billing::UserId::from(uid.0.to_string()),
+                launched_by: poker_billing::UserId::from(uid.0.to_string()),
+                club_id: None,
+                table_id: billing_tid,
+                tier: TableTier::Standard,
+                tick_index,
+                region: Some(RegionId::from(self.metadata.region.clone())),
+                timestamp_secs: now_secs(),
+            };
+            match self.ports.billing.charge_tick(req).await {
+                Ok(TickOutcome::Charged {
+                    remaining_balance,
+                    runway,
+                    newly_emitted_warning,
+                    ..
+                }) => {
+                    if let Some(meter) = self.quick_seat_player_meters.get_mut(&uid) {
+                        meter.next_tick_index = meter.next_tick_index.max(tick_index + 1);
+                    }
+                    if newly_emitted_warning.is_some() {
+                        if let Some(&cid) = self.user_conns.get(&uid) {
+                            if let Some(client) = self.clients.get(&cid) {
+                                let notice = ServerEnvelope::new(
+                                    self.server_seq,
+                                    cur_ms,
+                                    ServerPayload::Notice(SessionNotice {
+                                        notice: Some(SessionNoticeKind::LowCreditsWarning(
+                                            LowCreditsWarning {
+                                                remaining_minutes: runway
+                                                    .remaining_minutes
+                                                    .unwrap_or(0)
+                                                    as u32,
+                                                balance_centi_credits: remaining_balance,
+                                            },
+                                        )),
+                                    }),
+                                );
+                                client.outbound.push_envelope(&notice);
+                            }
+                        }
+                        if let Some(hook) = &self.ports.on_notify {
+                            let mins = runway.remaining_minutes.unwrap_or(0);
+                            hook(TableNotificationEvent {
+                                recipient_user_ids: vec![uid.0],
+                                kind: "LOW_HOSTING_CREDITS".to_owned(),
+                                club_id: None,
+                                table_id: Some(self.metadata.table_id.0),
+                                title: format!("Low credits: {}", self.metadata.table_name),
+                                body: format!(
+                                    "About {mins} minute(s) of credits remaining ({remaining_balance} centi-credits left)."
+                                ),
+                                exclude_user_id: None,
+                            });
+                        }
+                    }
+                }
+                Ok(TickOutcome::BalanceExhausted { .. })
+                | Ok(TickOutcome::ManagerCapExceeded { .. }) => {
+                    self.send_moderation_notice_to_user(
+                        uid,
+                        "Credits depleted — leaving table after this hand. Top up credits to continue playing.",
+                        cur_ms,
+                    );
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::StandUp {
+                                player_id: uid,
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    crate::telemetry::inc_billing_tick_failure();
+                    tracing::warn!(table_id = self.metadata.table_id.0, user_id = uid.0, error = ?e, "quick seat billing tick failed");
+                }
+            }
+        }
+    }
+
+    async fn tick_quick_seat(&mut self, cur_ms: u64) {
+        if !self.metadata.is_quick_seat {
+            return;
+        }
+        if self.clients.is_empty() {
+            if let Some(qs) = self.quick_seat.as_mut() {
+                qs.empty_since_ms.get_or_insert(cur_ms);
+            }
+        } else if let Some(qs) = self.quick_seat.as_mut() {
+            qs.empty_since_ms = None;
+        }
+
+        if self.pending_runout.is_some() || self.wal.state().paused || self.pending_terminate {
+            if let Some(qs) = self.quick_seat.as_mut() {
+                qs.clear_action_timer();
+                qs.next_rit_at_ms = None;
+            }
+            return;
+        }
+
+        // Seat any real humans who were queued while bots finished the previous hand.
+        if self.wal.state().hand.is_none() && !self.pending_quick_seat_humans.is_empty() {
+            self.seat_pending_quick_seat_humans(cur_ms).await;
+        }
+
+        // Per-real-player credit billing (bots strictly exempted).
+        self.tick_quick_seat_billing(cur_ms).await;
+
+        // Fire any scheduled natural chat line or overhead reaction/sticker from an opponent.
+        let due_chat = self.quick_seat.as_mut().and_then(|qs| qs.take_due_chat(cur_ms));
+        if let Some(chat) = due_chat {
+            let content = match chat.content {
+                crate::quick_seat_bots::PendingQuickSeatChatContent::Text(txt) => {
+                    ChatContent::Text(txt)
+                }
+                crate::quick_seat_bots::PendingQuickSeatChatContent::PresetReaction(rid) => {
+                    ChatContent::PresetReactionId(rid)
+                }
+            };
+            let delta = TableDelta {
+                hand_id: self.wal.state().hand.as_ref().map_or(0, |h| h.hand_id.0),
+                kind: Some(TableDeltaKind::Chat(ChatEvent {
+                    sender_seat: u32::from(chat.seat),
+                    sender_user_id: chat.user_id.0,
+                    sender_name: chat.display_name,
+                    content: Some(content),
+                })),
+            };
+            self.push_and_broadcast_delta(delta, HashMap::new(), cur_ms);
+        }
+
+        // Fire any scheduled post-hand bluff or value flash.
+        let due_bluff_show = self
+            .quick_seat
+            .as_mut()
+            .and_then(|qs| qs.take_due_bluff_show(cur_ms));
+        if let Some((uid, mask)) = due_bluff_show {
+            let _ = self
+                .apply_and_broadcast(
+                    EngineCommand::ShowCards {
+                        player_id: uid,
+                        mask,
+                        now_ms: cur_ms,
+                    },
+                    cur_ms,
+                )
+                .await;
+        }
+
+        // Drive organic roster lifecycle (newcomers mid-hand/between hands, departures,
+        // brief sit-outs, delayed rebuys, UTG straddles).
+        let due_roster = self
+            .quick_seat
+            .as_mut()
+            .and_then(|qs| qs.take_due_roster_action(self.wal.state(), cur_ms));
+        if let Some(action) = due_roster {
+            match action {
+                crate::quick_seat_bots::QuickSeatRosterAction::SeatNewcomer {
+                    user_id,
+                    display_name,
+                    avatar_id,
+                    seat,
+                    buyin,
+                    greeting_chat,
+                } => {
+                    if let Ok(mut map) = self.ports.avatars.write() {
+                        map.insert(user_id, avatar_id.to_owned());
+                    }
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::SeatPlayer {
+                                player_id: user_id,
+                                display_name,
+                                seat,
+                                buyin,
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                    if let (Some(chat), Some(qs)) = (greeting_chat, self.quick_seat.as_mut()) {
+                        if qs.pending_chat.is_none() {
+                            qs.pending_chat = Some(chat);
+                        }
+                    }
+                }
+                crate::quick_seat_bots::QuickSeatRosterAction::StandUpOpponent {
+                    user_id,
+                    farewell_chat,
+                } => {
+                    if let Some(chat) = farewell_chat {
+                        if let crate::quick_seat_bots::PendingQuickSeatChatContent::Text(txt) =
+                            chat.content
+                        {
+                            let delta = TableDelta {
+                                hand_id: self
+                                    .wal
+                                    .state()
+                                    .hand
+                                    .as_ref()
+                                    .map_or(0, |h| h.hand_id.0),
+                                kind: Some(TableDeltaKind::Chat(ChatEvent {
+                                    sender_seat: u32::from(chat.seat),
+                                    sender_user_id: chat.user_id.0,
+                                    sender_name: chat.display_name,
+                                    content: Some(ChatContent::Text(txt)),
+                                })),
+                            };
+                            self.push_and_broadcast_delta(delta, HashMap::new(), cur_ms);
+                        }
+                    }
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::StandUp {
+                                player_id: user_id,
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                }
+                crate::quick_seat_bots::QuickSeatRosterAction::SetSitOut {
+                    user_id,
+                    sitting_out,
+                } => {
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::SetSitOut {
+                                player_id: user_id,
+                                sitting_out,
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                }
+                crate::quick_seat_bots::QuickSeatRosterAction::SetStraddle {
+                    user_id,
+                    enabled,
+                } => {
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::SetStraddle {
+                                player_id: user_id,
+                                enabled,
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                }
+                crate::quick_seat_bots::QuickSeatRosterAction::RebuyOpponent {
+                    user_id,
+                    amount,
+                } => {
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::ApplyStackGrant {
+                                player_id: user_id,
+                                amount,
+                                grant_id: GrantId(cur_ms.saturating_add(user_id.0)),
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        if self.wal.state().hand.is_none() {
+            if let Some(qs) = self.quick_seat.as_mut() {
+                qs.clear_action_timer();
+                qs.next_rit_at_ms = None;
+            }
+            return;
+        }
+
+        // Inside an active hand: handle RIT consent offers first.
+        let pending_rit_bots: Vec<UserId> = self
+            .wal
+            .state()
+            .hand
+            .as_ref()
+            .and_then(|h| h.rit_offer.as_ref())
+            .map(|rit| {
+                rit.contenders
+                    .iter()
+                    .filter_map(|&s_idx| {
+                        let s = self.wal.state().seats.get(s_idx as usize)?.as_ref()?;
+                        if crate::quick_seat_bots::is_quick_seat_bot_id(s.player_id)
+                            && !rit
+                                .responses
+                                .iter()
+                                .any(|&(idx, resp)| idx == s_idx && resp.is_some())
+                        {
+                            Some(s.player_id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !pending_rit_bots.is_empty() {
+            let fire_rit = if let Some(qs) = self.quick_seat.as_mut() {
+                match qs.next_rit_at_ms {
+                    Some(dl) if cur_ms >= dl => {
+                        qs.next_rit_at_ms = None;
+                        true
+                    }
+                    Some(_) => false,
+                    None => {
+                        qs.next_rit_at_ms = Some(cur_ms.saturating_add(qs.next_rit_delay_ms()));
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if fire_rit {
+                for uid in pending_rit_bots {
+                    let accept = self
+                        .quick_seat
+                        .as_mut()
+                        .is_some_and(|qs| qs.decide_rit(uid));
+                    let _ = self
+                        .apply_and_broadcast(
+                            EngineCommand::RespondRunItTwice {
+                                player_id: uid,
+                                accept,
+                                now_ms: cur_ms,
+                            },
+                            cur_ms,
+                        )
+                        .await;
+                }
+            }
+            return;
+        } else if let Some(qs) = self.quick_seat.as_mut() {
+            qs.next_rit_at_ms = None;
+        }
+
+        // Handle normal betting turn when acting seat is a Quick Seat opponent.
+        let acting_info: Option<(u8, UserId, u64, u64)> =
+            self.wal.state().hand.as_ref().and_then(|h| {
+                let s_idx = h.acting_seat?;
+                let seat = self.wal.state().seats.get(s_idx as usize)?.as_ref()?;
+                if crate::quick_seat_bots::is_quick_seat_bot_id(seat.player_id) {
+                    Some((s_idx, seat.player_id, h.turn_token, h.hand_id.0))
+                } else {
+                    None
+                }
+            });
+
+        let Some((seat_idx, bot_uid, turn_token, hand_id)) = acting_info else {
+            if let Some(qs) = self.quick_seat.as_mut() {
+                qs.clear_action_timer();
+            }
+            return;
+        };
+
+        // Fire occasional big-spot timebank activation before the delayed decision.
+        let due_tb = self
+            .quick_seat
+            .as_mut()
+            .and_then(|qs| qs.take_due_timebank(cur_ms));
+        if let Some((tb_seat, tb_uid, tb_token)) = due_tb {
+            if tb_seat == seat_idx && tb_uid == bot_uid && tb_token == turn_token {
+                let _ = self
+                    .apply_and_broadcast(
+                        EngineCommand::ActivateTimebank {
+                            player_id: tb_uid,
+                            hand_id,
+                            turn_token: tb_token,
+                            now_ms: cur_ms,
+                        },
+                        cur_ms,
+                    )
+                    .await;
+            }
+        }
+
+        let should_act = if let Some(qs) = self.quick_seat.as_mut() {
+            if qs.pending_action_seat != Some(seat_idx) || qs.next_action_at_ms.is_none() {
+                qs.schedule_turn_think(self.wal.state(), seat_idx, bot_uid, turn_token, cur_ms);
+                false
+            } else if qs.next_action_at_ms.is_some_and(|dl| cur_ms >= dl) {
+                qs.clear_action_timer();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if should_act {
+            let action = self
+                .quick_seat
+                .as_mut()
+                .and_then(|qs| qs.decide_bet_action(self.wal.state(), seat_idx));
+            if let Some(action) = action {
+                let _ = self
+                    .apply_and_broadcast(
+                        EngineCommand::PlayerAction {
+                            player_id: bot_uid,
+                            turn_token,
+                            action,
+                            now_ms: cur_ms,
+                        },
+                        cur_ms,
+                    )
+                    .await;
+            }
+        }
     }
 
     async fn on_timer_tick(&mut self, cur_ms: u64) {
@@ -4832,6 +5973,7 @@ impl TableActor {
             self.advance_pending_runout_if_due(cur_ms).await;
         }
         self.maybe_advance_seed_ceremony(cur_ms).await;
+        self.tick_quick_seat(cur_ms).await;
 
         // Drive core FSM timers only when a scheduled Tick deadline is reached.
         if self.pending_runout.is_none()
@@ -4857,18 +5999,22 @@ impl TableActor {
             && !self.wal.state().paused
             && !self.pending_terminate
         {
-            let eligible_players = self.eligible_non_leaving_count();
-            if eligible_players >= 2 {
-                self.post_hand_cleanup_deadline_ms = None;
-                if self.wal.state().hand_counter > 0 && self.auto_deal_deadline_ms.is_none() {
-                    self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+            if self.metadata.is_quick_seat && !self.quick_seat_human_ready(cur_ms) {
+                self.auto_deal_deadline_ms = None;
+            } else {
+                let eligible_players = self.eligible_non_leaving_count();
+                if eligible_players >= 2 {
+                    self.post_hand_cleanup_deadline_ms = None;
+                    if self.wal.state().hand_counter > 0 && self.auto_deal_deadline_ms.is_none() {
+                        self.auto_deal_deadline_ms = Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+                    }
+                } else if (self.wal.state().phase == TablePhase::BetweenHands
+                    || self.wal.state().last_hand.is_some())
+                    && self.post_hand_cleanup_deadline_ms.is_none()
+                {
+                    self.post_hand_cleanup_deadline_ms =
+                        Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
                 }
-            } else if (self.wal.state().phase == TablePhase::BetweenHands
-                || self.wal.state().last_hand.is_some())
-                && self.post_hand_cleanup_deadline_ms.is_none()
-            {
-                self.post_hand_cleanup_deadline_ms =
-                    Some(cur_ms.saturating_add(AUTO_DEAL_DELAY_MS));
             }
         }
         if self.pending_runout.is_none() && self.pending_seed_ceremony.is_none() {
@@ -4879,6 +6025,7 @@ impl TableActor {
                     if !self.wal.state().paused
                         && self.wal.state().hand.is_none()
                         && eligible_players >= 2
+                        && self.quick_seat_human_ready(cur_ms)
                     {
                         self.begin_seed_ceremony(false, cur_ms, None).await;
                     }
@@ -4909,7 +6056,11 @@ impl TableActor {
         }
 
         // Auto-pause if all players at the table have been inactive for the configured duration.
-        if self.pending_runout.is_none() && !self.wal.state().paused && !self.pending_terminate {
+        if !self.metadata.is_quick_seat
+            && self.pending_runout.is_none()
+            && !self.wal.state().paused
+            && !self.pending_terminate
+        {
             let has_seated_or_history = self.wal.state().seats.iter().any(Option::is_some)
                 || self.wal.state().hand_counter > 0;
             if has_seated_or_history
@@ -4933,7 +6084,8 @@ impl TableActor {
         let elapsed_ms = cur_ms.saturating_sub(self.meter.last_meter_ms);
         self.meter.last_meter_ms = cur_ms;
 
-        if self.meter.billing_activated
+        if !self.metadata.is_quick_seat
+            && self.meter.billing_activated
             && !self.wal.state().paused
             && self.meter.pending_pause_after_hand.is_none()
         {
@@ -5609,7 +6761,8 @@ impl TableActor {
             .flatten()
             .filter(|s| s.stack > 0 && !s.sitting_out)
             .count();
-        if !self.meter.billing_activated
+        if !self.metadata.is_quick_seat
+            && !self.meter.billing_activated
             && should_start_billing(funded, self.meter.first_hand_dealt)
         {
             let b_tid = poker_billing::TableId::from(self.metadata.table_id.0.to_string());

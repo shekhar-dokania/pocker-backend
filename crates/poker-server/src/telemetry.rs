@@ -82,9 +82,23 @@ pub fn record_tables_active(count: usize) {
     metrics::gauge!("poker_tables_active").set(count as f64);
 }
 
+/// Update `poker_quick_seat_tables_active` gauge.
+pub fn record_quick_seat_tables_active(count: usize) {
+    metrics::gauge!("poker_quick_seat_tables_active").set(count as f64);
+}
+
 /// Increment `poker_hands_completed_total{variant=...}` counter.
 pub fn inc_hands_completed(variant: &str) {
     metrics::counter!("poker_hands_completed_total", "variant" => variant.to_owned()).increment(1);
+}
+
+/// Increment `poker_quick_seat_hands_completed_total{variant=...}` counter.
+pub fn inc_quick_seat_hands_completed(variant: &str) {
+    metrics::counter!(
+        "poker_quick_seat_hands_completed_total",
+        "variant" => variant.to_owned()
+    )
+    .increment(1);
 }
 
 /// Record client-action-to-broadcast latency (`poker_action_latency_ms`).

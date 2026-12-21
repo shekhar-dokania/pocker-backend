@@ -3212,6 +3212,7 @@ fn restore_persisted_table_does_not_overwrite_on_wal_read_error() {
         pending_terminate: false,
         pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
         next_chip_request_id: 1,
+        is_quick_seat: false,
     });
     assert!(
         matches!(res, Err(ServerError::Wal(_))),
@@ -3350,6 +3351,7 @@ fn restore_persisted_table_preserves_runtime_state_and_disconnects_seats() {
         pending_terminate: true,
         pending_chip_requests_json: serde_json::to_value(&saved_reqs).unwrap(),
         next_chip_request_id: 42,
+        is_quick_seat: false,
     })
     .unwrap();
 
@@ -3509,6 +3511,7 @@ fn crash_during_pending_runout_recovers_last_hand_history() {
         pending_terminate: false,
         pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
         next_chip_request_id: 1,
+        is_quick_seat: false,
     })
     .unwrap();
 
@@ -3640,6 +3643,7 @@ fn long_outage_recovery_auto_pauses_notifies_and_resumes_when_players_return() {
         pending_terminate: false,
         pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
         next_chip_request_id: 1,
+        is_quick_seat: false,
     })
     .unwrap();
 

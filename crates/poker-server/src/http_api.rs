@@ -60,7 +60,8 @@ use crate::config::ServerConfig;
 use crate::executor::{now_ms, now_secs, spawn_task};
 use crate::notifications::NotificationHub;
 use crate::server::{
-    LaunchClubTableRequest, LaunchStandaloneTableRequest, ServerError, ServerHandle,
+    LaunchClubTableRequest, LaunchQuickSeatRequest, LaunchStandaloneTableRequest, ServerError,
+    ServerHandle,
 };
 use crate::telemetry;
 use crate::ws::{BoundedWsOutbound, OutboundItem, WsOpcode};
@@ -278,35 +279,112 @@ impl From<AuthError> for ApiError {
             AuthError::Unauthenticated(_)
             | AuthError::InvalidToken(_)
             | AuthError::TokenExpired => {
-                Self::new(StatusCode::UNAUTHORIZED, "unauthorized", format!("{err:?}"))
+                tracing::warn!(error = ?err, "auth unauthorized");
+                Self::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Your session has expired. Please sign in again.",
+                )
             }
-            AuthError::InvalidRefreshToken => Self::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid_refresh_token",
-                format!("{err:?}"),
-            ),
-            AuthError::RefreshTokenReused => Self::new(
-                StatusCode::UNAUTHORIZED,
-                "refresh_token_reused",
-                format!("{err:?}"),
-            ),
-            AuthError::InvalidOidcToken(_) => Self::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid_oidc_token",
-                format!("{err:?}"),
-            ),
-            AuthError::AccountSuspended { .. } => Self::new(
-                StatusCode::FORBIDDEN,
-                "account_suspended",
-                format!("{err:?}"),
-            ),
+            AuthError::InvalidRefreshToken => {
+                tracing::warn!("invalid refresh token");
+                Self::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_refresh_token",
+                    "Your session has expired. Please sign in again.",
+                )
+            }
+            AuthError::RefreshTokenReused => {
+                tracing::warn!("refresh token reused");
+                Self::new(
+                    StatusCode::UNAUTHORIZED,
+                    "refresh_token_reused",
+                    "Your session has expired. Please sign in again.",
+                )
+            }
+            AuthError::InvalidOidcToken(_) => {
+                tracing::warn!(error = ?err, "invalid oidc token");
+                Self::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_oidc_token",
+                    "Sign-in could not be verified. Please try again.",
+                )
+            }
+            AuthError::AccountSuspended { reason } => {
+                let msg = if reason.trim().is_empty() {
+                    "Your account has been suspended.".to_owned()
+                } else {
+                    format!("Your account has been suspended: {}", reason.trim())
+                };
+                Self::new(StatusCode::FORBIDDEN, "account_suspended", msg)
+            }
             AuthError::OtpRateLimited { retry_after_secs }
             | AuthError::OtpLockedOut { retry_after_secs } => Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
-                format!("retry after {retry_after_secs}s"),
+                format!("Too many attempts. Please try again in {retry_after_secs} seconds."),
             ),
-            other => Self::new(StatusCode::BAD_REQUEST, "auth_error", format!("{other:?}")),
+            AuthError::InvalidPhoneNumber(_) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "auth_error",
+                "Please enter a valid phone number.",
+            ),
+            AuthError::InvalidDisplayName(_) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "auth_error",
+                "Please enter a valid display name.",
+            ),
+            AuthError::InvalidOtpCode => Self::new(
+                StatusCode::BAD_REQUEST,
+                "auth_error",
+                "Invalid verification code. Please check and try again.",
+            ),
+            AuthError::OtpChallengeExpired => Self::new(
+                StatusCode::BAD_REQUEST,
+                "auth_error",
+                "Your verification code has expired. Please request a new one.",
+            ),
+            AuthError::ProviderAlreadyBound => Self::new(
+                StatusCode::BAD_REQUEST,
+                "auth_error",
+                "This sign-in account is already linked to another profile.",
+            ),
+            AuthError::UserNotFound(_) => {
+                Self::new(StatusCode::BAD_REQUEST, "auth_error", "Account not found.")
+            }
+            AuthError::ModerationRejected { .. } => Self::new(
+                StatusCode::BAD_REQUEST,
+                "auth_error",
+                "That text contains restricted language. Please choose another.",
+            ),
+            AuthError::InvalidComplianceInput(msg) => {
+                let clean = msg.trim();
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "auth_error",
+                    if clean.is_empty() {
+                        "Please check your details and try again."
+                    } else {
+                        clean
+                    },
+                )
+            }
+            AuthError::DltConfigurationMissing(_) | AuthError::SmsDeliveryFailed(_) => {
+                tracing::error!(error = ?err, "sms verification delivery failed");
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "auth_error",
+                    "Unable to send verification code right now. Please try again.",
+                )
+            }
+            other => {
+                tracing::warn!(error = ?other, "auth error");
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "auth_error",
+                    "Unable to complete authentication. Please try again.",
+                )
+            }
         }
     }
 }
@@ -315,34 +393,117 @@ impl From<ClubError> for ApiError {
     fn from(err: ClubError) -> Self {
         match err {
             ClubError::Auth(a) => Self::from(a),
-            ClubError::ClubNotFound(_)
-            | ClubError::TemplateNotFound(_)
-            | ClubError::TableNotFound(_)
-            | ClubError::InviteNotFound => {
-                Self::new(StatusCode::NOT_FOUND, "not_found", format!("{err:?}"))
+            ClubError::ClubNotFound(_) => {
+                Self::new(StatusCode::NOT_FOUND, "not_found", "Club not found.")
             }
+            ClubError::TemplateNotFound(_) => Self::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Table template not found.",
+            ),
+            ClubError::TableNotFound(_) => {
+                Self::new(StatusCode::NOT_FOUND, "not_found", "Table not found.")
+            }
+            ClubError::InviteNotFound => Self::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Invite code or link not found.",
+            ),
             ClubError::NotAMember(_) => Self::new(
                 StatusCode::FORBIDDEN,
                 "not_a_club_member",
                 "Only approved members of this club can access this resource".to_owned(),
             ),
-            ClubError::Unauthorized(_)
-            | ClubError::MembershipPending(_)
-            | ClubError::MemberBanned(_) => {
-                Self::new(StatusCode::FORBIDDEN, "forbidden", format!("{err:?}"))
+            ClubError::MembershipPending(_) => Self::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Your membership request is pending approval.",
+            ),
+            ClubError::MemberBanned(_) => Self::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "You do not have access to this club.",
+            ),
+            ClubError::Unauthorized(msg) => {
+                tracing::warn!(detail = %msg, "club unauthorized");
+                Self::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "You don't have permission to perform this action.",
+                )
             }
-            ClubError::AlreadyMember(_)
-            | ClubError::OwnedClubLimitReached { .. }
-            | ClubError::MemberLimitReached { .. }
-            | ClubError::ConcurrentTableLimitReached { .. }
-            | ClubError::TemplateLimitReached { .. }
-            | ClubError::NicknameLocked => {
-                Self::new(StatusCode::CONFLICT, "conflict", format!("{err:?}"))
+            ClubError::AlreadyMember(_) => Self::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "You are already a member of this club.",
+            ),
+            ClubError::OwnedClubLimitReached { limit } => Self::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("You can own at most {limit} clubs."),
+            ),
+            ClubError::MemberLimitReached { limit } => Self::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("This club has reached its limit of {limit} members."),
+            ),
+            ClubError::ConcurrentTableLimitReached { limit } => Self::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("This club has reached its limit of {limit} active tables."),
+            ),
+            ClubError::TemplateLimitReached { limit } => Self::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("This club has reached its limit of {limit} saved templates."),
+            ),
+            ClubError::NicknameLocked => Self::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Club nicknames are locked by the club admin.",
+            ),
+            ClubError::InviteRevoked => Self::new(
+                StatusCode::BAD_REQUEST,
+                "club_error",
+                "This invite link has been revoked.",
+            ),
+            ClubError::InviteExpired => Self::new(
+                StatusCode::BAD_REQUEST,
+                "club_error",
+                "This invite link has expired.",
+            ),
+            ClubError::InviteExhausted => Self::new(
+                StatusCode::BAD_REQUEST,
+                "club_error",
+                "This invite link has reached its usage limit.",
+            ),
+            ClubError::GuardrailViolation(msg) => {
+                Self::new(StatusCode::BAD_REQUEST, "club_error", msg)
             }
             ClubError::InvalidOperation(ref msg) if msg.starts_with("conflict:") => {
-                Self::new(StatusCode::CONFLICT, "conflict", msg.clone())
+                let clean = msg.trim_start_matches("conflict:").trim();
+                Self::new(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    if clean.is_empty() {
+                        "That action isn't allowed right now."
+                    } else {
+                        clean
+                    },
+                )
             }
-            other => Self::new(StatusCode::BAD_REQUEST, "club_error", format!("{other:?}")),
+            ClubError::InvalidOperation(msg) => {
+                let clean = msg.trim();
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "club_error",
+                    if clean.is_empty() {
+                        "That action isn't allowed right now."
+                    } else {
+                        clean
+                    },
+                )
+            }
         }
     }
 }
@@ -350,14 +511,60 @@ impl From<ClubError> for ApiError {
 impl From<ServerError> for ApiError {
     fn from(err: ServerError) -> Self {
         match err {
-            ServerError::Unauthorized(m) => Self::new(StatusCode::UNAUTHORIZED, "unauthorized", m),
+            ServerError::Unauthorized(m) => {
+                tracing::warn!(detail = %m, "server unauthorized");
+                Self::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Your session has expired. Please sign in again.",
+                )
+            }
             ServerError::Club(m) if m.contains("AgeVerificationRequired") => {
                 Self::new(StatusCode::FORBIDDEN, "age_verification_required", m)
             }
             ServerError::Club(m) => Self::new(StatusCode::FORBIDDEN, "club_error", m),
             ServerError::Billing(m) => Self::new(StatusCode::PAYMENT_REQUIRED, "billing_error", m),
-            ServerError::NotFound(m) => Self::new(StatusCode::NOT_FOUND, "not_found", m),
-            other => Self::new(StatusCode::BAD_REQUEST, "server_error", format!("{other}")),
+            ServerError::NotFound(m) => {
+                let clean = m.trim();
+                Self::new(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    if clean.is_empty() {
+                        "Requested resource was not found."
+                    } else {
+                        clean
+                    },
+                )
+            }
+            ServerError::Io(e) | ServerError::Wal(e) | ServerError::Routing(e) => {
+                tracing::error!(error = %e, "internal server error");
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "Something went wrong on the server. Please try again.",
+                )
+            }
+            ServerError::Engine(m) => {
+                tracing::warn!(error = %m, "engine command rejected");
+                let friendly = if m.contains("SeatOccupied") {
+                    "That seat is already taken."
+                } else if m.contains("PlayerAlreadySeated") || m.contains("AlreadySeated") {
+                    "You are already seated at this table."
+                } else if m.contains("HandInProgress") {
+                    "A hand is already in progress."
+                } else if m.contains("NotEnoughPlayers") || m.contains("InsufficientPlayers") {
+                    "Need at least 2 players to deal."
+                } else if m.contains("InvalidBuyin") {
+                    "Buy-in is outside the table limits."
+                } else if m.contains("NotYourTurn") {
+                    "It isn't your turn to act."
+                } else if m.contains("TablePaused") {
+                    "This table is currently paused."
+                } else {
+                    m.as_str()
+                };
+                Self::new(StatusCode::BAD_REQUEST, "server_error", friendly)
+            }
         }
     }
 }
@@ -365,15 +572,22 @@ impl From<ServerError> for ApiError {
 impl From<HistoryError> for ApiError {
     fn from(err: HistoryError) -> Self {
         match err {
-            HistoryError::NotFound => Self::new(StatusCode::NOT_FOUND, "not_found", "not found"),
-            HistoryError::NotParticipant => {
-                Self::new(StatusCode::FORBIDDEN, "forbidden", "not a participant")
+            HistoryError::NotFound => {
+                Self::new(StatusCode::NOT_FOUND, "not_found", "Hand history not found.")
             }
-            other => Self::new(
+            HistoryError::NotParticipant => Self::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only players in this hand can perform this action.",
+            ),
+            HistoryError::BookmarkLimitReached { limit } => Self::new(
                 StatusCode::BAD_REQUEST,
                 "history_error",
-                format!("{other:?}"),
+                format!("You've reached the maximum of {limit} saved hands."),
             ),
+            HistoryError::InvalidShareSlug => {
+                Self::new(StatusCode::BAD_REQUEST, "history_error", "Invalid share link.")
+            }
         }
     }
 }
@@ -597,10 +811,8 @@ pub fn build_router(
         .route("/v1/tables/active", get(list_active_tables_handler))
         .route("/v1/tables/terminated", get(list_terminated_tables_handler))
         .route("/v1/tables/club", post(launch_club_table_handler))
-        .route(
-            "/v1/tables/standalone",
-            post(launch_standalone_table_handler),
-        )
+        .route("/v1/tables/standalone", post(launch_standalone_table_handler))
+        .route("/v1/tables/quick-seat", post(launch_quick_seat_table_handler))
         .route(
             "/v1/tables/{id_or_code}",
             get(get_table_view_handler).delete(terminate_table_handler),
@@ -1081,6 +1293,7 @@ async fn readyz_handler(State(state): State<ApiState>) -> Response {
 
 async fn metrics_handler(State(state): State<ApiState>) -> impl IntoResponse {
     telemetry::record_tables_active(state.handle.active_table_count());
+    telemetry::record_quick_seat_tables_active(state.handle.quick_seat_table_count());
     if let Some(probe) = &state.pg_pool_stats {
         let (total, idle, max) = probe();
         telemetry::record_pg_pool_stats(total, idle, max);
@@ -1656,7 +1869,7 @@ fn render_shared_hand_html(
   </div>
 </body>
 </html>"#,
-        hand_id = replay.hand_id.0,
+        hand_id = replay.display_hand_number(),
         sb = replay.small_blind,
         bb = replay.big_blind,
         pot = replay.total_pot,
@@ -1748,6 +1961,7 @@ async fn public_share_handler(
     }
     Ok(Json(serde_json::json!({
         "hand_id": replay.hand_id.0,
+        "hand_number": replay.display_hand_number(),
         "variant": format!("{:?}", replay.variant),
         "small_blind": replay.small_blind,
         "big_blind": replay.big_blind,
@@ -1892,7 +2106,14 @@ async fn v1_club_ledger_csv_handler(
     let csv = exporter
         .export_club_period_csv_async(actor, poker_ledger::ClubId(club_id), period)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "ledger_error", format!("{e:?}")))?;
+        .map_err(|e| {
+            tracing::error!(error = ?e, club_id, "failed to export club ledger csv");
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "ledger_error",
+                "Unable to export ledger right now. Please try again.",
+            )
+        })?;
     Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], csv).into_response())
 }
 
@@ -1930,7 +2151,14 @@ async fn v1_club_ledger_png_handler(
     let card = exporter
         .export_club_period_png_async(actor, poker_ledger::ClubId(club_id), period)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "ledger_error", format!("{e:?}")))?;
+        .map_err(|e| {
+            tracing::error!(error = ?e, club_id, "failed to export club ledger png");
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "ledger_error",
+                "Unable to export ledger right now. Please try again.",
+            )
+        })?;
     Ok(([(header::CONTENT_TYPE, "image/png")], card.png_bytes).into_response())
 }
 
@@ -1965,7 +2193,14 @@ async fn list_club_ledger_cycles_handler(
         pg_ledger
             .list_club_cycles(poker_ledger::ClubId(club_id))
             .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ledger_error", e))?
+            .map_err(|e| {
+                tracing::error!(error = %e, club_id, "failed to list club cycles");
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ledger_error",
+                    "Unable to load ledger right now. Please try again.",
+                )
+            })?
     } else {
         Vec::new()
     };
@@ -2019,7 +2254,14 @@ async fn close_club_ledger_cycle_handler(
     let (archived_id, new_id) = pg_ledger
         .close_and_start_new_cycle(poker_ledger::ClubId(club_id), now_ms())
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ledger_error", e))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, club_id, "failed to close ledger cycle");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ledger_error",
+                "Unable to close cycle right now. Please try again.",
+            )
+        })?;
 
     if let Some(pg_club) = state.pg_club.clone() {
         let hub = Arc::clone(&state.notification_hub);
@@ -2077,7 +2319,14 @@ async fn list_club_cycle_tables_handler(
         pg_ledger
             .list_cycle_tables(poker_ledger::ClubId(club_id), period)
             .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ledger_error", e))?
+            .map_err(|e| {
+                tracing::error!(error = %e, club_id, "failed to list cycle tables");
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ledger_error",
+                    "Unable to load ledger right now. Please try again.",
+                )
+            })?
     } else {
         Vec::new()
     };
@@ -2137,10 +2386,11 @@ async fn get_club_leaderboard_handler(
             .get_club_leaderboard(poker_ledger::ClubId(club_id), window, now_ms())
             .await
             .map_err(|e| {
+                tracing::error!(error = ?e, club_id, "failed to load club leaderboard");
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "ledger_error",
-                    format!("{e:?}"),
+                    "Unable to load leaderboard right now. Please try again.",
                 )
             })?
     } else {
@@ -4629,6 +4879,7 @@ async fn persist_launched_table(
         pending_terminate: false,
         pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
         next_chip_request_id: 1,
+        is_quick_seat: meta.is_quick_seat,
     };
     if let Err(first_err) = pg_tables.save_table(&rec).await {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -4648,6 +4899,88 @@ async fn persist_launched_table(
         }
     }
     Ok(())
+}
+
+async fn launch_quick_seat_table_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    body: Option<Json<LaunchQuickSeatPayload>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+
+    let payload = body.map(|Json(p)| p).unwrap_or_default();
+    let variant = match payload
+        .variant
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("PLO4") | Some("PLO") => poker_core::Variant::Plo4,
+        Some("ROE") => poker_core::Variant::Roe,
+        _ => poker_core::Variant::Nlh,
+    };
+    let max_seats = match payload.max_seats {
+        Some(2) => 2,
+        Some(9) => 9,
+        _ => 6,
+    };
+    let display_name = match &state.pg_auth {
+        Some(pg) => match pg.get_user_profile(claims.sub).await {
+            Ok((name, _)) if !name.trim().is_empty() => format_display_name_for_read(&name),
+            _ => "Player".to_owned(),
+        },
+        None => "Player".to_owned(),
+    };
+    let blocked_user_ids: std::collections::HashSet<u64> = match &state.pg_auth {
+        Some(pg) => pg
+            .list_blocked_users(claims.sub)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        None => std::collections::HashSet::new(),
+    };
+    let _ = max_seats;
+    let (tid, table_name, created_new) = state
+        .handle
+        .launch_quick_seat_table_async(LaunchQuickSeatRequest {
+            user_id: UserId(claims.sub.0),
+            display_name,
+            variant,
+            max_seats: 9,
+            blocked_user_ids,
+        })
+        .await?;
+    if created_new {
+        persist_launched_table(&state, tid).await?;
+    }
+    telemetry::record_quick_seat_tables_active(state.handle.quick_seat_table_count());
+    Ok((
+        if created_new {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(serde_json::json!({
+            "table_id": tid.0,
+            "table_name": table_name,
+            "is_quick_seat": true,
+            "max_seats": 9,
+            "matched_existing": !created_new,
+        })),
+    ))
+}
+
+#[derive(Default, Deserialize)]
+struct LaunchQuickSeatPayload {
+    variant: Option<String>,
+    max_seats: Option<u8>,
 }
 
 async fn launch_standalone_table_handler(
@@ -4822,6 +5155,14 @@ async fn update_table_rules_handler(
         .table_metadata(tid)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
 
+    if meta.is_quick_seat {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "quick seat table rules cannot be edited",
+        ));
+    }
+
     if !can_terminate_table(&state, &meta, claims.sub).await {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -4935,6 +5276,23 @@ async fn terminate_table_handler(
         .handle
         .table_metadata(tid)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+
+    if meta.is_quick_seat {
+        let terminated = state
+            .handle
+            .leave_quick_seat_table_async(tid, UserId(claims.sub.0))
+            .await?;
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "table_id": tid.0,
+                "terminated": terminated,
+                "left": true,
+                "status": if terminated { "terminated" } else { "left" },
+            })),
+        )
+            .into_response());
+    }
 
     if !can_terminate_table(&state, &meta, claims.sub).await {
         return Err(ApiError::new(
@@ -5198,30 +5556,29 @@ async fn get_table_ledger_handler(
         // Merge persisted closed sessions (if PG is present and table restarted) with live actor entries.
         let mut entries = snap.entries;
         if let Some(pg_tables) = &state.pg_tables {
-            if let Ok(pg_sessions) = pg_tables.list_table_sessions(tid).await {
-                // Only add PG sessions whose closed_at_ms isn't already represented in actor's in-memory closed list.
-                let existing_closed: std::collections::HashSet<(u64, u64)> = entries
-                    .iter()
-                    .filter(|e| !e.is_seated)
-                    .filter_map(|e| e.closed_at_ms.map(|ts| (e.user_id.0, ts)))
-                    .collect();
-                for s in pg_sessions {
-                    if !existing_closed.contains(&(s.user_id.0, s.closed_at_ms)) {
-                        entries.push(crate::actor::TableLedgerSessionEntry {
-                            user_id: s.user_id,
-                            display_name: s.display_name,
-                            chips_in: s.chips_in,
-                            chips_out: s.chips_out,
-                            net_delta: s.net_delta,
-                            hands_played: s.hands_played,
-                            is_seated: false,
-                            closed_at_ms: Some(s.closed_at_ms),
-                        });
+                if let Ok(pg_sessions) = pg_tables.list_table_sessions(tid).await {
+                    // Only add PG sessions whose closed_at_ms isn't already represented in actor's in-memory closed list.
+                    let existing_closed: std::collections::HashSet<(u64, u64)> = entries
+                        .iter()
+                        .filter(|e| !e.is_seated)
+                        .filter_map(|e| e.closed_at_ms.map(|ts| (e.user_id.0, ts)))
+                        .collect();
+                    for s in pg_sessions {
+                        if !existing_closed.contains(&(s.user_id.0, s.closed_at_ms)) {
+                            entries.push(crate::actor::TableLedgerSessionEntry {
+                                user_id: s.user_id,
+                                display_name: s.display_name,
+                                chips_in: s.chips_in,
+                                chips_out: s.chips_out,
+                                net_delta: s.net_delta,
+                                hands_played: s.hands_played,
+                                is_seated: false,
+                                closed_at_ms: Some(s.closed_at_ms),
+                            });
+                        }
                     }
                 }
-            }
         }
-
         let total_buy_in: u64 = entries.iter().map(|e| e.chips_in).sum();
         let total_chips_out: u64 = entries.iter().map(|e| e.chips_out).sum();
         let rows = aggregate_table_ledger_rows(&entries);
@@ -5438,7 +5795,21 @@ async fn list_active_tables_handler(
                 .map(|s| s.seat);
             let is_hero_seated = hero_seat.is_some();
             let is_hero_turn = hero_seat.is_some() && view.acting_seat == hero_seat;
-            if m.club_id.is_none() {
+            if m.is_quick_seat {
+                let is_pending = if is_hero_seated {
+                    false
+                } else if let Ok(actor) = state.handle.get_actor(m.table_id) {
+                    actor
+                        .inspect_quick_seat_match_state_async()
+                        .await
+                        .is_ok_and(|info| info.real_human_ids.contains(&UserId(claims.sub.0)))
+                } else {
+                    false
+                };
+                if !is_hero_seated && !is_pending {
+                    continue;
+                }
+            } else if m.club_id.is_none() {
                 let is_owner_or_launcher =
                     m.owner_id.0 == claims.sub.0 || m.launched_by.0 == claims.sub.0;
                 let participated = ledger_snap
@@ -5449,7 +5820,7 @@ async fn list_active_tables_handler(
                     continue;
                 }
             }
-            let can_terminate = if m.launched_by.0 == claims.sub.0 {
+            let can_terminate = if m.is_quick_seat || m.launched_by.0 == claims.sub.0 {
                 true
             } else {
                 match (m.club_id, preloaded_summary) {
@@ -5506,6 +5877,7 @@ async fn list_active_tables_handler(
                 "is_hero_turn": is_hero_turn,
                 "can_terminate": can_terminate,
                 "terminating": terminating,
+                "is_quick_seat": m.is_quick_seat,
             }));
         }
     }
@@ -6038,6 +6410,7 @@ async fn get_table_view_handler(
     ensure_club_table_member(&state, tid, claims.sub).await?;
     let meta = state.handle.table_metadata(tid);
     let can_terminate = match &meta {
+        Some(m) if m.is_quick_seat => true,
         Some(m) => can_terminate_table(&state, m, claims.sub).await,
         None => false,
     };
@@ -6074,6 +6447,7 @@ async fn get_table_view_handler(
         "pot_total": pot_total,
         "seated_players": view.seats.iter().flatten().count(),
         "can_terminate": can_terminate,
+        "is_quick_seat": meta.as_ref().is_some_and(|m| m.is_quick_seat),
     }))
     .into_response())
 }
@@ -6161,8 +6535,8 @@ async fn get_hand_replay_handler(
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
     let services = state.handle.services();
-    services.history_query.flush_pending().await;
     let viewer = UserId(claims.sub.0);
+    services.history_query.flush_pending().await;
     let replay = services
         .history_query
         .get_hand_replay(HandId(hand_id), viewer)
@@ -6540,6 +6914,7 @@ fn build_hand_replay_json(
 
     serde_json::json!({
         "hand_id": replay.hand_id.0,
+        "hand_number": replay.display_hand_number(),
         "table_id": replay.table_id.0,
         "variant": format!("{:?}", replay.variant),
         "small_blind": replay.small_blind,
@@ -6599,17 +6974,14 @@ async fn create_share_link_handler(
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
     let services = state.handle.services();
+    let opts = ShareOptions {
+        anonymize_names: body.anonymize_names,
+        show_sharer_hole_cards: body.show_sharer_hole_cards,
+    };
     services.history_query.flush_pending().await;
     let slug = services
         .history_query
-        .create_share_link(
-            HandId(hand_id),
-            UserId(claims.sub.0),
-            ShareOptions {
-                anonymize_names: body.anonymize_names,
-                show_sharer_hole_cards: body.show_sharer_hole_cards,
-            },
-        )
+        .create_share_link(HandId(hand_id), UserId(claims.sub.0), opts)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -7335,7 +7707,14 @@ async fn list_notifications_handler(
         .store()
         .list_notifications(claims.sub.0, q.limit)
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, user_id = claims.sub.0, "failed to list notifications");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "notif_error",
+                "Unable to load notifications right now. Please try again.",
+            )
+        })?;
     Ok(Json(serde_json::json!({
         "unread_count": unread_count,
         "notifications": notifications,
@@ -7361,7 +7740,14 @@ async fn mark_notifications_read_handler(
         .store()
         .mark_read(claims.sub.0, body.notification_ids, body.all)
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, user_id = claims.sub.0, "failed to mark notifications read");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "notif_error",
+                "Unable to update notifications right now. Please try again.",
+            )
+        })?;
     Ok(Json(serde_json::json!({ "unread_count": unread_count })))
 }
 
@@ -7375,7 +7761,14 @@ async fn get_notification_prefs_handler(
         .store()
         .get_preferences(claims.sub.0)
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, user_id = claims.sub.0, "failed to load notification preferences");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "notif_error",
+                "Unable to load notification settings right now. Please try again.",
+            )
+        })?;
     Ok(Json(prefs))
 }
 
@@ -7390,7 +7783,14 @@ async fn update_notification_prefs_handler(
         .store()
         .save_preferences(claims.sub.0, body, now_secs() as i64)
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, user_id = claims.sub.0, "failed to save notification preferences");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "notif_error",
+                "Unable to update notification settings right now. Please try again.",
+            )
+        })?;
     Ok(Json(saved))
 }
 
@@ -7439,7 +7839,14 @@ async fn register_push_token_handler(
             now_secs() as i64,
         )
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, user_id = claims.sub.0, "failed to register device token");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "notif_error",
+                "Unable to update notification settings right now. Please try again.",
+            )
+        })?;
     tracing::info!(
         user_id = claims.sub.0,
         platform = %platform,
@@ -7468,7 +7875,14 @@ async fn unregister_push_token_handler(
             .store()
             .delete_user_device_token(claims.sub.0, token)
             .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "notif_error", e))?;
+            .map_err(|e| {
+                tracing::error!(error = %e, user_id = claims.sub.0, "failed to delete device token");
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "notif_error",
+                    "Unable to update notification settings right now. Please try again.",
+                )
+            })?;
     }
     Ok(Json(serde_json::json!({ "unregistered": true })))
 }
@@ -7567,5 +7981,291 @@ mod tests {
             body.contains("poker_pg_pool_max_connections 32"),
             "missing poker_pg_pool_max_connections 32 in:\n{body}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_seat_http_lifecycle_is_private_ephemeral_and_natural() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use poker_auth::{
+            AuthServiceConfig, InMemoryAuthService, MockOidcVerifier, MockSmsProvider, OidcClaims,
+            OidcProvider,
+        };
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let (mut services, _, _, _, _, _, _) = crate::server::ServerServices::in_memory();
+        let sms = Arc::new(MockSmsProvider::default());
+        let oidc = Arc::new(MockOidcVerifier::default());
+        oidc.register_token(
+            "tok_owner",
+            OidcClaims {
+                provider: OidcProvider::Google,
+                subject: "sub_owner".to_owned(),
+                email: Some("owner@example.com".to_owned()),
+                email_verified: true,
+                is_private_relay: false,
+                display_name: Some("Shekhar".to_owned()),
+            },
+        );
+        oidc.register_token(
+            "tok_other",
+            OidcClaims {
+                provider: OidcProvider::Google,
+                subject: "sub_other".to_owned(),
+                email: Some("other@example.com".to_owned()),
+                email_verified: true,
+                is_private_relay: false,
+                display_name: Some("Stranger".to_owned()),
+            },
+        );
+        let auth = Arc::new(InMemoryAuthService::new(
+            sms,
+            oidc,
+            AuthServiceConfig::default(),
+        ));
+        let owner = auth
+            .sign_in_with_oidc(OidcProvider::Google, "tok_owner", None)
+            .await
+            .unwrap();
+        auth.confirm_age_18_plus(owner.account.user_id).unwrap();
+        let owner_jwt = owner.tokens.access_token;
+
+        let other = auth
+            .sign_in_with_oidc(OidcProvider::Google, "tok_other", None)
+            .await
+            .unwrap();
+        auth.confirm_age_18_plus(other.account.user_id).unwrap();
+        let other_jwt = other.tokens.access_token;
+
+        // Grant starter credits to owner only first; confirm 0-credit user is rejected cleanly.
+        let billing_for_test = Arc::clone(&services.billing);
+        let _ = billing_for_test
+            .grant_starter_credits(
+                poker_billing::UserId::from(owner.account.user_id.0.to_string()),
+                crate::now_secs(),
+            )
+            .await
+            .unwrap();
+
+        services.auth = auth;
+        let handle = crate::server::PokerServer::start("127.0.0.1:0", services).unwrap();
+        let cfg = crate::config::ServerConfig::local_dev("127.0.0.1:0");
+        let app = super::build_router(handle.clone(), cfg, super::ProductionExtras::default());
+
+        // 0-credit user cannot join Quick Seat.
+        let unfunded_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/tables/quick-seat")
+                    .header("authorization", format!("Bearer {other_jwt}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"variant":"NLH"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unfunded_resp.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // Launch a standalone private NLH table first — Quick Seat must NEVER match into it.
+        let _private_tid = handle
+            .launch_standalone_table_async(crate::server::LaunchStandaloneTableRequest {
+                host_id: poker_core::UserId(owner.account.user_id.0),
+                table_name: "Private Home Game".to_owned(),
+                tier: poker_billing::TableTier::Standard,
+                config: poker_core::TableConfig {
+                    variant: poker_core::Variant::Nlh,
+                    max_seats: 9,
+                    small_blind: 10,
+                    big_blind: 20,
+                    ante: 0,
+                    big_blind_ante: false,
+                    min_buyin: 400,
+                    max_buyin: 4_000,
+                    action_clock_ms: Some(20_000),
+                    timebank_initial_ms: 15_000,
+                    timebank_max_chips: 3,
+                    timebank_replenish_hands: 10,
+                    disconnect_grace_ms: 10_000,
+                    allow_utg_straddle: false,
+                    allow_mississippi_straddle: false,
+                    allow_run_it_twice: true,
+                    bomb_pot_rule: None,
+                    allow_rabbit_hunt: true,
+                    require_buyin_approval: false,
+                },
+                region: None,
+            })
+            .await
+            .unwrap()
+            .0;
+
+        // Owner launches Quick Seat (even passing max_seats=6 is normalized to 9-Max).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/tables/quick-seat")
+                    .header("authorization", format!("Bearer {owner_jwt}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"variant":"NLH","max_seats":6}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let created_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let tid = created_json["table_id"].as_u64().unwrap();
+        let table_name = created_json["table_name"].as_str().unwrap();
+        let lower_name = table_name.to_ascii_lowercase();
+        assert_ne!(tid, _private_tid.0, "Quick Seat must never match private tables");
+        assert_eq!(table_name, "NLH 10/20");
+        assert!(!lower_name.contains("ai"));
+        assert!(!lower_name.contains("bot"));
+        assert!(!lower_name.contains("practice"));
+        assert_eq!(created_json["is_quick_seat"], true);
+        assert_eq!(created_json["max_seats"], 9);
+        assert_eq!(created_json["matched_existing"], false);
+        assert_eq!(handle.quick_seat_table_count(), 1);
+        assert_eq!(handle.active_table_count(), 1);
+
+        // Owner sees a non-full 9-Max table (hero + 4..=7 opponents = 5..=8 seated) with straddles enabled.
+        let view_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/tables/{tid}"))
+                    .header("authorization", format!("Bearer {owner_jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(view_resp.status(), StatusCode::OK);
+        let view_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(view_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(view_json["is_quick_seat"], true);
+        assert_eq!(view_json["max_seats"], 9);
+        let seated_initial = view_json["seated_players"].as_u64().unwrap();
+        assert!(
+            (5..=8).contains(&seated_initial),
+            "expected non-full 9-Max start (5..=8 players), got {seated_initial}"
+        );
+
+        // Fund second real player and match them into the SAME shared 9-Max Quick Seat table.
+        let _ = billing_for_test
+            .grant_starter_credits(
+                poker_billing::UserId::from(other.account.user_id.0.to_string()),
+                crate::now_secs(),
+            )
+            .await
+            .unwrap();
+        let join2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/tables/quick-seat")
+                    .header("authorization", format!("Bearer {other_jwt}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"variant":"NLH"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(join2_resp.status(), StatusCode::OK);
+        let join2_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(join2_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(join2_json["table_id"], tid);
+        assert_eq!(join2_json["matched_existing"], true);
+        assert_eq!(handle.quick_seat_table_count(), 1);
+
+        // Both real players see the shared Quick Seat table in /v1/tables/active.
+        for jwt in [&owner_jwt, &other_jwt] {
+            let list_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/tables/active")
+                        .header("authorization", format!("Bearer {jwt}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(list_resp.status(), StatusCode::OK);
+            let list_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let tables = list_json["tables"].as_array().unwrap();
+            let qs_row = tables.iter().find(|t| t["table_id"] == tid).unwrap();
+            assert_eq!(qs_row["is_quick_seat"], true);
+            assert_eq!(qs_row["can_terminate"], true);
+        }
+
+        // First human leaving keeps the table alive for the second real player.
+        let del1_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/tables/{tid}"))
+                    .header("authorization", format!("Bearer {owner_jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del1_resp.status(), StatusCode::OK);
+        let del1_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(del1_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del1_json["left"], true);
+        assert_eq!(del1_json["terminated"], false);
+        assert_eq!(handle.quick_seat_table_count(), 1);
+
+        // Last human leaving terminates and cleans up the Quick Seat table.
+        let del2_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/tables/{tid}"))
+                    .header("authorization", format!("Bearer {other_jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del2_resp.status(), StatusCode::OK);
+        let del2_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(del2_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del2_json["terminated"], true);
+        assert_eq!(handle.quick_seat_table_count(), 0);
     }
 }

@@ -266,6 +266,36 @@ async fn build_production_services(
                 }
             }
         });
+        let qs_ttl_repo = Arc::clone(&pg_tables);
+        let qs_ttl_ms: u64 = std::env::var("QUICK_SEAT_DB_TTL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|s| s.max(60))
+            .unwrap_or(21_600)
+            .saturating_mul(1_000);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(900));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let cur = now_ms();
+                let term_cutoff = cur.saturating_sub(qs_ttl_ms);
+                let active_orphan_cutoff = cur.saturating_sub(qs_ttl_ms.max(86_400_000));
+                match qs_ttl_repo
+                    .purge_expired_quick_seat_data(term_cutoff, active_orphan_cutoff)
+                    .await
+                {
+                    Ok(deleted) if deleted > 0 => {
+                        tracing::info!(deleted, "purged expired quick seat tables from database");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "quick seat TTL purge failed");
+                    }
+                }
+            }
+        });
         let pg_notifications = Arc::new(PgNotificationRepo::new(pool.clone()));
         let push_dispatcher = Arc::new(ApnsFcmPushDispatcher::new(PushConfig::from_env()));
         let notification_hub = Arc::new(NotificationHub::new(

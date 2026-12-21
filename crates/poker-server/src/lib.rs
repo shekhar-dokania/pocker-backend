@@ -11,6 +11,7 @@ pub mod executor;
 pub mod fairness;
 pub mod http_api;
 pub mod notifications;
+pub mod quick_seat_bots;
 pub mod routing;
 pub mod server;
 pub mod telemetry;
@@ -36,8 +37,8 @@ pub use routing::{
     REGION_US_EAST,
 };
 pub use server::{
-    LaunchClubTableRequest, LaunchStandaloneTableRequest, PokerServer, ProductionServerRunner,
-    ServerError, ServerHandle, ServerServices,
+    LaunchClubTableRequest, LaunchQuickSeatRequest, LaunchStandaloneTableRequest, PokerServer,
+    ProductionServerRunner, ServerError, ServerHandle, ServerServices,
 };
 pub use telemetry::{init_prometheus, init_tracing, render_metrics};
 pub use tls::{load_tls_acceptor, load_tls_acceptor_from_pem_bytes, TlsError};

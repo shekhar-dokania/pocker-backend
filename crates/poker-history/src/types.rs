@@ -117,6 +117,8 @@ pub struct RedactedParticipant {
 pub struct RedactedHandReplay {
     /// Hand identifier.
     pub hand_id: HandId,
+    /// Per-table sequential hand number (`1, 2, 3...`).
+    pub hand_number: u64,
     /// Completion timestamp in milliseconds.
     pub timestamp_ms: u64,
     /// Table identifier.
@@ -169,6 +171,18 @@ pub struct RedactedHandReplay {
     pub fairness_salt: Option<String>,
     /// Multi-party commit-reveal seed proof (revealed after hand completion).
     pub seed_proof: Option<HandSeedProof>,
+}
+
+impl RedactedHandReplay {
+    /// Returns the per-table sequential hand number (`1, 2, 3...`), falling back to `hand_id`.
+    #[must_use]
+    pub const fn display_hand_number(&self) -> u64 {
+        if self.hand_number > 0 {
+            self.hand_number
+        } else {
+            self.hand_id.0
+        }
+    }
 }
 
 /// Compact summary row for session drawers and filtered hand lists.
