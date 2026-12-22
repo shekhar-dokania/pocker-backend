@@ -13,6 +13,7 @@ pub mod http_api;
 pub mod notifications;
 pub mod quick_seat_bots;
 pub mod quick_seat_llm;
+pub mod remote_config;
 pub mod routing;
 pub mod server;
 pub mod telemetry;

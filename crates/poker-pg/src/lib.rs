@@ -17,6 +17,7 @@ pub mod history_repo;
 pub mod ledger_repo;
 pub mod notification_repo;
 pub mod pool;
+pub mod remote_config_repo;
 pub mod table_repo;
 pub mod wal_repo;
 
@@ -36,6 +37,7 @@ pub use notification_repo::{
     PgNotificationRepo,
 };
 pub use pool::{connect_and_migrate, run_migrations, PgPoolConfig};
+pub use remote_config_repo::PgRemoteConfigRepo;
 pub use table_repo::{
     ClubTableStatsRow, PersistedTableRecord, PgTableRepo, TableLedgerSessionRecord,
 };

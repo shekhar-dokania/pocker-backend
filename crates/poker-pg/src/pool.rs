@@ -212,6 +212,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "quick_seat_shared_tables",
                     include_str!("../../../migrations/0024_quick_seat_shared_tables.sql"),
                 ),
+                (
+                    25,
+                    "remote_config",
+                    include_str!("../../../migrations/0025_remote_config.sql"),
+                ),
             ];
             Ok(files
                 .iter()

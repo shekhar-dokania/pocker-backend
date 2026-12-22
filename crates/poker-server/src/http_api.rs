@@ -85,6 +85,8 @@ pub struct ProductionExtras {
     pub pg_tables: Option<Arc<PgTableRepo>>,
     /// PostgreSQL ledger repository for club settlement cycle management.
     pub pg_ledger: Option<Arc<PgLedgerRepo>>,
+    /// PostgreSQL remote configuration repository for dynamic `patch_json` overrides.
+    pub pg_remote_config: Option<Arc<poker_pg::PgRemoteConfigRepo>>,
     /// External readiness probe (e.g. `SELECT 1` on PostgreSQL / NATS / Redis).
     pub readiness_probe: Option<ReadinessProbe>,
     /// In-memory PostgreSQL connection pool stats probe polled on `GET /metrics`.
@@ -114,6 +116,7 @@ struct ApiState {
     receipt_verifier: Arc<ProductionReceiptVerifier>,
     social_verifier: Arc<dyn SocialAuthVerifierPort>,
     notification_hub: Arc<NotificationHub>,
+    remote_config: Arc<crate::remote_config::RemoteConfigService>,
     rate_limiter: Arc<IpRateLimiter>,
     redeem_limiter: Arc<RedeemRateLimiter>,
 }
@@ -689,6 +692,9 @@ pub fn build_router(
     let notification_hub = extras
         .notification_hub
         .unwrap_or_else(|| Arc::new(NotificationHub::in_memory()));
+    let remote_config = Arc::new(crate::remote_config::RemoteConfigService::new(
+        extras.pg_remote_config,
+    ));
     let cors = build_cors_layer(&config.cors_allowed_origins);
 
     let state = ApiState {
@@ -705,12 +711,15 @@ pub fn build_router(
         receipt_verifier,
         social_verifier,
         notification_hub,
+        remote_config,
         rate_limiter,
         redeem_limiter,
     };
 
     Router::new()
         .route("/", get(public_home_page_handler))
+        .route("/v1/config", get(get_remote_config_handler))
+        .route("/v1/admin/config", put(put_admin_remote_config_handler))
         .route("/styles.css", get(public_styles_handler))
         .route("/assets/icon.png", get(public_icon_handler))
         .route(
@@ -937,11 +946,21 @@ pub fn build_router(
 
 fn build_cors_layer(origins: &[String]) -> CorsLayer {
     let base = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
+            header::IF_NONE_MATCH,
             HeaderName::from_static("x-admin-secret"),
+            HeaderName::from_static("x-platform"),
+            HeaderName::from_static("x-app-version"),
+            HeaderName::from_static("x-app-build"),
         ]);
 
     if origins.is_empty() || origins.iter().any(|o| o == "*") {
@@ -9125,4 +9144,217 @@ mod tests {
         assert_eq!(full.code, "billing_error");
         assert!(full.message.contains("temporarily full"));
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_config_etag_304_and_admin_patch_enforces_security_boundaries() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (services, _, _, _, _, _, _) = crate::server::ServerServices::in_memory();
+        let handle = crate::server::PokerServer::start("127.0.0.1:0", services).unwrap();
+        let mut cfg = crate::config::ServerConfig::local_dev("127.0.0.1:0");
+        cfg.allow_dev_login = false;
+        cfg.allow_beta_purchase = false;
+        cfg.promo_admin_secret = Some("top-secret-admin".to_owned());
+        let app = super::build_router(handle, cfg, super::ProductionExtras::default());
+
+        // 1. Public GET /v1/config returns 200 with ETag & Cache-Control
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/config")
+                    .header("x-platform", "ios")
+                    .header("x-app-version", "1.0")
+                    .header("x-app-build", "46")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .expect("ETag header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(resp.headers().get(header::CACHE_CONTROL).is_some());
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["urls"]["terms_url"], "https://acekicker.app/terms");
+        assert_eq!(json["billing"]["beta_purchase_enabled"], false);
+        assert_eq!(json["auth"]["dev_login_enabled"], false);
+
+        // 2. If-None-Match returns 304 Not Modified
+        let resp_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/config")
+                    .header(header::IF_NONE_MATCH, etag.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 3. PUT /v1/admin/config without secret returns 403
+        let patch_body = serde_json::json!({
+            "patch": {
+                "urls": { "terms_url": "https://legal.acekicker.app/terms" },
+                "auth": { "dev_login_enabled": true },
+                "billing": { "beta_purchase_enabled": true }
+            },
+            "updated_by": "test"
+        });
+        let resp_403 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/admin/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(patch_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
+
+        // 4. PUT /v1/admin/config with valid secret applies patch, rotates ETag, keeps security flags locked
+        let resp_200 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/admin/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-admin-secret", "top-secret-admin")
+                    .body(Body::from(patch_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        let new_etag = resp_200
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(new_etag, etag);
+        let updated_body = to_bytes(resp_200.into_body(), 1024 * 1024).await.unwrap();
+        let updated_json: serde_json::Value = serde_json::from_slice(&updated_body).unwrap();
+        assert_eq!(
+            updated_json["urls"]["terms_url"],
+            "https://legal.acekicker.app/terms"
+        );
+        assert_eq!(updated_json["billing"]["beta_purchase_enabled"], false);
+        assert_eq!(updated_json["auth"]["dev_login_enabled"], false);
+    }
+}
+
+async fn get_remote_config_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Response {
+    let cached = state.remote_config.get_cached(&state.config).await;
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let cache_control = HeaderValue::from_static("public, max-age=60, stale-while-revalidate=300");
+    let etag_val = HeaderValue::from_str(&cached.etag)
+        .unwrap_or_else(|_| HeaderValue::from_static("\"v1\""));
+
+    if if_none_match == Some(cached.etag.as_str()) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag_val),
+                (header::CACHE_CONTROL, cache_control),
+            ],
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (header::ETAG, etag_val),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        cached.json_bytes,
+    )
+        .into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AdminRemoteConfigUpdatePayload {
+    #[serde(default)]
+    patch: Option<serde_json::Value>,
+    #[serde(default)]
+    updated_by: Option<String>,
+}
+
+async fn put_admin_remote_config_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(raw_body): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    let header_secret = headers
+        .get("x-admin-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let authorized = match &state.config.promo_admin_secret {
+        Some(expected) => header_secret
+            .is_some_and(|provided| constant_time_eq(expected.as_bytes(), provided.as_bytes())),
+        None => state.config.allow_dev_login,
+    };
+    if !authorized {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "remote config update is forbidden",
+        ));
+    }
+
+    let (patch, updated_by) = if raw_body.get("patch").is_some() {
+        let parsed: AdminRemoteConfigUpdatePayload = serde_json::from_value(raw_body)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_input", e.to_string()))?;
+        (
+            parsed.patch.unwrap_or_else(|| serde_json::json!({})),
+            parsed.updated_by,
+        )
+    } else {
+        (raw_body, None)
+    };
+
+    let updated = state
+        .remote_config
+        .update_patch(&state.config, patch, updated_by.as_deref())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_input", e))?;
+
+    let etag_val = HeaderValue::from_str(&updated.etag)
+        .unwrap_or_else(|_| HeaderValue::from_static("\"v1\""));
+    let cache_control = HeaderValue::from_static("no-store");
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (header::ETAG, etag_val),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        updated.json_bytes,
+    )
+        .into_response())
 }

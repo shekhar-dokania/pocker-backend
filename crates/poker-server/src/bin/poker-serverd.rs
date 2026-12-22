@@ -19,7 +19,7 @@ use poker_infra::{
 use poker_ledger::InMemoryClubLedger;
 use poker_pg::{
     connect_and_migrate, PgAuthRepo, PgBillingRepo, PgClubRepo, PgHistoryRepo, PgLedgerRepo,
-    PgNotificationRepo, PgPoolConfig, PgTableRepo, PgWalStore,
+    PgNotificationRepo, PgPoolConfig, PgRemoteConfigRepo, PgTableRepo, PgWalStore,
 };
 use poker_server::{
     init_prometheus, init_tracing, now_ms, InMemoryNotificationStore, NotificationHub,
@@ -386,12 +386,14 @@ async fn build_production_services(
             )
         });
 
+        let pg_remote_config = Arc::new(PgRemoteConfigRepo::new(pool.clone()));
         let extras = ProductionExtras {
             prometheus: None,
             pg_auth: Some(pg_auth),
             pg_club: Some(pg_club),
             pg_tables: Some(pg_tables),
             pg_ledger: Some(pg_ledger),
+            pg_remote_config: Some(pg_remote_config),
             readiness_probe: Some(readiness),
             pg_pool_stats: Some(pg_pool_stats),
             redis_leases,

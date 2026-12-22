@@ -1,0 +1,414 @@
+//! Backend-controlled remote configuration builder, JSON merge-patch, and TTL cache.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use poker_auth::crypto::hex_encode;
+use poker_auth::sha256;
+use poker_billing::{
+    CatalogPack, BILLING_TICK_DURATION_SECS, STANDARD_HOURLY_CENTI_CREDITS,
+    STANDARD_TICK_CENTI_CREDITS, STARTER_GRANT_CENTI_CREDITS,
+};
+use poker_clubs::ClubGuardrails;
+use poker_pg::PgRemoteConfigRepo;
+use serde_json::{json, Value};
+use tokio::sync::RwLock;
+
+use crate::config::ServerConfig;
+use crate::executor::now_secs;
+
+/// Default key in `remote_config` table.
+pub const REMOTE_CONFIG_KEY: &str = "global";
+
+/// Default cache TTL for materialized remote config JSON.
+pub const REMOTE_CONFIG_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Materialized remote configuration response snapshot.
+#[derive(Debug, Clone)]
+pub struct CachedRemoteConfig {
+    /// Serialized UTF-8 JSON bytes ready for HTTP response.
+    pub json_bytes: Bytes,
+    /// Quoted HTTP `ETag` (`"..."`) derived from SHA-256 of `json_bytes`.
+    pub etag: String,
+    /// Monotonic configuration version (`1` for baseline, incremented per DB/in-memory patch).
+    pub version: i64,
+    /// Instant after which the snapshot should be rebuilt.
+    pub expires_at: Instant,
+}
+
+/// Service that materializes, caches, and updates remote configuration.
+pub struct RemoteConfigService {
+    pg_repo: Option<Arc<PgRemoteConfigRepo>>,
+    in_memory_patch: RwLock<(i64, Value)>,
+    cache: RwLock<Option<CachedRemoteConfig>>,
+    cache_ttl: Duration,
+}
+
+impl RemoteConfigService {
+    /// Creates a new [`RemoteConfigService`] backed optionally by PostgreSQL.
+    pub fn new(pg_repo: Option<Arc<PgRemoteConfigRepo>>) -> Self {
+        Self {
+            pg_repo,
+            in_memory_patch: RwLock::new((1, Value::Object(serde_json::Map::new()))),
+            cache: RwLock::new(None),
+            cache_ttl: REMOTE_CONFIG_CACHE_TTL,
+        }
+    }
+
+    /// Returns the cached remote config snapshot, rebuilding it if missing or expired.
+    pub async fn get_cached(&self, config: &ServerConfig) -> CachedRemoteConfig {
+        {
+            let guard = self.cache.read().await;
+            if let Some(cached) = guard.as_ref() {
+                if Instant::now() < cached.expires_at {
+                    return cached.clone();
+                }
+            }
+        }
+
+        let built = self.rebuild(config).await;
+        let mut guard = self.cache.write().await;
+        *guard = Some(built.clone());
+        built
+    }
+
+    /// Persists a new JSON merge-patch object and immediately refreshes the cache.
+    pub async fn update_patch(
+        &self,
+        config: &ServerConfig,
+        patch: Value,
+        updated_by: Option<&str>,
+    ) -> Result<CachedRemoteConfig, String> {
+        if !patch.is_object() {
+            return Err("patch must be a JSON object".to_owned());
+        }
+
+        let ts = now_secs() as i64;
+        let new_version = if let Some(repo) = &self.pg_repo {
+            repo.upsert_patch(REMOTE_CONFIG_KEY, patch.clone(), updated_by, ts)
+                .await
+                .map_err(|e| format!("failed to persist remote config patch: {e}"))?
+        } else {
+            let mut guard = self.in_memory_patch.write().await;
+            guard.0 += 1;
+            guard.1 = patch.clone();
+            guard.0
+        };
+
+        let built = Self::materialize(config, new_version, &patch, self.cache_ttl);
+        let mut guard = self.cache.write().await;
+        *guard = Some(built.clone());
+        Ok(built)
+    }
+
+    async fn rebuild(&self, config: &ServerConfig) -> CachedRemoteConfig {
+        let (version, db_patch) = if let Some(repo) = &self.pg_repo {
+            match repo.get_patch(REMOTE_CONFIG_KEY).await {
+                Ok(Some((v, p))) => (v.max(1), p),
+                Ok(None) => (1, Value::Object(serde_json::Map::new())),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to load remote_config patch; falling back to defaults");
+                    // Preserve last-known-good snapshot if one exists.
+                    if let Some(prev) = self.cache.read().await.clone() {
+                        let mut extended = prev;
+                        extended.expires_at = Instant::now() + Duration::from_secs(5);
+                        return extended;
+                    }
+                    (1, Value::Object(serde_json::Map::new()))
+                }
+            }
+        } else {
+            self.in_memory_patch.read().await.clone()
+        };
+
+        Self::materialize(config, version, &db_patch, self.cache_ttl)
+    }
+
+    fn materialize(
+        config: &ServerConfig,
+        version: i64,
+        db_patch: &Value,
+        ttl: Duration,
+    ) -> CachedRemoteConfig {
+        let mut doc = build_base_remote_config_json(config, version, now_secs());
+
+        if let Some(env_patch) = load_env_override_patch() {
+            merge_json_patch(&mut doc, &env_patch);
+        }
+        if db_patch.is_object() {
+            merge_json_patch(&mut doc, db_patch);
+        }
+
+        // Security invariant: never allow env/DB patches to bypass ServerConfig gates.
+        enforce_security_boundaries(&mut doc, config);
+
+        let serialized = serde_json::to_vec(&doc).unwrap_or_else(|_| b"{}".to_vec());
+        let digest = sha256(&serialized);
+        let etag = format!("\"{}\"", &hex_encode(&digest)[..16]);
+
+        CachedRemoteConfig {
+            json_bytes: Bytes::from(serialized),
+            etag,
+            version,
+            expires_at: Instant::now() + ttl,
+        }
+    }
+}
+
+/// Recursively applies an RFC 7396 JSON merge patch onto `target`.
+pub fn merge_json_patch(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target_map), Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(k);
+                } else {
+                    match target_map.get_mut(k) {
+                        Some(existing) if existing.is_object() && v.is_object() => {
+                            merge_json_patch(existing, v);
+                        }
+                        _ => {
+                            target_map.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        (target_slot, patch_val) => {
+            *target_slot = patch_val.clone();
+        }
+    }
+}
+
+/// Enforces hard server-side security boundaries that cannot be weakened via config patches.
+pub fn enforce_security_boundaries(doc: &mut Value, config: &ServerConfig) {
+    if let Some(auth) = doc.get_mut("auth").and_then(Value::as_object_mut) {
+        auth.insert(
+            "dev_login_enabled".to_owned(),
+            Value::Bool(config.allow_dev_login),
+        );
+    }
+    if let Some(billing) = doc.get_mut("billing").and_then(Value::as_object_mut) {
+        billing.insert(
+            "beta_purchase_enabled".to_owned(),
+            Value::Bool(config.allow_beta_purchase),
+        );
+    }
+}
+
+fn load_env_override_patch() -> Option<Value> {
+    if let Ok(raw) = std::env::var("POKER_REMOTE_CONFIG_JSON") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.is_object() => return Some(v),
+                Ok(_) => tracing::warn!("POKER_REMOTE_CONFIG_JSON must be a JSON object"),
+                Err(e) => tracing::warn!(error = %e, "invalid POKER_REMOTE_CONFIG_JSON"),
+            }
+        }
+    }
+    if let Ok(path) = std::env::var("POKER_REMOTE_CONFIG_PATH") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            match std::fs::read_to_string(trimmed) {
+                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) if v.is_object() => return Some(v),
+                    Ok(_) => tracing::warn!("POKER_REMOTE_CONFIG_PATH JSON must be an object"),
+                    Err(e) => tracing::warn!(error = %e, path = trimmed, "invalid remote config JSON file"),
+                },
+                Err(e) => tracing::warn!(error = %e, path = trimmed, "failed to read POKER_REMOTE_CONFIG_PATH"),
+            }
+        }
+    }
+    None
+}
+
+fn support_email_from_env() -> String {
+    std::env::var("POKER_SUPPORT_EMAIL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "support@acekicker.app".to_owned())
+}
+
+fn share_web_base_url(config: &ServerConfig) -> String {
+    let base = config
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://acekicker.app");
+    base.trim_end_matches('/')
+        .replace("://staging-api.acekicker.app", "://staging.acekicker.app")
+        .replace("://api.acekicker.app", "://acekicker.app")
+}
+
+/// Builds the baseline `schema_version: 1` remote configuration JSON document.
+pub fn build_base_remote_config_json(
+    config: &ServerConfig,
+    config_version: i64,
+    generated_at_secs: u64,
+) -> Value {
+    let support_email = support_email_from_env();
+    let web_base = share_web_base_url(config);
+    let guardrails = ClubGuardrails::default();
+    let packs: Vec<Value> = CatalogPack::mvp_catalog()
+        .into_iter()
+        .map(|p| {
+            json!({
+                "sku": p.sku,
+                "title": p.title,
+                "subtitle": p.subtitle,
+                "centi_credits": p.centi_credits,
+                "credits": p.credits,
+                "estimated_hours": p.estimated_hours,
+                "display_price": p.display_price,
+                "currency": p.currency,
+                "badge": p.badge,
+            })
+        })
+        .collect();
+
+    let google_enabled = config.google_client_id.is_some() || !config.google_client_ids.is_empty();
+    let apple_enabled = config.apple_bundle_id.is_some() || !config.apple_client_ids.is_empty();
+    let facebook_enabled = config.facebook_app_id.is_some();
+
+    json!({
+        "schema_version": 1,
+        "config_version": config_version,
+        "generated_at_secs": generated_at_secs,
+        "ttl_secs": 60,
+        "maintenance": {
+            "enabled": false,
+            "title": "Scheduled Maintenance",
+            "message": "Ace Kicker is undergoing a brief upgrade. Please check back in a few minutes.",
+            "allow_active_tables": true
+        },
+        "platforms": {
+            "ios": {
+                "min_supported_build": 1,
+                "recommended_build": 46,
+                "min_supported_version": "1.0",
+                "latest_version": "1.0",
+                "force_update_title": "Update Required",
+                "force_update_message": "Please update Ace Kicker from the App Store to continue playing.",
+                "soft_update_message": "A newer version of Ace Kicker is available.",
+                "store_url": "https://apps.apple.com/app/id6846965652"
+            },
+            "android": {
+                "min_supported_build": 1,
+                "recommended_build": 38,
+                "min_supported_version": "1.0.37",
+                "latest_version": "1.0.37",
+                "force_update_title": "Update Required",
+                "force_update_message": "Please update Ace Kicker from Google Play to continue playing.",
+                "soft_update_message": "A newer version of Ace Kicker is available.",
+                "store_url": "https://play.google.com/store/apps/details?id=com.shekhardokania.clubpoker"
+            }
+        },
+        "urls": {
+            "terms_url": format!("{web_base}/terms"),
+            "privacy_url": format!("{web_base}/privacy"),
+            "data_deletion_url": format!("{web_base}/data-deletion"),
+            "support_url": format!("mailto:{support_email}"),
+            "support_email": support_email,
+            "share_web_base_url": web_base,
+            "connectivity_probe_url": "https://cp.cloudflare.com/generate_204"
+        },
+        "auth": {
+            "dev_login_enabled": config.allow_dev_login,
+            "age_gate_copy": "Ace Kicker hosts private play-chip poker games with zero real-world cash value. By continuing, you confirm you are at least 18 years old and agree to our Terms of Service and Privacy Policy, including zero tolerance for objectionable content or abusive behavior.",
+            "providers": {
+                "google": { "enabled": google_enabled },
+                "apple": { "enabled": apple_enabled },
+                "facebook": {
+                    "enabled": facebook_enabled,
+                    "oauth_dialog_url": "https://www.facebook.com/v21.0/dialog/oauth"
+                }
+            }
+        },
+        "billing": {
+            "iap_enabled": { "ios": true, "android": true },
+            "beta_purchase_enabled": config.allow_beta_purchase,
+            "promo_redemption_enabled": { "ios": false, "android": false },
+            "promo_hints": [],
+            "promo_placeholder": "Enter promo code",
+            "promo_banner_copy": "Have a promo or voucher code? Redeem it below to add Hosting Credits.",
+            "iap_unavailable_copy": {
+                "ios": "App Store in-app purchases are temporarily unavailable. Please check your connection and pull to refresh.",
+                "android": "Google Play Billing is temporarily unavailable on this device. Please ensure you are signed in to Google Play and try refreshing."
+            },
+            "iap_unavailable_button_label": "Unavailable",
+            "hosting_credits_disclosure": "Hosting Credits pay for private table hosting time only; no cash value, cannot be exchanged for chips or cash",
+            "rates": {
+                "hourly_rate_centi_credits": STANDARD_HOURLY_CENTI_CREDITS,
+                "tick_cost_centi_credits": STANDARD_TICK_CENTI_CREDITS,
+                "tick_duration_secs": BILLING_TICK_DURATION_SECS,
+                "starter_grant_centi_credits": STARTER_GRANT_CENTI_CREDITS,
+                "preflight_min_centi_credits": STANDARD_HOURLY_CENTI_CREDITS
+            },
+            "packs": packs,
+            "history_page_size": 30
+        },
+        "quick_seat": {
+            "enabled": true,
+            "variants": ["NLH", "PLO4", "ROE"],
+            "default_variant": "NLH",
+            "allowed_seat_counts": [9],
+            "default_max_seats": 9,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 4000,
+            "default_buyin": 2000,
+            "reload_amount": 2000,
+            "subtitle_copy": "Jump straight into a 10/20 table — no invite needed",
+            "lookup_min_ms": 4000,
+            "lookup_max_ms": 6800
+        },
+        "tables": {
+            "limits": {
+                "min_seats": 2,
+                "max_seats": 9,
+                "min_buyin_floor": guardrails.min_buyin_floor,
+                "max_buyin_ceiling": guardrails.max_buyin_ceiling,
+                "timebank_max_ms": 120_000,
+                "timebank_max_chips": 10,
+                "timebank_replenish_hands": 10,
+                "club_name_max_len": 64,
+                "table_name_max_len": 48,
+                "display_name_max_len": 32
+            },
+            "presets": {
+                "blinds": [[10, 20], [25, 50], [50, 100]],
+                "seat_counts": [2, 6, 9],
+                "action_clock_secs": [15, 20, 30, 0],
+                "timebank_secs": [0, 15, 30, 60],
+                "timebank_chips": [1, 2, 3, 5],
+                "disconnect_grace_secs": [30, 60]
+            }
+        },
+        "limits": {
+            "hand_history_page_size": 50,
+            "notifications_page_size": 40,
+            "club_tables_page_size": 150,
+            "chat_max_length": 120,
+            "grievance_categories": [
+                { "id": "Gameplay", "label": "Gameplay" },
+                { "id": "Billing", "label": "Billing" },
+                { "id": "Moderation", "label": "Moderation" },
+                { "id": "Account", "label": "Account" },
+                { "id": "Other", "label": "Other" }
+            ],
+            "grievance_subject_max_len": 120,
+            "grievance_description_max_len": 2000,
+            "ws": {
+                "heartbeat_interval_ms": 5000,
+                "stale_timeout_ms": 20000,
+                "foreground_stale_ms": 12000,
+                "reconnect_max_backoff_ms": 8000
+            }
+        }
+    })
+}
