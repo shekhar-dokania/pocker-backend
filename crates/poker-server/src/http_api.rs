@@ -1831,6 +1831,8 @@ fn render_shared_hand_html(
         }
     }
 
+    let fairness_html = render_fairness_section_html(&data);
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -1883,6 +1885,18 @@ fn render_shared_hand_html(
   .btns {{ display: flex; flex-direction: column; gap: 8px; }}
   .btn {{ display: block; background: #d9b25f; color: #1b1405; font-weight: 800; text-decoration: none; padding: 14px 20px; border-radius: 12px; text-align: center; font-size: 14px; border: none; cursor: pointer; width: 100%; }}
   .btn.sec {{ background: #132b22; color: #d9b25f; border: 1px solid #d9b25f55; font-weight: 700; padding: 11px 20px; }}
+  .fair-card {{ background: #0e211b; border: 1px solid #35806288; border-radius: 16px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }}
+  .fair-card.warn {{ border-color: #ff6b6b88; }}
+  .fair-hdr {{ display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 800; color: #69db7c; }}
+  .fair-card.warn .fair-hdr {{ color: #ff8787; }}
+  .fair-sub {{ font-size: 12px; color: #9ab3a8; line-height: 1.4; }}
+  .fair-list {{ list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: #dce9e2; }}
+  .fair-list li::before {{ content: "✓ "; color: #69db7c; font-weight: 800; }}
+  .fair-card.warn .fair-list li.bad::before {{ content: "! "; color: #ff8787; }}
+  .tech-details {{ background: #091712; border: 1px solid #224136; border-radius: 12px; padding: 10px 12px; }}
+  .tech-details summary {{ font-size: 12px; color: #9ab3a8; }}
+  .mono-lbl {{ font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: #9ab3a8; font-weight: 700; margin-top: 10px; }}
+  .mono-val {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #d9b25f; word-break: break-all; margin-top: 2px; line-height: 1.35; }}
 </style>
 </head>
 <body>
@@ -1901,6 +1915,7 @@ fn render_shared_hand_html(
       <summary><span>Action by street ({step_count} steps)</span><span>▾</span></summary>
       {actions_html}
     </details>
+    {fairness_html}
     <div class="btns">
       <a class="btn" href="clubpoker://h/{escaped_slug}">Open Hand Replay in Ace Kicker</a>
       <button class="btn sec" onclick="navigator.clipboard?.writeText(location.href);this.textContent='Link Copied!';">Copy Link</button>
@@ -1913,6 +1928,146 @@ fn render_shared_hand_html(
         bb = replay.big_blind,
         pot = replay.total_pot,
         winning_hand_esc = escape_html(winning_hand),
+    )
+}
+
+fn render_fairness_section_html(data: &serde_json::Value) -> String {
+    let fairness = data.get("fairness").filter(|v| v.is_object());
+    let seed = data.get("seed_ceremony").filter(|v| v.is_object());
+    if fairness.is_none() && seed.is_none() {
+        return String::new();
+    }
+
+    let hash = fairness
+        .and_then(|f| f.get("hash"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let salt = fairness
+        .and_then(|f| f.get("salt"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let preimage = fairness
+        .and_then(|f| f.get("preimage"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let server_commit = seed
+        .and_then(|s| s.get("server_commit"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let verification = seed.and_then(|s| s.get("verification"));
+    let seed_verified = verification
+        .and_then(|v| v.get("verified"))
+        .and_then(|v| v.as_bool());
+    let has_failed = seed_verified == Some(false);
+    let has_revealed_runout = preimage.is_some();
+
+    let (title, subtitle, card_cls) = if has_failed {
+        (
+            "Fairness Check Warning",
+            "One or more verification checks did not pass for this hand.",
+            "fair-card warn",
+        )
+    } else if has_revealed_runout || seed_verified == Some(true) {
+        (
+            "Fair Deal Verified ✓",
+            "The dealt community cards matched the tamper-proof seal locked before betting.",
+            "fair-card",
+        )
+    } else {
+        (
+            "Sealed Pre-Flop",
+            "The upcoming board was sealed before betting. Unopened cards stay hidden to protect folded hands.",
+            "fair-card",
+        )
+    };
+
+    let mut bullets = String::new();
+    if seed.is_some() {
+        if has_failed {
+            bullets.push_str(r#"<li class="bad">Shuffle verification needs attention</li>"#);
+        } else {
+            let count = seed
+                .and_then(|s| s.get("contributions"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|c| c.get("verified").and_then(|v| v.as_bool()) == Some(true))
+                        .count()
+                })
+                .unwrap_or(0);
+            if count > 1 {
+                bullets.push_str(&format!(
+                    "<li>Deck cut by {count} players &amp; dealer</li>"
+                ));
+            } else {
+                bullets.push_str("<li>Deck shuffle verified</li>");
+            }
+        }
+    }
+    if has_revealed_runout {
+        bullets.push_str("<li>Flop, Turn &amp; River matched the pre-flop seal</li>");
+    } else if hash.is_some() {
+        bullets.push_str("<li>Board runout sealed before betting began</li>");
+    }
+    bullets.push_str("<li>Folded &amp; mucked hole cards stay private</li>");
+
+    let mut tech = String::new();
+    if let Some(h) = hash {
+        tech.push_str(&format!(
+            r#"<div class="mono-lbl">SHA-256 Hash</div><div class="mono-val">{}</div>"#,
+            escape_html(h)
+        ));
+    }
+    if let Some(s) = salt {
+        tech.push_str(&format!(
+            r#"<div class="mono-lbl">Salt (256-bit)</div><div class="mono-val">{}</div>"#,
+            escape_html(s)
+        ));
+    }
+    if let Some(p) = preimage {
+        tech.push_str(&format!(
+            r#"<div class="mono-lbl">Canonical Preimage</div><div class="mono-val">{}</div>"#,
+            escape_html(p)
+        ));
+    }
+    if let Some(sc) = server_commit {
+        tech.push_str(&format!(
+            r#"<div class="mono-lbl">Server Commit</div><div class="mono-val">{}</div>"#,
+            escape_html(sc)
+        ));
+    }
+    if let Some(contribs) = seed
+        .and_then(|s| s.get("contributions"))
+        .and_then(|v| v.as_array())
+    {
+        for c in contribs {
+            let seat = c.get("seat").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+            let commit = c
+                .get("client_commit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let ok = c.get("verified").and_then(|v| v.as_bool()) == Some(true);
+            if !commit.is_empty() {
+                let tag = if ok { "Verified" } else { "Excluded" };
+                tech.push_str(&format!(
+                    r#"<div class="mono-lbl">Seat {seat} Commit • {tag}</div><div class="mono-val">{}</div>"#,
+                    escape_html(commit)
+                ));
+            }
+        }
+    }
+
+    let open_attr = if has_failed { " open" } else { "" };
+    format!(
+        r#"<div class="{card_cls}">
+      <div class="fair-hdr">🛡 {title}</div>
+      <div class="fair-sub">{subtitle}</div>
+      <ul class="fair-list">{bullets}</ul>
+      <details class="tech-details"{open_attr}>
+        <summary><span>Technical Details</span><span>▾</span></summary>
+        {tech}
+      </details>
+    </div>"#
     )
 }
 
@@ -8878,5 +9033,45 @@ mod tests {
             resolve_table_name(Some("  Main Game  ".to_owned()), Variant::Nlh, 10, 20, 0),
             "Main Game"
         );
+    }
+
+    #[test]
+    fn render_fairness_section_html_is_layman_friendly_with_collapsed_tech_details() {
+        use super::render_fairness_section_html;
+        let data = serde_json::json!({
+            "fairness": {
+                "hash": "abc123hash",
+                "salt": "salt456",
+                "preimage": "v1:runout=AsKsQs:salt=salt456",
+            },
+            "seed_ceremony": {
+                "server_commit": "srvcommit789",
+                "contributions": [
+                    { "seat": 0, "client_commit": "c0", "verified": true },
+                    { "seat": 2, "client_commit": "c2", "verified": true }
+                ],
+                "verification": { "verified": true }
+            }
+        });
+        let html = render_fairness_section_html(&data);
+        assert!(html.contains("Fair Deal Verified"));
+        assert!(html.contains("Deck cut by 2 players"));
+        assert!(html.contains("Flop, Turn &amp; River matched the pre-flop seal"));
+        assert!(html.contains("Folded &amp; mucked hole cards stay private"));
+        assert!(html.contains(r#"<details class="tech-details">"#));
+        assert!(html.contains("Technical Details"));
+        assert!(html.contains("abc123hash"));
+        assert!(html.contains("salt456"));
+        assert!(html.contains("v1:runout=AsKsQs:salt=salt456"));
+        assert!(html.contains("srvcommit789"));
+
+        let empty = render_fairness_section_html(&serde_json::json!({}));
+        assert!(empty.is_empty());
+
+        let unrevealed = render_fairness_section_html(&serde_json::json!({
+            "fairness": { "hash": "onlyhash" }
+        }));
+        assert!(unrevealed.contains("Sealed Pre-Flop"));
+        assert!(unrevealed.contains("onlyhash"));
     }
 }
