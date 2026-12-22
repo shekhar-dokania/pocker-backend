@@ -523,7 +523,38 @@ impl From<ServerError> for ApiError {
                 Self::new(StatusCode::FORBIDDEN, "age_verification_required", m)
             }
             ServerError::Club(m) => Self::new(StatusCode::FORBIDDEN, "club_error", m),
-            ServerError::Billing(m) => Self::new(StatusCode::PAYMENT_REQUIRED, "billing_error", m),
+            ServerError::Billing(m) => {
+                if m.contains("InsufficientCredits") {
+                    tracing::info!(detail = %m, "table launch rejected: insufficient hosting credits");
+                    Self::new(
+                        StatusCode::PAYMENT_REQUIRED,
+                        "insufficient_credits",
+                        "You don't have enough hosting credits. Top up your wallet to join or launch a table.",
+                    )
+                } else if m.contains("ManagerDailyCapExceeded") {
+                    Self::new(
+                        StatusCode::PAYMENT_REQUIRED,
+                        "manager_cap_exceeded",
+                        "Your daily club hosting spend limit has been reached.",
+                    )
+                } else if m.contains("ManagerPerTableCapExceeded") {
+                    Self::new(
+                        StatusCode::PAYMENT_REQUIRED,
+                        "manager_cap_exceeded",
+                        "This table exceeds your per-table hosting spend limit.",
+                    )
+                } else if m.contains("InternalError") {
+                    tracing::error!(detail = %m, "billing internal error during table launch");
+                    Self::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "billing_internal_error",
+                        "Something went wrong while checking your hosting credits. Please try again.",
+                    )
+                } else {
+                    tracing::warn!(detail = %m, "billing error during table launch");
+                    Self::new(StatusCode::PAYMENT_REQUIRED, "billing_error", m)
+                }
+            }
             ServerError::NotFound(m) => {
                 let clean = m.trim();
                 Self::new(
@@ -9073,5 +9104,25 @@ mod tests {
         }));
         assert!(unrevealed.contains("Sealed Pre-Flop"));
         assert!(unrevealed.contains("onlyhash"));
+    }
+
+    #[test]
+    fn billing_error_maps_to_friendly_insufficient_credits() {
+        use super::{ApiError, ServerError};
+        use axum::http::StatusCode;
+        let err = ApiError::from(ServerError::Billing(
+            "InsufficientCredits { required: 100, available: 0 }".to_owned(),
+        ));
+        assert_eq!(err.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(err.code, "insufficient_credits");
+        assert!(err.message.contains("hosting credits"));
+        assert!(!err.message.contains("InsufficientCredits"));
+
+        let full = ApiError::from(ServerError::Billing(
+            "Quick Seat tables are temporarily full. Please try again shortly.".to_owned(),
+        ));
+        assert_eq!(full.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(full.code, "billing_error");
+        assert!(full.message.contains("temporarily full"));
     }
 }
