@@ -132,6 +132,8 @@ pub struct TableLedgerSnapshot {
     pub terminating: bool,
     /// All closed sessions and currently seated live entries.
     pub entries: Vec<TableLedgerSessionEntry>,
+    /// Cumulative virtual play chips collected into the Club Pool for this table.
+    pub club_pool_collected: u64,
 }
 
 /// Outcome of an admin/manager/host table termination request.
@@ -155,12 +157,13 @@ pub type TableSessionClosedHook = Arc<
 >;
 
 /// Async callback invoked when a table finishes terminating (immediately or after the final hand).
-/// Arguments: `(table_id, newly_flushed_seated_sessions, all_table_sessions, terminated_at_ms)`.
+/// Arguments: `(table_id, newly_flushed_seated_sessions, all_table_sessions, terminated_at_ms, club_pool_collected)`.
 pub type TableFinalizedHook = Arc<
     dyn Fn(
             TableId,
             Vec<TableLedgerSessionEntry>,
             Vec<TableLedgerSessionEntry>,
+            u64,
             u64,
         ) -> Pin<Box<dyn Future<Output = ()> + Send>>
         + Send
@@ -2238,6 +2241,7 @@ impl TableActor {
         TableLedgerSnapshot {
             terminating: self.pending_terminate,
             entries,
+            club_pool_collected: self.wal.state().club_pool_collected,
         }
     }
 
@@ -2337,8 +2341,16 @@ impl TableActor {
         }
 
         let all_sessions = self.closed_table_sessions.clone();
+        let club_pool_collected = self.wal.state().club_pool_collected;
         if let Some(hook) = self.on_terminated_hook.take() {
-            hook(self.metadata.table_id, flushed, all_sessions, t_ms).await;
+            hook(
+                self.metadata.table_id,
+                flushed,
+                all_sessions,
+                t_ms,
+                club_pool_collected,
+            )
+            .await;
         }
 
         let close_notice = ServerEnvelope::new(
@@ -7281,6 +7293,9 @@ mod tests {
             bomb_pot_rule: None,
             allow_rabbit_hunt: true,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         };
         let mut session = WalTableSession::create(
             SharedWalStore(wal_store.clone()),

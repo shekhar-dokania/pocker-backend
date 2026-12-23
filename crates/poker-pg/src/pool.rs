@@ -217,6 +217,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "remote_config",
                     include_str!("../../../migrations/0025_remote_config.sql"),
                 ),
+                (
+                    26,
+                    "club_pool",
+                    include_str!("../../../migrations/0026_club_pool.sql"),
+                ),
             ];
             Ok(files
                 .iter()

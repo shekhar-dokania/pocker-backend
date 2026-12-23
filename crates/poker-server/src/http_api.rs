@@ -4129,6 +4129,30 @@ async fn join_club_handler(
     ))
 }
 
+async fn is_club_owner_or_manager(
+    state: &ApiState,
+    club_id: u64,
+    user_id: AuthUserId,
+) -> bool {
+    if let Some(pg_club) = &state.pg_club {
+        pg_club
+            .is_club_owner_or_manager(AuthClubId(club_id), user_id)
+            .await
+    } else {
+        state
+            .handle
+            .services()
+            .clubs
+            .authorize_floor_action(
+                AuthClubId(club_id),
+                user_id,
+                FloorPermission::ViewFullLedger,
+            )
+            .await
+            .is_ok()
+    }
+}
+
 async fn authorize_view_club_ledger(
     state: &ApiState,
     club_id: u64,
@@ -4204,6 +4228,9 @@ async fn get_club_settings_handler(
         "allow_run_it_twice": settings.allow_run_it_twice,
         "allow_rabbit_hunt": settings.allow_rabbit_hunt,
         "allow_bomb_pots": settings.allow_bomb_pots,
+        "default_club_pool_bps": settings.default_club_pool_bps,
+        "default_club_pool_cap_chips": settings.default_club_pool_cap_chips,
+        "default_club_pool_no_flop_no_drop": settings.default_club_pool_no_flop_no_drop,
     })))
 }
 
@@ -4218,6 +4245,9 @@ struct UpdateClubSettingsPayload {
     allow_run_it_twice: Option<bool>,
     allow_rabbit_hunt: Option<bool>,
     allow_bomb_pots: Option<bool>,
+    default_club_pool_bps: Option<u16>,
+    default_club_pool_cap_chips: Option<u64>,
+    default_club_pool_no_flop_no_drop: Option<bool>,
 }
 
 async fn update_club_settings_handler(
@@ -4248,6 +4278,9 @@ async fn update_club_settings_handler(
                 allow_run_it_twice: body.allow_run_it_twice,
                 allow_rabbit_hunt: body.allow_rabbit_hunt,
                 allow_bomb_pots: body.allow_bomb_pots,
+                default_club_pool_bps: body.default_club_pool_bps,
+                default_club_pool_cap_chips: body.default_club_pool_cap_chips,
+                default_club_pool_no_flop_no_drop: body.default_club_pool_no_flop_no_drop,
             },
         )
         .await?;
@@ -4262,6 +4295,9 @@ async fn update_club_settings_handler(
         "allow_run_it_twice": settings.allow_run_it_twice,
         "allow_rabbit_hunt": settings.allow_rabbit_hunt,
         "allow_bomb_pots": settings.allow_bomb_pots,
+        "default_club_pool_bps": settings.default_club_pool_bps,
+        "default_club_pool_cap_chips": settings.default_club_pool_cap_chips,
+        "default_club_pool_no_flop_no_drop": settings.default_club_pool_no_flop_no_drop,
     })))
 }
 
@@ -4803,7 +4839,17 @@ struct LaunchTableConfigFields {
     allow_rabbit_hunt: bool,
     #[serde(default, alias = "require_reload_approval")]
     require_buyin_approval: bool,
+    #[serde(default)]
+    club_pool_bps: u16,
+    #[serde(default)]
+    club_pool_cap_chips: u64,
+    #[serde(default = "default_true_bool")]
+    club_pool_no_flop_no_drop: bool,
     region: Option<String>,
+}
+
+const fn default_true_bool() -> bool {
+    true
 }
 
 impl LaunchTableConfigFields {
@@ -4823,6 +4869,20 @@ impl LaunchTableConfigFields {
                     "timebank_max_chips must be between 0 and 10",
                 ));
             }
+        }
+        if self.club_pool_bps > 1_000 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                "club_pool_bps must be between 0 and 1000",
+            ));
+        }
+        if self.club_pool_bps > 0 && self.club_pool_cap_chips == 0 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_config",
+                "club_pool_cap_chips must be > 0 when club_pool_bps > 0",
+            ));
         }
         Ok(())
     }
@@ -4862,6 +4922,9 @@ impl LaunchTableConfigFields {
             bomb_pot_rule: None,
             allow_rabbit_hunt: self.allow_rabbit_hunt,
             require_buyin_approval: self.require_buyin_approval,
+            club_pool_bps: self.club_pool_bps,
+            club_pool_cap_chips: self.club_pool_cap_chips,
+            club_pool_no_flop_no_drop: self.club_pool_no_flop_no_drop,
         };
         (cfg, self.region)
     }
@@ -4911,7 +4974,15 @@ async fn launch_club_table_handler(
 
     body.fields.validate()?;
     let tier = body.fields.tier();
-    let (config, region) = body.fields.into_table_config();
+    let (mut config, region) = body.fields.into_table_config();
+    if config.club_pool_bps > 0 && !is_club_owner_or_manager(&state, body.club_id, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "club_pool_forbidden",
+            "Only club owners or managers can enable Club Pool on a table.",
+        ));
+    }
+    config.club_pool_bps = config.club_pool_bps.min(1_000);
     let resolved_table_name = resolve_table_name(
         body.table_name,
         config.variant,
@@ -5124,6 +5195,7 @@ async fn persist_launched_table(
         pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
         next_chip_request_id: 1,
         is_quick_seat: meta.is_quick_seat,
+        club_pool_collected: 0,
     };
     if let Err(first_err) = pg_tables.save_table(&rec).await {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -5242,7 +5314,10 @@ async fn launch_standalone_table_handler(
 
     body.fields.validate()?;
     let tier = body.fields.tier();
-    let (config, region) = body.fields.into_table_config();
+    let (mut config, region) = body.fields.into_table_config();
+    config.club_pool_bps = 0;
+    config.club_pool_cap_chips = 0;
+    config.club_pool_no_flop_no_drop = true;
     let resolved_table_name = resolve_table_name(
         body.table_name,
         config.variant,
@@ -5833,7 +5908,12 @@ async fn get_table_ledger_handler(
         };
         let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
         let club_name = resolve_club_name(&state, meta.club_id, &mut club_names).await;
-        return Ok(Json(serde_json::json!({
+        let show_club_pool = match meta.club_id {
+            Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
+            None => false,
+        };
+        let pool_chips = if show_club_pool { snap.club_pool_collected } else { 0 };
+        let mut resp = serde_json::json!({
             "table_id": tid.0,
             "table_name": meta.table_name,
             "club_id": meta.club_id.map(|c| c.0),
@@ -5847,10 +5927,13 @@ async fn get_table_ledger_handler(
             "terminated_at_ms": serde_json::Value::Null,
             "total_buy_in": total_buy_in,
             "total_chips_out": total_chips_out,
-            "net_check": total_chips_out as i64 - total_buy_in as i64,
+            "net_check": (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64,
             "rows": rows,
-        }))
-        .into_response());
+        });
+        if show_club_pool {
+            resp["total_club_pool_chips"] = serde_json::json!(snap.club_pool_collected);
+        }
+        return Ok(Json(resp).into_response());
     }
 
     // 2. Otherwise check terminated tables (numeric table ID).
@@ -5892,7 +5975,12 @@ async fn get_table_ledger_handler(
             let rows = aggregate_table_ledger_rows(&entries);
             let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
             let club_name = resolve_club_name(&state, rec.club_id, &mut club_names).await;
-            return Ok(Json(serde_json::json!({
+            let show_club_pool = match rec.club_id {
+                Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
+                None => false,
+            };
+            let pool_chips = if show_club_pool { rec.club_pool_collected } else { 0 };
+            let mut resp = serde_json::json!({
                 "table_id": rec.table_id.0,
                 "table_name": rec.table_name,
                 "club_id": rec.club_id.map(|c| c.0),
@@ -5906,10 +5994,13 @@ async fn get_table_ledger_handler(
                 "terminated_at_ms": rec.terminated_at_ms,
                 "total_buy_in": total_buy_in,
                 "total_chips_out": total_chips_out,
-                "net_check": total_chips_out as i64 - total_buy_in as i64,
+                "net_check": (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64,
                 "rows": rows,
-            }))
-            .into_response());
+            });
+            if show_club_pool {
+                resp["total_club_pool_chips"] = serde_json::json!(rec.club_pool_collected);
+            }
+            return Ok(Json(resp).into_response());
         }
     }
 
@@ -5927,7 +6018,12 @@ async fn get_table_ledger_handler(
         let rows = aggregate_table_ledger_rows(&rec.sessions);
         let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
         let club_name = resolve_club_name(&state, rec.meta.club_id, &mut club_names).await;
-        return Ok(Json(serde_json::json!({
+        let show_club_pool = match rec.meta.club_id {
+            Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
+            None => false,
+        };
+        let pool_chips = if show_club_pool { rec.club_pool_collected } else { 0 };
+        let mut resp = serde_json::json!({
             "table_id": rec.meta.table_id.0,
             "table_name": rec.meta.table_name,
             "club_id": rec.meta.club_id.map(|c| c.0),
@@ -5941,10 +6037,13 @@ async fn get_table_ledger_handler(
             "terminated_at_ms": rec.terminated_at_ms,
             "total_buy_in": total_buy_in,
             "total_chips_out": total_chips_out,
-            "net_check": total_chips_out as i64 - total_buy_in as i64,
+            "net_check": (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64,
             "rows": rows,
-        }))
-        .into_response());
+        });
+        if show_club_pool {
+            resp["total_club_pool_chips"] = serde_json::json!(rec.club_pool_collected);
+        }
+        return Ok(Json(resp).into_response());
     }
 
     Err(ApiError::new(
@@ -6259,12 +6358,14 @@ async fn combined_club_ledger_handler(
         is_seated: bool,
     }
 
+    let show_club_pool = is_club_owner_or_manager(&state, club_id, claims.sub).await;
     let mut by_user: std::collections::BTreeMap<u64, CombinedPlayerAgg> =
         std::collections::BTreeMap::new();
     let mut table_summaries: Vec<serde_json::Value> = Vec::with_capacity(table_ids.len());
     let mut has_live_tables = false;
     let mut total_buy_in: u64 = 0;
     let mut total_chips_out: u64 = 0;
+    let mut total_club_pool_chips: u64 = 0;
 
     for tid_u64 in table_ids {
         let tid = poker_core::TableId(tid_u64);
@@ -6277,6 +6378,7 @@ async fn combined_club_ledger_handler(
             created_at_ms,
             terminated_at_ms,
             entries,
+            tbl_pool_chips,
         ) = if let Some(meta) = state.handle.table_metadata(tid) {
             if meta.club_id != Some(ClubId(club_id)) || meta.is_quick_seat {
                 return Err(ApiError::new(
@@ -6326,6 +6428,7 @@ async fn combined_club_ledger_handler(
                 meta.created_at_ms,
                 None,
                 entries,
+                snap.club_pool_collected,
             )
         } else if let Some(rec) = match &state.pg_tables {
             Some(pg_tables) => pg_tables.get_table_record(tid).await.ok().flatten(),
@@ -6367,6 +6470,7 @@ async fn combined_club_ledger_handler(
                 rec.created_at_ms,
                 rec.terminated_at_ms,
                 entries,
+                rec.club_pool_collected,
             )
         } else if let Some(rec) = state.handle.get_terminated_table_in_memory(tid) {
             if rec.meta.club_id != Some(ClubId(club_id)) || rec.meta.is_quick_seat {
@@ -6385,6 +6489,7 @@ async fn combined_club_ledger_handler(
                 rec.meta.created_at_ms,
                 Some(rec.terminated_at_ms),
                 rec.sessions,
+                rec.club_pool_collected,
             )
         } else {
             return Err(ApiError::new(
@@ -6401,6 +6506,9 @@ async fn combined_club_ledger_handler(
         let tbl_hands: u64 = entries.iter().map(|e| e.hands_played as u64).sum();
         total_buy_in = total_buy_in.saturating_add(tbl_in);
         total_chips_out = total_chips_out.saturating_add(tbl_out);
+        if show_club_pool {
+            total_club_pool_chips = total_club_pool_chips.saturating_add(tbl_pool_chips);
+        }
 
         for e in entries {
             let agg = by_user
@@ -6436,7 +6544,7 @@ async fn combined_club_ledger_handler(
             }
         }
 
-        table_summaries.push(serde_json::json!({
+        let mut summary_json = serde_json::json!({
             "table_id": tid_u64,
             "table_name": table_name,
             "status": status,
@@ -6449,7 +6557,11 @@ async fn combined_club_ledger_handler(
             "total_buy_in": tbl_in,
             "total_chips_out": tbl_out,
             "hands_played": tbl_hands,
-        }));
+        });
+        if show_club_pool {
+            summary_json["club_pool_chips"] = serde_json::json!(tbl_pool_chips);
+        }
+        table_summaries.push(summary_json);
     }
 
     let mut sorted: Vec<CombinedPlayerAgg> = by_user.into_values().collect();
@@ -6475,18 +6587,21 @@ async fn combined_club_ledger_handler(
         })
         .collect();
 
-    Ok(Json(serde_json::json!({
+    let mut resp = serde_json::json!({
         "club_id": club_id,
         "club_name": club_name,
         "table_count": table_summaries.len(),
         "has_live_tables": has_live_tables,
         "total_buy_in": total_buy_in,
         "total_chips_out": total_chips_out,
-        "net_check": total_chips_out as i64 - total_buy_in as i64,
+        "net_check": (total_chips_out.saturating_add(total_club_pool_chips)) as i64 - total_buy_in as i64,
         "tables": table_summaries,
         "rows": player_rows,
-    }))
-    .into_response())
+    });
+    if show_club_pool {
+        resp["total_club_pool_chips"] = serde_json::json!(total_club_pool_chips);
+    }
+    Ok(Json(resp).into_response())
 }
 
 async fn list_active_tables_handler(
@@ -8877,6 +8992,9 @@ mod tests {
                     bomb_pot_rule: None,
                     allow_rabbit_hunt: true,
                     require_buyin_approval: false,
+                    club_pool_bps: 0,
+                    club_pool_cap_chips: 0,
+                    club_pool_no_flop_no_drop: true,
                 },
                 region: None,
             })

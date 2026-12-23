@@ -40,6 +40,8 @@ pub struct PersistedTableRecord {
     pub next_chip_request_id: u64,
     /// Whether this table belongs to the shared Quick Seat matchmaking pool.
     pub is_quick_seat: bool,
+    /// Cumulative virtual play chips collected into the Club Pool for this table.
+    pub club_pool_collected: u64,
 }
 
 /// Durable per-table player session accounting record.
@@ -65,6 +67,10 @@ pub struct TableLedgerSessionRecord {
     pub closed_at_ms: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 struct TableConfigDto {
     variant: String,
@@ -87,6 +93,12 @@ struct TableConfigDto {
     allow_rabbit_hunt: bool,
     #[serde(default)]
     require_buyin_approval: bool,
+    #[serde(default)]
+    club_pool_bps: u16,
+    #[serde(default)]
+    club_pool_cap_chips: u64,
+    #[serde(default = "default_true")]
+    club_pool_no_flop_no_drop: bool,
 }
 
 impl From<&TableConfig> for TableConfigDto {
@@ -114,6 +126,9 @@ impl From<&TableConfig> for TableConfigDto {
             allow_run_it_twice: c.allow_run_it_twice,
             allow_rabbit_hunt: c.allow_rabbit_hunt,
             require_buyin_approval: c.require_buyin_approval,
+            club_pool_bps: c.club_pool_bps,
+            club_pool_cap_chips: c.club_pool_cap_chips,
+            club_pool_no_flop_no_drop: c.club_pool_no_flop_no_drop,
         }
     }
 }
@@ -149,6 +164,9 @@ impl From<TableConfigDto> for TableConfig {
             bomb_pot_rule: None,
             allow_rabbit_hunt: d.allow_rabbit_hunt,
             require_buyin_approval: d.require_buyin_approval,
+            club_pool_bps: d.club_pool_bps,
+            club_pool_cap_chips: d.club_pool_cap_chips,
+            club_pool_no_flop_no_drop: d.club_pool_no_flop_no_drop,
         }
     }
 }
@@ -211,7 +229,7 @@ impl PgTableRepo {
     /// List all persisted active tables ordered by creation time (used on server boot).
     pub async fn list_tables(&self) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected
              FROM active_tables
              WHERE status = 'Active'
              ORDER BY created_at_ms ASC",
@@ -229,7 +247,7 @@ impl PgTableRepo {
         limit: i64,
     ) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected
              FROM active_tables
              WHERE status = 'Terminated'
              ORDER BY COALESCE(terminated_at_ms, created_at_ms) DESC
@@ -249,7 +267,7 @@ impl PgTableRepo {
         table_id: TableId,
     ) -> Result<Option<PersistedTableRecord>, String> {
         let row = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected
              FROM active_tables
              WHERE table_id = $1",
         )
@@ -275,7 +293,7 @@ impl PgTableRepo {
             "SELECT t.table_id, t.table_name, t.club_id, t.owner_id, t.launched_by,
                     t.tier, t.region, t.room_code, t.config_json, t.created_at_ms,
                     t.status, t.terminated_at_ms, t.pending_terminate,
-                    t.pending_chip_requests_json, t.next_chip_request_id, t.is_quick_seat,
+                    t.pending_chip_requests_json, t.next_chip_request_id, t.is_quick_seat, t.club_pool_collected,
                     COALESCE(s.player_count, 0)::BIGINT AS player_count,
                     COALESCE(s.total_buy_in, 0)::BIGINT AS total_buy_in,
                     COALESCE(s.total_chips_out, 0)::BIGINT AS total_chips_out,
@@ -343,6 +361,7 @@ impl PgTableRepo {
             .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
         let next_chip_request_id: i64 = row.try_get("next_chip_request_id").unwrap_or(1);
         let is_quick_seat: bool = row.try_get("is_quick_seat").unwrap_or(false);
+        let club_pool_collected: i64 = row.try_get("club_pool_collected").unwrap_or(0);
 
         let cfg_dto: TableConfigDto =
             serde_json::from_value(cfg_val).map_err(|e| format!("decode config_json: {e}"))?;
@@ -367,6 +386,7 @@ impl PgTableRepo {
             pending_chip_requests_json,
             next_chip_request_id: next_chip_request_id.max(1) as u64,
             is_quick_seat,
+            club_pool_collected: club_pool_collected.max(0) as u64,
         })
     }
 
@@ -398,6 +418,23 @@ impl PgTableRepo {
         .execute(&self.pool)
         .await
         .map_err(|e| format!("pg update_table_runtime_state: {e}"))?;
+        Ok(())
+    }
+
+    /// Persist updated cumulative Club Pool virtual chips collected for `table_id`.
+    pub async fn update_club_pool_collected(
+        &self,
+        table_id: TableId,
+        collected: u64,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE active_tables SET club_pool_collected = $2 WHERE table_id = $1",
+        )
+        .bind(table_id.0 as i64)
+        .bind(collected as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg update_club_pool_collected: {e}"))?;
         Ok(())
     }
 

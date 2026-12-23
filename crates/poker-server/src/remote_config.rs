@@ -368,7 +368,9 @@ pub fn build_base_remote_config_json(
             "lookup_max_ms": 6800
         },
         "tables": {
+            "club_pool_enabled": false,
             "limits": {
+                "club_pool_max_bps": 1000,
                 "min_seats": 2,
                 "max_seats": 9,
                 "min_buyin_floor": guardrails.min_buyin_floor,

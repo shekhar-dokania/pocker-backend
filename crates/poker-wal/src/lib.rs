@@ -71,6 +71,9 @@ mod tests {
             bomb_pot_rule: None,
             allow_rabbit_hunt: true,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         }
     }
 
@@ -615,6 +618,9 @@ mod tests {
             }),
             allow_rabbit_hunt: true,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         };
 
         let policy = SnapshotPolicy {
@@ -1254,5 +1260,96 @@ mod tests {
                 .consecutive_timeouts,
             1
         );
+    }
+
+    #[test]
+    fn snapshot_v5_roundtrips_club_pool_config_and_collected() {
+        let store = FaultInjectingWalStore::new();
+        let mut cfg = test_config(false);
+        cfg.club_pool_bps = 500;
+        cfg.club_pool_cap_chips = 60;
+        cfg.club_pool_no_flop_no_drop = true;
+        let mut session = block_on(WalTableSession::create(
+            store.clone(),
+            TableId(99),
+            None,
+            cfg,
+            1_000,
+            SnapshotPolicy::default(),
+        ))
+        .unwrap();
+        block_on(session.apply_command(
+            EngineCommand::SeatPlayer {
+                player_id: UserId(1),
+                display_name: "A".into(),
+                seat: 0,
+                buyin: 5_000,
+                now_ms: 1_010,
+            },
+            1_010,
+        ))
+        .unwrap();
+        block_on(session.apply_command(
+            EngineCommand::SeatPlayer {
+                player_id: UserId(2),
+                display_name: "B".into(),
+                seat: 1,
+                buyin: 5_000,
+                now_ms: 1_020,
+            },
+            1_020,
+        ))
+        .unwrap();
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [7u8; 32],
+                force_bomb_pot: false,
+                now_ms: 1_030,
+            },
+            1_030,
+        ))
+        .unwrap();
+        let mut ts = 1_040u64;
+        while session.state().hand.is_some() {
+            let h = session.state().hand.as_ref().unwrap();
+            let seat = h.acting_seat.unwrap();
+            let pid = session.state().seats[seat as usize].as_ref().unwrap().player_id;
+            let tok = h.turn_token;
+            let action = if h.current_bet
+                > session.state().seats[seat as usize].as_ref().unwrap().street_bet
+            {
+                BetAction::Call
+            } else {
+                BetAction::Check
+            };
+            block_on(session.apply_command(
+                EngineCommand::PlayerAction {
+                    player_id: pid,
+                    turn_token: tok,
+                    action,
+                    now_ms: ts,
+                },
+                ts,
+            ))
+            .unwrap();
+            ts += 10;
+        }
+        let collected = session.state().club_pool_collected;
+        assert!(collected > 0);
+        block_on(session.save_snapshot(ts + 100, None)).unwrap();
+
+        let (recovered, _) = block_on(WalTableSession::recover(
+            store,
+            TableId(99),
+            ts + 200,
+            SnapshotPolicy::default(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(recovered.state().config.club_pool_bps, 500);
+        assert_eq!(recovered.state().config.club_pool_cap_chips, 60);
+        assert!(recovered.state().config.club_pool_no_flop_no_drop);
+        assert_eq!(recovered.state().club_pool_collected, collected);
+        assert!(recovered.state().is_chip_conserved());
     }
 }

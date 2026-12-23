@@ -9,6 +9,10 @@ use poker_core::{
 use poker_history::{RedactedHandReplay, RedactedParticipant};
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TableConfigDto {
     pub variant: String,
@@ -32,6 +36,12 @@ pub(crate) struct TableConfigDto {
     pub allow_rabbit_hunt: bool,
     #[serde(default)]
     pub require_buyin_approval: bool,
+    #[serde(default)]
+    pub club_pool_bps: u16,
+    #[serde(default)]
+    pub club_pool_cap_chips: u64,
+    #[serde(default = "default_true")]
+    pub club_pool_no_flop_no_drop: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +96,9 @@ impl From<&TableConfig> for TableConfigDto {
             }),
             allow_rabbit_hunt: c.allow_rabbit_hunt,
             require_buyin_approval: c.require_buyin_approval,
+            club_pool_bps: c.club_pool_bps,
+            club_pool_cap_chips: c.club_pool_cap_chips,
+            club_pool_no_flop_no_drop: c.club_pool_no_flop_no_drop,
         }
     }
 }
@@ -134,6 +147,9 @@ impl From<TableConfigDto> for TableConfig {
             }),
             allow_rabbit_hunt: d.allow_rabbit_hunt,
             require_buyin_approval: d.require_buyin_approval,
+            club_pool_bps: d.club_pool_bps,
+            club_pool_cap_chips: d.club_pool_cap_chips,
+            club_pool_no_flop_no_drop: d.club_pool_no_flop_no_drop,
         }
     }
 }
@@ -164,6 +180,12 @@ pub(crate) struct ClubGuardrailsDto {
     pub show_members_to_all: bool,
     #[serde(default)]
     pub auto_approve_join_requests: bool,
+    #[serde(default)]
+    pub default_club_pool_bps: u16,
+    #[serde(default)]
+    pub default_club_pool_cap_chips: u64,
+    #[serde(default = "default_true")]
+    pub default_club_pool_no_flop_no_drop: bool,
 }
 
 impl From<&ClubGuardrails> for ClubGuardrailsDto {
@@ -197,6 +219,9 @@ impl From<&ClubGuardrails> for ClubGuardrailsDto {
             show_ledger_to_all: g.show_ledger_to_all,
             show_members_to_all: g.show_members_to_all,
             auto_approve_join_requests: g.auto_approve_join_requests,
+            default_club_pool_bps: g.default_club_pool_bps,
+            default_club_pool_cap_chips: g.default_club_pool_cap_chips,
+            default_club_pool_no_flop_no_drop: g.default_club_pool_no_flop_no_drop,
         }
     }
 }
@@ -236,6 +261,9 @@ impl From<ClubGuardrailsDto> for ClubGuardrails {
             show_ledger_to_all: d.show_ledger_to_all,
             show_members_to_all: d.show_members_to_all,
             auto_approve_join_requests: d.auto_approve_join_requests,
+            default_club_pool_bps: d.default_club_pool_bps,
+            default_club_pool_cap_chips: d.default_club_pool_cap_chips,
+            default_club_pool_no_flop_no_drop: d.default_club_pool_no_flop_no_drop,
         }
     }
 }

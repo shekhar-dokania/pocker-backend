@@ -2094,7 +2094,9 @@ fn finish_betting_round_inner(
                 None => return,
             };
             let ended_early_no_showdown = hand.street != Street::River;
-            settle_uncontested(&mut state.seats, &mut hand, winner_seat, events);
+            let pool_deducted =
+                settle_uncontested(&state.config, &mut state.seats, &mut hand, winner_seat, events);
+            state.club_pool_collected = state.club_pool_collected.saturating_add(pool_deducted);
             complete_hand(
                 state,
                 hand,
@@ -2146,7 +2148,8 @@ fn finish_betting_round_inner(
         } else {
             state.active_variant()
         };
-        settle_showdown(
+        let pool_deducted = settle_showdown(
+            &state.config,
             hand_variant,
             state.config.max_seats,
             &mut state.seats,
@@ -2154,6 +2157,7 @@ fn finish_betting_round_inner(
             all_in_runout,
             events,
         );
+        state.club_pool_collected = state.club_pool_collected.saturating_add(pool_deducted);
         complete_hand(state, hand, false, now_ms, events);
         return;
     }
@@ -2397,7 +2401,8 @@ fn run_out_and_settle(
     } else {
         state.active_variant()
     };
-    settle_showdown(
+    let pool_deducted = settle_showdown(
+        &state.config,
         hand_variant,
         state.config.max_seats,
         &mut state.seats,
@@ -2405,6 +2410,7 @@ fn run_out_and_settle(
         true,
         events,
     );
+    state.club_pool_collected = state.club_pool_collected.saturating_add(pool_deducted);
     complete_hand(state, hand, false, now_ms, events);
 }
 
@@ -2967,6 +2973,9 @@ mod rathole_tests {
             bomb_pot_rule: None,
             allow_rabbit_hunt: false,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         }
     }
 

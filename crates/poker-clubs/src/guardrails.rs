@@ -50,6 +50,12 @@ pub struct ClubGuardrails {
     pub show_members_to_all: bool,
     /// Whether join requests (direct or via invite code) are automatically approved.
     pub auto_approve_join_requests: bool,
+    /// Default Club Pool rate in basis points (`0..=1000`, `0` = off).
+    pub default_club_pool_bps: u16,
+    /// Default Club Pool cap per hand in virtual play chips.
+    pub default_club_pool_cap_chips: u64,
+    /// Default Club Pool no-flop-no-drop setting.
+    pub default_club_pool_no_flop_no_drop: bool,
 }
 
 impl Default for ClubGuardrails {
@@ -75,6 +81,9 @@ impl Default for ClubGuardrails {
             show_ledger_to_all: false,
             show_members_to_all: false,
             auto_approve_join_requests: false,
+            default_club_pool_bps: 0,
+            default_club_pool_cap_chips: 0,
+            default_club_pool_no_flop_no_drop: true,
         }
     }
 }
@@ -115,6 +124,16 @@ impl ClubGuardrails {
         if self.min_disconnect_grace_ms > self.max_disconnect_grace_ms {
             return Err(ClubError::GuardrailViolation(
                 "min_disconnect_grace_ms > max_disconnect_grace_ms".to_owned(),
+            ));
+        }
+        if self.default_club_pool_bps > 1_000 {
+            return Err(ClubError::GuardrailViolation(
+                "default_club_pool_bps must be <= 1000".to_owned(),
+            ));
+        }
+        if self.default_club_pool_bps > 0 && self.default_club_pool_cap_chips == 0 {
+            return Err(ClubError::GuardrailViolation(
+                "default_club_pool_cap_chips must be > 0 when default_club_pool_bps > 0".to_owned(),
             ));
         }
         Ok(())
@@ -212,6 +231,16 @@ impl ClubGuardrails {
         if cfg.allow_rabbit_hunt && !self.allow_rabbit_hunt {
             return Err(ClubError::GuardrailViolation(
                 "rabbit hunting is disallowed by club guardrails".to_owned(),
+            ));
+        }
+        if cfg.club_pool_bps > 1_000 {
+            return Err(ClubError::GuardrailViolation(
+                "club_pool_bps must be <= 1000".to_owned(),
+            ));
+        }
+        if cfg.club_pool_bps > 0 && cfg.club_pool_cap_chips == 0 {
+            return Err(ClubError::GuardrailViolation(
+                "club_pool_cap_chips must be > 0 when club_pool_bps > 0".to_owned(),
             ));
         }
 

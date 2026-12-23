@@ -4,9 +4,35 @@ use poker_eval::{eval_nlh_7, eval_plo4, Card, EvaluatedHand};
 
 use crate::state::{HandState, SeatState};
 use crate::types::{
-    EngineEvent, HandTimelineEntry, Pot, PotAwardDetail, ShowdownEvalDetail, Street,
+    EngineEvent, HandTimelineEntry, Pot, PotAwardDetail, ShowdownEvalDetail, Street, TableConfig,
     TimelineEventKind, UserId, Variant,
 };
+
+/// Compute virtual play-chip Club Pool deduction for a completed hand after uncalled bets are returned.
+pub fn compute_club_pool_deduction(config: &TableConfig, total_pot: u64, saw_flop: bool) -> u64 {
+    if config.club_pool_bps == 0
+        || total_pot == 0
+        || (config.club_pool_no_flop_no_drop && !saw_flop)
+    {
+        return 0;
+    }
+    let raw = ((total_pot as u128 * config.club_pool_bps as u128) / 10_000u128) as u64;
+    raw.min(config.club_pool_cap_chips).min(total_pot)
+}
+
+fn deduct_club_pool_from_pots(pots: &mut [Pot], mut remaining: u64) -> u64 {
+    let mut deducted = 0u64;
+    for pot in pots.iter_mut() {
+        if remaining == 0 {
+            break;
+        }
+        let take = pot.amount.min(remaining);
+        pot.amount -= take;
+        remaining -= take;
+        deducted += take;
+    }
+    deducted
+}
 
 /// Return any uncalled excess bet above the second-highest commitment across all seats.
 ///
@@ -219,18 +245,25 @@ pub fn distribute_amount_clockwise(
 }
 
 /// Award all pots uncontested to the single non-folded survivor (no showdown).
+/// Returns the virtual play chips deducted into the Club Pool for this hand.
 pub fn settle_uncontested(
+    config: &TableConfig,
     seats: &mut [Option<SeatState>],
     hand: &mut HandState,
     winner_seat: u8,
     events: &mut Vec<EngineEvent>,
-) {
+) -> u64 {
     if let Some(ev) = return_uncalled_bet(seats) {
         events.push(ev);
     }
 
     hand.pots = rebuild_pots(seats, hand.dead_pot);
     hand.dead_pot = 0;
+
+    let saw_flop = !hand.board_a.is_empty();
+    let total_pot: u64 = hand.pots.iter().map(|p| p.amount).sum();
+    let pool_fee = compute_club_pool_deduction(config, total_pot, saw_flop);
+    let pool_deducted = deduct_club_pool_from_pots(&mut hand.pots, pool_fee);
 
     let winner_id = seats[winner_seat as usize]
         .as_ref()
@@ -267,23 +300,31 @@ pub fn settle_uncontested(
     if !awards.is_empty() {
         events.push(EngineEvent::PotsAwarded { awards });
     }
+    pool_deducted
 }
 
 /// Evaluate showdown across 1 or 2 boards (`board_a`, optional `board_b`), update `revealed_mask`
 /// according to showdown reveal/muck rules, and distribute all pots with odd-chip splits.
+/// Returns the virtual play chips deducted into the Club Pool for this hand.
 pub fn settle_showdown(
+    config: &TableConfig,
     variant: Variant,
     max_seats: u8,
     seats: &mut [Option<SeatState>],
     hand: &mut HandState,
     all_in_runout: bool,
     events: &mut Vec<EngineEvent>,
-) {
+) -> u64 {
     if let Some(ev) = return_uncalled_bet(seats) {
         events.push(ev);
     }
     hand.pots = rebuild_pots(seats, hand.dead_pot);
     hand.dead_pot = 0;
+
+    let saw_flop = !hand.board_a.is_empty();
+    let total_pot: u64 = hand.pots.iter().map(|p| p.amount).sum();
+    let pool_fee = compute_club_pool_deduction(config, total_pot, saw_flop);
+    let pool_deducted = deduct_club_pool_from_pots(&mut hand.pots, pool_fee);
 
     let contenders: Vec<u8> = seats
         .iter()
@@ -456,6 +497,7 @@ pub fn settle_showdown(
     if !awards.is_empty() {
         events.push(EngineEvent::PotsAwarded { awards });
     }
+    pool_deducted
 }
 
 fn best_seats_for_pot(eligible: &[u8], evals: &[(u8, EvaluatedHand)]) -> Vec<u8> {
@@ -506,4 +548,117 @@ fn find_first_to_show(
         }
     }
     contenders.first().copied()
+}
+
+#[cfg(test)]
+mod club_pool_tests {
+    use super::*;
+    use crate::engine::apply;
+    use crate::state::TableState;
+    use crate::types::{BetAction, EngineCommand, TableId};
+
+    fn pool_cfg(bps: u16, cap: u64, no_flop_no_drop: bool) -> TableConfig {
+        TableConfig {
+            variant: Variant::Nlh,
+            max_seats: 6,
+            small_blind: 10,
+            big_blind: 20,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 400,
+            max_buyin: 2_000,
+            action_clock_ms: Some(15_000),
+            timebank_initial_ms: 0,
+            timebank_max_chips: 0,
+            timebank_replenish_hands: 0,
+            disconnect_grace_ms: 15_000,
+            allow_utg_straddle: false,
+            allow_mississippi_straddle: false,
+            allow_run_it_twice: true,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: false,
+            require_buyin_approval: false,
+            club_pool_bps: bps,
+            club_pool_cap_chips: cap,
+            club_pool_no_flop_no_drop: no_flop_no_drop,
+        }
+    }
+
+    #[test]
+    fn compute_club_pool_deduction_respects_zero_flop_and_cap() {
+        assert_eq!(compute_club_pool_deduction(&pool_cfg(0, 0, true), 1000, true), 0);
+        // No flop, no drop enabled -> 0 pre-flop, 50 post-flop
+        assert_eq!(compute_club_pool_deduction(&pool_cfg(500, 60, true), 1000, false), 0);
+        assert_eq!(compute_club_pool_deduction(&pool_cfg(500, 60, true), 1000, true), 50);
+        // Cap enforced
+        assert_eq!(compute_club_pool_deduction(&pool_cfg(500, 60, true), 2000, true), 60);
+        // No flop, no drop disabled -> deducts pre-flop
+        assert_eq!(compute_club_pool_deduction(&pool_cfg(500, 60, false), 400, false), 20);
+        // Validation rejects invalid bps / missing cap
+        assert!(pool_cfg(1001, 60, true).validate().is_err());
+        assert!(pool_cfg(500, 0, true).validate().is_err());
+    }
+
+    #[test]
+    fn club_pool_post_flop_showdown_and_conservation_invariant() {
+        let mut state = TableState::new(TableId(1), None, pool_cfg(500, 60, true)).unwrap();
+        let p1 = UserId(1);
+        let p2 = UserId(2);
+        apply(&mut state, EngineCommand::SeatPlayer { player_id: p1, display_name: "A".into(), seat: 0, buyin: 1000, now_ms: 1 }).unwrap();
+        apply(&mut state, EngineCommand::SeatPlayer { player_id: p2, display_name: "B".into(), seat: 1, buyin: 1000, now_ms: 1 }).unwrap();
+
+        // Hand 1: pre-flop fold -> 0 Club Pool with no_flop_no_drop = true
+        apply(&mut state, EngineCommand::StartHand { rng_seed: [1u8; 32], force_bomb_pot: false, now_ms: 10 }).unwrap();
+        let h = state.hand.as_ref().unwrap();
+        let act_pid = state.seats[h.acting_seat.unwrap() as usize].as_ref().unwrap().player_id;
+        let tok = h.turn_token;
+        apply(&mut state, EngineCommand::PlayerAction { player_id: act_pid, turn_token: tok, action: BetAction::Fold, now_ms: 20 }).unwrap();
+        assert_eq!(state.club_pool_collected, 0);
+        assert!(state.is_chip_conserved());
+
+        // Hand 2: call pre-flop, check down to showdown (pot = 40 -> 5% = 2)
+        apply(&mut state, EngineCommand::StartHand { rng_seed: [2u8; 32], force_bomb_pot: false, now_ms: 100 }).unwrap();
+        let mut step = 0u64;
+        while state.hand.is_some() {
+            let h = state.hand.as_ref().unwrap();
+            let seat = h.acting_seat.unwrap();
+            let pid = state.seats[seat as usize].as_ref().unwrap().player_id;
+            let tok = h.turn_token;
+            let action = if h.current_bet > state.seats[seat as usize].as_ref().unwrap().street_bet {
+                BetAction::Call
+            } else {
+                BetAction::Check
+            };
+            apply(&mut state, EngineCommand::PlayerAction { player_id: pid, turn_token: tok, action, now_ms: 110 + step }).unwrap();
+            step += 1;
+        }
+        assert_eq!(state.club_pool_collected, 2);
+        assert_eq!(state.total_chips_on_table() + state.club_pool_collected, 2000);
+        assert!(state.is_chip_conserved());
+    }
+
+    #[test]
+    fn uncalled_bet_never_charged_club_pool() {
+        let mut state = TableState::new(TableId(2), None, pool_cfg(1000, 500, false)).unwrap();
+        apply(&mut state, EngineCommand::SeatPlayer { player_id: UserId(1), display_name: "A".into(), seat: 0, buyin: 1000, now_ms: 1 }).unwrap();
+        apply(&mut state, EngineCommand::SeatPlayer { player_id: UserId(2), display_name: "B".into(), seat: 1, buyin: 1000, now_ms: 1 }).unwrap();
+        apply(&mut state, EngineCommand::StartHand { rng_seed: [3u8; 32], force_bomb_pot: false, now_ms: 10 }).unwrap();
+
+        // First actor raises huge (all-in), second folds -> only contested 20+20=40? No, SB 10 + BB 20 = 30 -> matched 20 -> 10% of 20 = 2
+        let h = state.hand.as_ref().unwrap();
+        let seat1 = h.acting_seat.unwrap();
+        let p1 = state.seats[seat1 as usize].as_ref().unwrap().player_id;
+        let tok1 = h.turn_token;
+        apply(&mut state, EngineCommand::PlayerAction { player_id: p1, turn_token: tok1, action: BetAction::RaiseTo(500), now_ms: 20 }).unwrap();
+
+        let h2 = state.hand.as_ref().unwrap();
+        let seat2 = h2.acting_seat.unwrap();
+        let p2 = state.seats[seat2 as usize].as_ref().unwrap().player_id;
+        let tok2 = h2.turn_token;
+        apply(&mut state, EngineCommand::PlayerAction { player_id: p2, turn_token: tok2, action: BetAction::Fold, now_ms: 30 }).unwrap();
+
+        // Uncalled 480 returned -> contested pot is 40 (20 + 20) -> 10% = 4
+        assert_eq!(state.club_pool_collected, 4);
+        assert!(state.is_chip_conserved());
+    }
 }

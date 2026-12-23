@@ -161,6 +161,12 @@ pub struct TableConfig {
     pub allow_rabbit_hunt: bool,
     /// Whether player buy-ins and reloads require floor/host approval (`false` = instant).
     pub require_buyin_approval: bool,
+    /// Optional virtual play-chip Club Pool rate in basis points (`0..=1000`, i.e. `0%..=10%`). `0` = disabled.
+    pub club_pool_bps: u16,
+    /// Maximum virtual play chips deducted per hand for the Club Pool (required `> 0` when `club_pool_bps > 0`).
+    pub club_pool_cap_chips: u64,
+    /// When `true` (default), no Club Pool deduction occurs on hands ending before a flop is dealt.
+    pub club_pool_no_flop_no_drop: bool,
 }
 
 impl TableConfig {
@@ -195,6 +201,14 @@ impl TableConfig {
         if let Some(BombPotRule::EveryNHands { n: 0, .. }) = self.bomb_pot_rule {
             return Err(EngineError::InvalidConfig(
                 "bomb pot EveryNHands interval must be >= 1",
+            ));
+        }
+        if self.club_pool_bps > 1_000 {
+            return Err(EngineError::InvalidConfig("club_pool_bps must be <= 1000"));
+        }
+        if self.club_pool_bps > 0 && self.club_pool_cap_chips == 0 {
+            return Err(EngineError::InvalidConfig(
+                "club_pool_cap_chips must be > 0 when club_pool_bps > 0",
             ));
         }
         Ok(())

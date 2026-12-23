@@ -528,6 +528,9 @@ fn run_local_interactive(user_id: u64) -> Result<(), String> {
         bomb_pot_rule: None,
         allow_rabbit_hunt: true,
         require_buyin_approval: false,
+        club_pool_bps: 0,
+        club_pool_cap_chips: 0,
+        club_pool_no_flop_no_drop: true,
     };
     let mut state =
         TableState::new(TableId(1), Some(ClubId(1)), cfg).map_err(|e| format!("{e}"))?;

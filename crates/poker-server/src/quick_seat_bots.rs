@@ -3804,6 +3804,9 @@ mod tests {
                 bomb_pot_rule: None,
                 allow_rabbit_hunt: true,
                 require_buyin_approval: false,
+                club_pool_bps: 0,
+                club_pool_cap_chips: 0,
+                club_pool_no_flop_no_drop: true,
             };
             let mut state = TableState::new(TableId(999), None, cfg).unwrap();
             let mut bots = QuickSeatBotController::new([7u8; 32], &QUICK_SEAT_PERSONAS[..5], 2_000);
@@ -4060,6 +4063,9 @@ mod tests {
             bomb_pot_rule: None,
             allow_rabbit_hunt: true,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         }
     }
 
@@ -4344,6 +4350,9 @@ mod tests {
             bomb_pot_rule: None,
             allow_rabbit_hunt: true,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         };
         let mut state = TableState::new(TableId(77), None, cfg.clone()).unwrap();
         let _ = apply(
@@ -4470,6 +4479,9 @@ mod tests {
             bomb_pot_rule: None,
             allow_rabbit_hunt: true,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         };
         let mut state = TableState::new(TableId(77), None, cfg).unwrap();
         let hero_uid = UserId(42);

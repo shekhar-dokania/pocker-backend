@@ -57,6 +57,12 @@ pub struct ClubSettingsView {
     pub allow_rabbit_hunt: bool,
     /// Whether Bomb Pots are permitted at club tables.
     pub allow_bomb_pots: bool,
+    /// Default Club Pool rate in basis points (`0..=1000`, `0` = off).
+    pub default_club_pool_bps: u16,
+    /// Default Club Pool cap per hand in virtual play chips.
+    pub default_club_pool_cap_chips: u64,
+    /// Default Club Pool no-flop-no-drop setting.
+    pub default_club_pool_no_flop_no_drop: bool,
 }
 
 /// Patch payload for [`PgClubRepo::update_club_settings`].
@@ -80,6 +86,12 @@ pub struct UpdateClubSettingsPatch {
     pub allow_rabbit_hunt: Option<bool>,
     /// Optional update for allowing Bomb Pots at club tables.
     pub allow_bomb_pots: Option<bool>,
+    /// Optional update for default Club Pool rate in basis points (`0..=1000`).
+    pub default_club_pool_bps: Option<u16>,
+    /// Optional update for default Club Pool cap per hand in virtual play chips.
+    pub default_club_pool_cap_chips: Option<u64>,
+    /// Optional update for default Club Pool no-flop-no-drop setting.
+    pub default_club_pool_no_flop_no_drop: Option<bool>,
 }
 
 /// Member or pending applicant entry returned by [`PgClubRepo::list_club_members`].
@@ -548,6 +560,9 @@ impl PgClubRepo {
             allow_run_it_twice: guardrails.allow_run_it_twice,
             allow_rabbit_hunt: guardrails.allow_rabbit_hunt,
             allow_bomb_pots: guardrails.allow_bomb_pots,
+            default_club_pool_bps: guardrails.default_club_pool_bps,
+            default_club_pool_cap_chips: guardrails.default_club_pool_cap_chips,
+            default_club_pool_no_flop_no_drop: guardrails.default_club_pool_no_flop_no_drop,
         })
     }
 
@@ -605,6 +620,7 @@ impl PgClubRepo {
                 .into();
 
         apply_settings_patch(&mut guardrails, &patch);
+        guardrails.validate_self()?;
 
         let updated_val = serde_json::to_value(ClubGuardrailsDto::from(&guardrails))
             .map_err(|e| ClubError::InvalidOperation(format!("serialize guardrails: {e}")))?;
@@ -630,7 +646,21 @@ impl PgClubRepo {
             allow_run_it_twice: guardrails.allow_run_it_twice,
             allow_rabbit_hunt: guardrails.allow_rabbit_hunt,
             allow_bomb_pots: guardrails.allow_bomb_pots,
+            default_club_pool_bps: guardrails.default_club_pool_bps,
+            default_club_pool_cap_chips: guardrails.default_club_pool_cap_chips,
+            default_club_pool_no_flop_no_drop: guardrails.default_club_pool_no_flop_no_drop,
         })
+    }
+
+    /// Return `true` iff `actor_id` is an Active `Owner` or `Manager` of `club_id`.
+    pub async fn is_club_owner_or_manager(&self, club_id: ClubId, actor_id: UserId) -> bool {
+        match self.fetch_membership(club_id, actor_id).await {
+            Ok((membership, _)) => {
+                membership.status == MembershipStatus::Active
+                    && matches!(membership.role, ClubRole::Owner | ClubRole::Manager)
+            }
+            Err(_) => false,
+        }
     }
 
     /// Check whether `actor_id` is authorized to view the full Club Ledger
@@ -1405,5 +1435,14 @@ fn apply_settings_patch(guardrails: &mut ClubGuardrails, patch: &UpdateClubSetti
     }
     if let Some(v) = patch.allow_bomb_pots {
         guardrails.allow_bomb_pots = v;
+    }
+    if let Some(v) = patch.default_club_pool_bps {
+        guardrails.default_club_pool_bps = v;
+    }
+    if let Some(v) = patch.default_club_pool_cap_chips {
+        guardrails.default_club_pool_cap_chips = v;
+    }
+    if let Some(v) = patch.default_club_pool_no_flop_no_drop {
+        guardrails.default_club_pool_no_flop_no_drop = v;
     }
 }

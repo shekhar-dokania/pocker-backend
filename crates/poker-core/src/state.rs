@@ -276,6 +276,9 @@ pub struct TableState {
     pub rathole_records: BTreeMap<UserId, RatholeRecord>,
     /// Cumulative realized net profit/loss (`chips_out - chips_in`) per player across closed sessions at this table.
     pub table_player_net: BTreeMap<UserId, i64>,
+    /// Cumulative virtual play chips collected into the Club Pool across completed hands at this table.
+    /// Kept strictly server-side (never exposed in `PlayerView`); returned only to Owners/Managers via ledger APIs.
+    pub club_pool_collected: u64,
 }
 
 impl TableState {
@@ -318,6 +321,7 @@ impl TableState {
             rathole_cooldown_ms: DEFAULT_RATHOLE_COOLDOWN_MS,
             rathole_records: BTreeMap::new(),
             table_player_net: BTreeMap::new(),
+            club_pool_collected: 0,
         })
     }
 
@@ -438,10 +442,13 @@ impl TableState {
         seat_chips + pot_chips
     }
 
-    /// Check the fundamental chip conservation invariant (`on_table == total_in - total_out`).
+    /// Check the fundamental chip conservation invariant (`on_table + club_pool_collected == total_in - total_out`).
     pub fn is_chip_conserved(&self) -> bool {
         self.total_in >= self.total_out
-            && self.total_chips_on_table() == self.total_in - self.total_out
+            && self
+                .total_chips_on_table()
+                .saturating_add(self.club_pool_collected)
+                == self.total_in - self.total_out
     }
 
     /// Project a strictly redacted [`PlayerView`] for `viewer` (no deck, no unrevealed opponent hole cards).

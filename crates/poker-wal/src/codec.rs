@@ -15,6 +15,7 @@ const SNAPSHOT_MAGIC_V1: [u8; 4] = *b"PWS1";
 const SNAPSHOT_MAGIC_V2: [u8; 4] = *b"PWS2";
 const SNAPSHOT_MAGIC_V3: [u8; 4] = *b"PWS3";
 const SNAPSHOT_MAGIC_V4: [u8; 4] = *b"PWS4";
+const SNAPSHOT_MAGIC_V5: [u8; 4] = *b"PWS5";
 const WAL_FRAME_MAGIC_V1: [u8; 4] = *b"PWF1";
 const WAL_FRAME_MAGIC_V2: [u8; 4] = *b"PWF2";
 const MAX_SNAPSHOT_UNCOMPRESSED_LEN: usize = 16 * 1024 * 1024;
@@ -59,7 +60,7 @@ pub fn encode_snapshot(data: &WalSnapshotData) -> Result<Vec<u8>, WalError> {
         ));
     }
     let mut raw = Vec::new();
-    raw.extend_from_slice(&SNAPSHOT_MAGIC_V4);
+    raw.extend_from_slice(&SNAPSHOT_MAGIC_V5);
     write_u64(&mut raw, data.wal_seq);
     write_u64(&mut raw, data.timestamp_ms);
     write_table_state_base(&mut raw, &data.base_state);
@@ -100,7 +101,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
     let raw = decompress_bytes(body)?;
     let mut cur = Cursor::new(&raw);
     let magic = cur.read_fixed::<4>()?;
-    let version = if magic == SNAPSHOT_MAGIC_V4 {
+    let version = if magic == SNAPSHOT_MAGIC_V5 {
+        5
+    } else if magic == SNAPSHOT_MAGIC_V4 {
         4
     } else if magic == SNAPSHOT_MAGIC_V3 {
         3
@@ -484,6 +487,10 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    fn read_u16(&mut self) -> Result<u16, WalError> {
+        Ok(u16::from_le_bytes(self.read_fixed::<2>()?))
+    }
+
     fn read_u32(&mut self) -> Result<u32, WalError> {
         Ok(u32::from_le_bytes(self.read_fixed::<4>()?))
     }
@@ -525,6 +532,10 @@ fn write_u8(buf: &mut Vec<u8>, v: u8) {
 
 fn write_bool(buf: &mut Vec<u8>, v: bool) {
     buf.push(u8::from(v));
+}
+
+fn write_u16(buf: &mut Vec<u8>, v: u16) {
+    buf.extend_from_slice(&v.to_le_bytes());
 }
 
 fn write_u32(buf: &mut Vec<u8>, v: u32) {
@@ -718,6 +729,9 @@ fn write_table_config(buf: &mut Vec<u8>, cfg: &TableConfig) {
     write_bool(buf, cfg.allow_rabbit_hunt);
     write_bool(buf, cfg.require_buyin_approval);
     write_u8(buf, cfg.timebank_max_chips);
+    write_u16(buf, cfg.club_pool_bps);
+    write_u64(buf, cfg.club_pool_cap_chips);
+    write_bool(buf, cfg.club_pool_no_flop_no_drop);
 }
 
 fn read_table_config(cur: &mut Cursor<'_>, version: u8) -> Result<TableConfig, WalError> {
@@ -756,6 +770,11 @@ fn read_table_config(cur: &mut Cursor<'_>, version: u8) -> Result<TableConfig, W
     } else {
         (false, if timebank_initial_ms > 0 { 3 } else { 0 })
     };
+    let (club_pool_bps, club_pool_cap_chips, club_pool_no_flop_no_drop) = if version >= 5 {
+        (cur.read_u16()?, cur.read_u64()?, cur.read_bool()?)
+    } else {
+        (0, 0, true)
+    };
 
     Ok(TableConfig {
         variant,
@@ -777,6 +796,9 @@ fn read_table_config(cur: &mut Cursor<'_>, version: u8) -> Result<TableConfig, W
         bomb_pot_rule,
         allow_rabbit_hunt,
         require_buyin_approval,
+        club_pool_bps,
+        club_pool_cap_chips,
+        club_pool_no_flop_no_drop,
     })
 }
 
@@ -1256,6 +1278,7 @@ fn write_table_state_base(buf: &mut Vec<u8>, state: &TableState) {
         write_u64(buf, uid.0);
         write_i64(buf, net);
     }
+    write_u64(buf, state.club_pool_collected);
 }
 
 fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState, WalError> {
@@ -1348,6 +1371,8 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         )
     };
 
+    let club_pool_collected = if version >= 5 { cur.read_u64()? } else { 0 };
+
     Ok(TableState {
         table_id,
         club_id,
@@ -1374,6 +1399,7 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         rathole_cooldown_ms,
         rathole_records,
         table_player_net,
+        club_pool_collected,
     })
 }
 
@@ -1535,6 +1561,9 @@ mod v4_ledger_snapshot_tests {
             allow_rabbit_hunt: true,
             bomb_pot_rule: None,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         };
         let mut state = TableState::new(TableId(99), None, cfg).expect("table");
         let p1 = UserId(1);

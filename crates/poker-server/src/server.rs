@@ -278,6 +278,8 @@ pub struct TerminatedTableRecord {
     pub sessions: Vec<TableLedgerSessionEntry>,
     /// Termination timestamp in milliseconds.
     pub terminated_at_ms: u64,
+    /// Cumulative virtual play chips collected into the Club Pool at termination.
+    pub club_pool_collected: u64,
 }
 
 #[derive(Default)]
@@ -978,6 +980,9 @@ impl ServerHandle {
             bomb_pot_rule: None,
             allow_rabbit_hunt: true,
             require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
         };
 
         let meta = TableMetadata {
@@ -1357,7 +1362,7 @@ impl ServerHandle {
         let billing = Arc::clone(&self.services.billing);
         let pg_tables = self.pg_tables.clone();
         let on_finalized: TableFinalizedHook = Arc::new(
-            move |tid, newly_flushed, all_sessions, terminated_at_ms| {
+            move |tid, newly_flushed, all_sessions, terminated_at_ms, club_pool_collected| {
                 let registry = Arc::clone(&registry);
                 let billing = Arc::clone(&billing);
                 let pg_tables = pg_tables.clone();
@@ -1379,6 +1384,7 @@ impl ServerHandle {
                                 config,
                                 sessions: all_sessions,
                                 terminated_at_ms,
+                                club_pool_collected,
                             },
                         );
                         guard.tables.len()
@@ -1408,6 +1414,12 @@ impl ServerHandle {
                                     tid.0, entry.user_id.0, err
                                 );
                             }
+                        }
+                        if let Err(err) = pg.update_club_pool_collected(tid, club_pool_collected).await {
+                            eprintln!(
+                                "[poker-server] failed to persist club_pool_collected for table {}: {}",
+                                tid.0, err
+                            );
                         }
                         if let Err(err) = pg.mark_table_terminated(tid, terminated_at_ms).await {
                             eprintln!(
