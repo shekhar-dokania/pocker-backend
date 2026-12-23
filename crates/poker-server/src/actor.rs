@@ -665,6 +665,9 @@ pub enum ActorInput {
     },
 }
 
+/// Bounded mailbox capacity for each [`TableActor`] (`SEC-26`).
+pub const ACTOR_CHANNEL_CAPACITY: usize = 1024;
+
 /// Handle to a running single-writer [`TableActor`].
 #[derive(Clone)]
 pub struct TableActorHandle {
@@ -672,8 +675,8 @@ pub struct TableActorHandle {
     pub table_id: TableId,
     /// Metadata snapshot.
     pub metadata: TableMetadata,
-    /// Channel to send messages to the actor task.
-    pub tx: tokio_mpsc::UnboundedSender<ActorInput>,
+    /// Bounded channel to send messages to the actor task.
+    pub tx: tokio_mpsc::Sender<ActorInput>,
     /// Flag indicating whether the actor crashed or stopped.
     pub alive: Arc<AtomicBool>,
 }
@@ -687,7 +690,7 @@ impl TableActorHandle {
     ) -> Result<Vec<EngineEvent>, String> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(ActorInput::EngineCmd {
+            .try_send(ActorInput::EngineCmd {
                 cmd,
                 timestamp_ms,
                 reply,
@@ -705,7 +708,7 @@ impl TableActorHandle {
     ) -> Result<Vec<EngineEvent>, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::EngineCmdAsync {
+            .try_send(ActorInput::EngineCmdAsync {
                 cmd,
                 timestamp_ms,
                 reply,
@@ -723,7 +726,7 @@ impl TableActorHandle {
     ) -> Result<Vec<EngineEvent>, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::StartHandWithCeremony {
+            .try_send(ActorInput::StartHandWithCeremony {
                 force_bomb_pot,
                 timestamp_ms,
                 reply,
@@ -736,7 +739,7 @@ impl TableActorHandle {
     /// Override per-phase commit/reveal ceremony timeout in milliseconds (testing hook).
     pub fn set_seed_ceremony_timeout_ms(&self, timeout_ms: u64) -> Result<(), String> {
         self.tx
-            .send(ActorInput::SetSeedCeremonyTimeoutMs { timeout_ms })
+            .try_send(ActorInput::SetSeedCeremonyTimeoutMs { timeout_ms })
             .map_err(|_| "table actor offline".to_owned())
     }
 
@@ -744,7 +747,7 @@ impl TableActorHandle {
     pub fn project_view(&self, viewer: Option<UserId>) -> Result<PlayerView, String> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(ActorInput::ProjectView { viewer, reply })
+            .try_send(ActorInput::ProjectView { viewer, reply })
             .map_err(|_| "table actor offline".to_owned())?;
         rx.recv()
             .map_err(|_| "table actor dropped reply".to_owned())
@@ -754,7 +757,7 @@ impl TableActorHandle {
     pub async fn project_view_async(&self, viewer: Option<UserId>) -> Result<PlayerView, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::ProjectViewAsync { viewer, reply })
+            .try_send(ActorInput::ProjectViewAsync { viewer, reply })
             .map_err(|_| "table actor offline".to_owned())?;
         rx.await.map_err(|_| "table actor dropped reply".to_owned())
     }
@@ -767,7 +770,7 @@ impl TableActorHandle {
     ) -> Result<TickOutcome, String> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(ActorInput::TriggerBillingTick {
+            .try_send(ActorInput::TriggerBillingTick {
                 tick_index,
                 now_secs,
                 reply,
@@ -781,7 +784,7 @@ impl TableActorHandle {
     pub fn diagnostics(&self) -> Result<(u64, u64), String> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(ActorInput::Diagnostics { reply })
+            .try_send(ActorInput::Diagnostics { reply })
             .map_err(|_| "table actor offline".to_owned())?;
         rx.recv()
             .map_err(|_| "table actor dropped reply".to_owned())
@@ -791,7 +794,7 @@ impl TableActorHandle {
     pub async fn snapshot_ledger_async(&self) -> Result<TableLedgerSnapshot, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::SnapshotLedger { reply })
+            .try_send(ActorInput::SnapshotLedger { reply })
             .map_err(|_| "table actor offline".to_owned())?;
         rx.await
             .map_err(|_| "table actor dropped ledger reply".to_owned())
@@ -804,7 +807,7 @@ impl TableActorHandle {
     ) -> Result<TerminateTableOutcome, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::RequestTerminate {
+            .try_send(ActorInput::RequestTerminate {
                 on_finalized,
                 reply,
             })
@@ -815,7 +818,9 @@ impl TableActorHandle {
 
     /// Override per-step all-in runout pacing for this actor (`Some(0)` disables staging).
     pub fn set_all_in_runout_step_ms(&self, step_ms: Option<u64>) {
-        let _ = self.tx.send(ActorInput::SetAllInRunoutStepMs { step_ms });
+        let _ = self
+            .tx
+            .try_send(ActorInput::SetAllInRunoutStepMs { step_ms });
     }
 
     /// Submit a pending buy-in or reload request awaiting floor approval.
@@ -830,7 +835,7 @@ impl TableActorHandle {
     ) -> Result<PendingChipRequest, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::SubmitChipRequest {
+            .try_send(ActorInput::SubmitChipRequest {
                 kind,
                 user_id,
                 display_name,
@@ -848,7 +853,7 @@ impl TableActorHandle {
     pub async fn list_chip_requests_async(&self) -> Result<Vec<PendingChipRequest>, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::ListChipRequests { reply })
+            .try_send(ActorInput::ListChipRequests { reply })
             .map_err(|_| "table actor offline".to_owned())?;
         rx.await
             .map_err(|_| "table actor dropped list chip requests reply".to_owned())
@@ -864,7 +869,7 @@ impl TableActorHandle {
     ) -> Result<DecidedChipRequest, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::DecideChipRequest {
+            .try_send(ActorInput::DecideChipRequest {
                 request_id,
                 actor_id,
                 approve,
@@ -879,20 +884,20 @@ impl TableActorHandle {
     /// Crash the actor loop immediately (simulating worker `SIGKILL`).
     pub fn crash(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        let _ = self.tx.send(ActorInput::CrashImmediately);
+        let _ = self.tx.try_send(ActorInput::CrashImmediately);
     }
 
     /// Gracefully shut down the actor.
     pub fn shutdown(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        let _ = self.tx.send(ActorInput::Shutdown);
+        let _ = self.tx.try_send(ActorInput::Shutdown);
     }
 
     /// Gracefully flush WAL state and shut down the actor asynchronously.
     pub async fn shutdown_and_flush(&self) {
         self.alive.store(false, Ordering::SeqCst);
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(ActorInput::FlushAndShutdown { reply }).is_ok() {
+        if self.tx.send(ActorInput::FlushAndShutdown { reply }).await.is_ok() {
             let _ = rx.await;
         }
     }
@@ -903,7 +908,7 @@ impl TableActorHandle {
         opponents: Vec<crate::quick_seat_bots::InitialQuickSeatOpponent>,
         human_billing: (UserId, poker_billing::TableId),
     ) {
-        let _ = self.tx.send(ActorInput::RegisterQuickSeatInitialRoster {
+        let _ = self.tx.try_send(ActorInput::RegisterQuickSeatInitialRoster {
             opponents,
             human_billing,
         });
@@ -919,7 +924,7 @@ impl TableActorHandle {
     ) -> Result<QuickSeatJoinOutcome, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::JoinQuickSeatHuman {
+            .try_send(ActorInput::JoinQuickSeatHuman {
                 user_id,
                 display_name,
                 buyin,
@@ -938,7 +943,7 @@ impl TableActorHandle {
     ) -> Result<QuickSeatLeaveOutcome, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::LeaveQuickSeatHuman { user_id, reply })
+            .try_send(ActorInput::LeaveQuickSeatHuman { user_id, reply })
             .map_err(|_| "table actor offline".to_owned())?;
         rx.await
             .map_err(|_| "table actor dropped quick seat leave reply".to_owned())
@@ -948,7 +953,7 @@ impl TableActorHandle {
     pub async fn inspect_quick_seat_match_state_async(&self) -> Result<QuickSeatMatchInfo, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::InspectQuickSeatMatchState { reply })
+            .try_send(ActorInput::InspectQuickSeatMatchState { reply })
             .map_err(|_| "table actor offline".to_owned())?;
         rx.await
             .map_err(|_| "table actor dropped quick seat match state reply".to_owned())
@@ -961,7 +966,7 @@ impl TableActorHandle {
         tournament_name: String,
         hook: TournamentTableEventHook,
     ) {
-        let _ = self.tx.send(ActorInput::AttachTournament {
+        let _ = self.tx.try_send(ActorInput::AttachTournament {
             tournament_id,
             tournament_name,
             hook,
@@ -1051,7 +1056,7 @@ impl TableActorHandle {
     ) -> Result<(u64, String), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::MoveOutTournamentPlayer {
+            .try_send(ActorInput::MoveOutTournamentPlayer {
                 user_id,
                 now_ms,
                 reply,
@@ -1067,7 +1072,7 @@ impl TableActorHandle {
     ) -> Result<TournamentChildTableState, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(ActorInput::InspectTournamentTableState { reply })
+            .try_send(ActorInput::InspectTournamentTableState { reply })
             .map_err(|_| "table actor offline".to_owned())?;
         rx.await
             .map_err(|_| "table actor dropped tournament table state reply".to_owned())
@@ -1080,7 +1085,7 @@ impl TableActorHandle {
         target_user_id: Option<UserId>,
         critical: bool,
     ) {
-        let _ = self.tx.send(ActorInput::BroadcastText {
+        let _ = self.tx.try_send(ActorInput::BroadcastText {
             text,
             target_user_id,
             critical,
@@ -1177,7 +1182,7 @@ fn spawn_actor_loop(
     recovery_info: Option<(u64, u64)>,
     runtime_state: Option<RecoveredRuntimeState>,
 ) -> TableActorHandle {
-    let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio_mpsc::channel(ACTOR_CHANNEL_CAPACITY);
     let weak_tx = tx.downgrade();
     let alive = Arc::new(AtomicBool::new(true));
     let alive_clone = Arc::clone(&alive);
@@ -1397,7 +1402,7 @@ struct TableActor {
     /// Last timestamp when per-player Quick Seat billing was advanced.
     last_quick_seat_billing_ms: u64,
     /// Weak handle to this actor's inbox so async background tasks can deliver results safely.
-    self_tx: Option<tokio_mpsc::WeakUnboundedSender<ActorInput>>,
+    self_tx: Option<tokio_mpsc::WeakSender<ActorInput>>,
     /// Users whose next `PlayerStoodUp` must not emit cash-game ledger closes (tournament moves/removals).
     suppress_ledger_close: HashSet<UserId>,
 }
@@ -4496,7 +4501,7 @@ impl TableActor {
         spawn_task(async move {
             let text = client.generate_reply(&req).await;
             if let Some(tx) = weak_tx.upgrade() {
-                let _ = tx.send(ActorInput::DeliverQuickSeatLlmChat {
+                let _ = tx.try_send(ActorInput::DeliverQuickSeatLlmChat {
                     seat: req.seat,
                     user_id: req.user_id,
                     display_name: req.speaker_name,

@@ -30,9 +30,9 @@ fn deduct_club_pool_from_pots(pots: &mut [Pot], mut remaining: u64) -> u64 {
             break;
         }
         let take = pot.amount.min(remaining);
-        pot.amount -= take;
-        remaining -= take;
-        deducted += take;
+        pot.amount = pot.amount.saturating_sub(take);
+        remaining = remaining.saturating_sub(take);
+        deducted = deducted.saturating_add(take);
     }
     deducted
 }
@@ -67,8 +67,8 @@ pub fn return_uncalled_bet(seats: &mut [Option<SeatState>]) -> Option<EngineEven
     let seat_idx = top_seat?;
     if let Some(s) = seats[seat_idx as usize].as_mut() {
         if !s.folded {
-            s.total_committed -= excess;
-            s.stack += excess;
+            s.total_committed = s.total_committed.saturating_sub(excess);
+            s.stack = s.stack.checked_add(excess).unwrap_or(u64::MAX);
             // If they had been marked all-in on an uncalled push, they now have chips again.
             if s.stack > 0 {
                 s.all_in = false;
@@ -114,11 +114,11 @@ pub fn rebuild_pots(seats: &[Option<SeatState>], dead_pot: u64) -> Vec<Pot> {
             }
         }
 
-        let amount = band * count;
+        let amount = u64::try_from(u128::from(band) * u128::from(count)).unwrap_or(u64::MAX);
         if amount > 0 {
             if eligible.is_empty() {
                 if let Some(last) = pots.last_mut() {
-                    last.amount += amount;
+                    last.amount = last.amount.saturating_add(amount);
                 } else {
                     let fallback: Vec<u8> = seats
                         .iter()
@@ -136,7 +136,7 @@ pub fn rebuild_pots(seats: &[Option<SeatState>], dead_pot: u64) -> Vec<Pot> {
                 }
             } else if let Some(last) = pots.last_mut() {
                 if last.eligible_seats == eligible {
-                    last.amount += amount;
+                    last.amount = last.amount.saturating_add(amount);
                 } else {
                     pots.push(Pot {
                         amount,
@@ -155,7 +155,7 @@ pub fn rebuild_pots(seats: &[Option<SeatState>], dead_pot: u64) -> Vec<Pot> {
 
     if dead_pot > 0 {
         if let Some(main_pot) = pots.first_mut() {
-            main_pot.amount += dead_pot;
+            main_pot.amount = main_pot.amount.saturating_add(dead_pot);
         } else {
             let eligible: Vec<u8> = seats
                 .iter()
@@ -265,7 +265,13 @@ pub fn settle_uncontested(
     hand.dead_pot = 0;
 
     let saw_flop = !hand.board_a.is_empty();
-    let total_pot: u64 = hand.pots.iter().map(|p| p.amount).sum();
+    let total_pot: u64 = u64::try_from(
+        hand.pots
+            .iter()
+            .map(|p| u128::from(p.amount))
+            .sum::<u128>(),
+    )
+    .unwrap_or(u64::MAX);
     let pool_fee = compute_club_pool_deduction(config, total_pot, saw_flop);
     let pool_deducted = deduct_club_pool_from_pots(&mut hand.pots, pool_fee);
 
@@ -281,7 +287,7 @@ pub fn settle_uncontested(
             continue;
         }
         if let Some(s) = seats[winner_seat as usize].as_mut() {
-            s.stack += pot.amount;
+            s.stack = s.stack.checked_add(pot.amount).unwrap_or(u64::MAX);
         }
         pot_winners.push((pot.eligible_seats.clone(), vec![winner_id]));
         awards.push(PotAwardDetail {
@@ -329,7 +335,13 @@ pub fn settle_showdown(
     hand.dead_pot = 0;
 
     let saw_flop = !hand.board_a.is_empty();
-    let total_pot: u64 = hand.pots.iter().map(|p| p.amount).sum();
+    let total_pot: u64 = u64::try_from(
+        hand.pots
+            .iter()
+            .map(|p| u128::from(p.amount))
+            .sum::<u128>(),
+    )
+    .unwrap_or(u64::MAX);
     let pool_fee = compute_club_pool_deduction(config, total_pot, saw_flop);
     let pool_deducted = deduct_club_pool_from_pots(&mut hand.pots, pool_fee);
 
@@ -389,7 +401,7 @@ pub fn settle_showdown(
                     distribute_amount_clockwise(half_amt, &winners, hand.dealer_seat, max_seats);
                 for (seat, amt) in payouts {
                     if let Some(s) = seats[seat as usize].as_mut() {
-                        s.stack += amt;
+                        s.stack = s.stack.checked_add(amt).unwrap_or(u64::MAX);
                         let player_id = s.player_id;
                         winners_for_pot.push(player_id);
                         if !won_any_pot_seats.contains(&seat) {
@@ -421,7 +433,7 @@ pub fn settle_showdown(
                 distribute_amount_clockwise(pot.amount, &winners, hand.dealer_seat, max_seats);
             for (seat, amt) in payouts {
                 if let Some(s) = seats[seat as usize].as_mut() {
-                    s.stack += amt;
+                    s.stack = s.stack.checked_add(amt).unwrap_or(u64::MAX);
                     let player_id = s.player_id;
                     winners_for_pot.push(player_id);
                     if !won_any_pot_seats.contains(&seat) {

@@ -131,8 +131,84 @@ struct ApiState {
     stats: Arc<crate::stats::StatsService>,
     rate_limiter: Arc<IpRateLimiter>,
     redeem_limiter: Arc<RedeemRateLimiter>,
+    stats_user_limiter: Arc<UserRateLimiter>,
+    admin_limiter: Arc<IpRateLimiter>,
     ws_limits: Arc<WsConnectionLimiter>,
     png_export_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+/// Normalizes IPv4 addresses directly and collapses IPv6 addresses to their `/64` prefix
+/// (`SEC-26`) so an attacker cannot bypass per-IP rate or connection limits by rotating IID bits.
+fn normalize_ip_prefix(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                std::net::IpAddr::V4(mapped)
+            } else {
+                let segs = v6.segments();
+                std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                    segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
+                ))
+            }
+        }
+    }
+}
+
+struct UserRateLimiter {
+    limit_per_min: u32,
+    buckets: Mutex<HashMap<u64, RateWindow>>,
+}
+
+impl UserRateLimiter {
+    fn new(limit_per_min: u32) -> Self {
+        Self {
+            limit_per_min: limit_per_min.max(1),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, user_id: u64) -> bool {
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if !rate_window_allows(&guard, &user_id, self.limit_per_min, now) {
+            return false;
+        }
+        rate_window_record(&mut guard, user_id, now);
+        true
+    }
+}
+
+/// Per-socket WebSocket inbound token-bucket limiter (`SEC-26`: 20 msg/s sustained, burst 40).
+struct WsMsgTokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl WsMsgTokenBucket {
+    fn new(rate_per_sec: f64, burst: f64) -> Self {
+        Self {
+            tokens: burst,
+            capacity: burst,
+            refill_per_sec: rate_per_sec,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn try_consume(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 const MAX_GLOBAL_WS_CONNECTIONS: usize = 1_000;
@@ -164,6 +240,7 @@ impl WsConnectionLimiter {
     }
 
     fn try_acquire(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<WsConnectionGuard> {
+        let ip = normalize_ip_prefix(ip);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ip_count = g.per_ip.get(&ip).copied().unwrap_or(0);
         if g.global >= self.max_global || ip_count >= self.max_per_ip {
@@ -270,6 +347,7 @@ impl IpRateLimiter {
     }
 
     fn allow(&self, ip: std::net::IpAddr) -> bool {
+        let ip = normalize_ip_prefix(ip);
         let now = Instant::now();
         let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if !rate_window_allows(&guard, &ip, self.limit_per_min, now) {
@@ -300,6 +378,7 @@ impl RedeemRateLimiter {
     }
 
     fn allow(&self, owner_id: u64, ip: std::net::IpAddr) -> bool {
+        let ip = normalize_ip_prefix(ip);
         let now = Instant::now();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !rate_window_allows(&guard.owners, &owner_id, self.limit_per_min, now)
@@ -308,6 +387,17 @@ impl RedeemRateLimiter {
             return false;
         }
         rate_window_record(&mut guard.owners, owner_id, now);
+        rate_window_record(&mut guard.ips, ip, now);
+        true
+    }
+
+    fn allow_ip(&self, ip: std::net::IpAddr) -> bool {
+        let ip = normalize_ip_prefix(ip);
+        let now = Instant::now();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !rate_window_allows(&guard.ips, &ip, self.limit_per_min, now) {
+            return false;
+        }
         rate_window_record(&mut guard.ips, ip, now);
         true
     }
@@ -767,6 +857,8 @@ pub fn build_router(
     let prometheus = extras.prometheus.unwrap_or_else(telemetry::init_prometheus);
     let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit_rpm));
     let redeem_limiter = Arc::new(RedeemRateLimiter::new(config.redeem_rate_limit_rpm));
+    let stats_user_limiter = Arc::new(UserRateLimiter::new(15));
+    let admin_limiter = Arc::new(IpRateLimiter::new(5));
     let ws_limits = Arc::new(WsConnectionLimiter::new(
         MAX_GLOBAL_WS_CONNECTIONS,
         MAX_PER_IP_WS_CONNECTIONS,
@@ -824,6 +916,8 @@ pub fn build_router(
         stats,
         rate_limiter,
         redeem_limiter,
+        stats_user_limiter,
+        admin_limiter,
         ws_limits,
         png_export_semaphore,
     };
@@ -1111,6 +1205,7 @@ pub fn build_router(
             post(submit_diagnostic_report_handler),
         )
         .route_layer(middleware::from_fn(http_metrics_middleware))
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(middleware::from_fn_with_state(
@@ -1177,13 +1272,45 @@ async fn http_metrics_middleware(req: Request<Body>, next: Next) -> Response {
     resp
 }
 
+async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    let is_html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"));
+    if is_html {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+        );
+    }
+    resp
+}
+
 async fn rate_limit_middleware(
     State(state): State<ApiState>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if path == "/healthz" || path == "/health" || path == "/readyz" || path == "/metrics" {
+    // Health probes remain exempt; `/metrics` is now rate-limited (`SEC-24`).
+    if path == "/healthz" || path == "/health" || path == "/readyz" {
         return next.run(req).await;
     }
 
@@ -1486,18 +1613,9 @@ async fn healthz_handler(State(state): State<ApiState>) -> impl IntoResponse {
 }
 
 fn extract_client_ip(req: &Request<Body>, tls_mode: crate::config::TlsMode) -> std::net::IpAddr {
+    // SEC-26: Trust strictly Fly-Client-IP when behind Fly Proxy (no spoofable fallback headers).
     if tls_mode == crate::config::TlsMode::Proxy {
-        if let Some(ip) = parse_ip_header(req.headers(), "fly-client-ip")
-            .or_else(|| parse_ip_header(req.headers(), "cf-connecting-ip"))
-            .or_else(|| parse_ip_header(req.headers(), "x-real-ip"))
-            .or_else(|| {
-                req.headers()
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
-                    .and_then(|first| first.trim().parse::<std::net::IpAddr>().ok())
-            })
-        {
+        if let Some(ip) = parse_ip_header(req.headers(), "fly-client-ip") {
             return ip;
         }
     }
@@ -1539,7 +1657,26 @@ async fn readyz_handler(State(state): State<ApiState>) -> Response {
         .into_response()
 }
 
-async fn metrics_handler(State(state): State<ApiState>) -> impl IntoResponse {
+async fn metrics_handler(headers: HeaderMap, State(state): State<ApiState>) -> Response {
+    // SEC-24: Gate `/metrics` behind optional bearer `POKER_METRICS_TOKEN`.
+    if let Some(expected) = state.config.metrics_token.as_deref() {
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| {
+                s.strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+            })
+            .map(str::trim);
+        if !provided.is_some_and(|tok| constant_time_eq(expected.as_bytes(), tok.as_bytes())) {
+            return ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "metrics endpoint requires valid bearer token",
+            )
+            .into_response();
+        }
+    }
     telemetry::record_tables_active(state.handle.active_table_count());
     telemetry::record_quick_seat_tables_active(state.handle.quick_seat_table_count());
     if let Some(probe) = &state.pg_pool_stats {
@@ -1555,6 +1692,7 @@ async fn metrics_handler(State(state): State<ApiState>) -> impl IntoResponse {
         )],
         body,
     )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1685,9 +1823,21 @@ async fn handle_tournament_observer_ws(
     let conn_id = handle.allocate_conn_id();
     let outbound = BoundedWsOutbound::new();
     crate::telemetry::inc_ws_connections();
-    tournaments
+    if !tournaments
         .register_observer(tournament_id, conn_id, Some(user_id), outbound.clone())
-        .await;
+        .await
+    {
+        telemetry::inc_ws_upgrade_error("observer_limit_reached");
+        let _ = socket
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1008u16,
+                reason: "observer_limit_reached".into(),
+            })))
+            .await;
+        outbound.close();
+        crate::telemetry::dec_ws_connections();
+        return;
+    }
     let ping_every = crate::ws::ws_keepalive_interval();
     let mut ping_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
@@ -1814,6 +1964,7 @@ async fn handle_axum_ws(
     let outbound = BoundedWsOutbound::new();
     crate::telemetry::inc_ws_connections();
     let mut bound_table: Option<(TableActorHandle, UserId)> = None;
+    let mut msg_limiter = WsMsgTokenBucket::new(20.0, 40.0);
     let ping_every = crate::ws::ws_keepalive_interval();
     let mut ping_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
@@ -1877,11 +2028,29 @@ async fn handle_axum_ws(
             inbound = socket.recv() => {
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) => {
+                        if !msg_limiter.try_consume() {
+                            telemetry::inc_rate_limit_rejected("ws_msg");
+                            let _ = socket
+                                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: 1008u16,
+                                    reason: "rate_limited".into(),
+                                })))
+                                .await;
+                            outbound.close();
+                            break;
+                        }
                         let Ok(env) = ClientEnvelope::decode(&bytes) else {
                             continue;
                         };
                         let start = Instant::now();
                         if let Some(ClientPayload::Join(join)) = &env.payload {
+                            // SEC-26: Detach prior actor cleanly on duplicate Join to prevent orphaned seats/listeners.
+                            if let Some((prev_actor, prev_uid)) = bound_table.take() {
+                                let _ = prev_actor.tx.try_send(ActorInput::ClientDisconnected {
+                                    conn_id,
+                                    user_id: prev_uid,
+                                });
+                            }
                             match handle
                                 .authenticate_and_join_ws(conn_id, join.clone(), &outbound)
                                 .await
@@ -1913,7 +2082,7 @@ async fn handle_axum_ws(
                                 }
                             }
                         } else if let Some((ref actor, uid)) = bound_table {
-                            let _ = actor.tx.send(ActorInput::ClientEnvelope {
+                            let _ = actor.tx.try_send(ActorInput::ClientEnvelope {
                                 conn_id,
                                 user_id: uid,
                                 env,
@@ -1936,7 +2105,7 @@ async fn handle_axum_ws(
     outbound.close();
     crate::telemetry::dec_ws_connections();
     if let Some((actor, uid)) = bound_table {
-        let _ = actor.tx.send(ActorInput::ClientDisconnected {
+        let _ = actor.tx.try_send(ActorInput::ClientDisconnected {
             conn_id,
             user_id: uid,
         });
@@ -2626,6 +2795,14 @@ async fn public_table_invite_landing_handler(
     Path(room_code): Path<String>,
     State(state): State<ApiState>,
 ) -> Result<Response, ApiError> {
+    // SEC-17: Reject purely numeric table IDs on the unauthenticated invite landing to stop room_code enumeration.
+    if room_code.trim().chars().all(|c| c.is_ascii_digit()) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "table not found",
+        ));
+    }
     if let Some(replay_resp) = maybe_fly_replay(&state, &headers, &room_code).await? {
         return Ok(replay_resp);
     }
@@ -2635,10 +2812,7 @@ async fn public_table_invite_landing_handler(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
     let meta = state.handle.table_metadata(tid);
     let view = state.handle.project_table_view_async(tid, None).await.ok();
-    let code = meta
-        .as_ref()
-        .and_then(|m| m.room_code.clone())
-        .unwrap_or_else(|| room_code.trim().to_ascii_uppercase());
+    let code = room_code.trim().to_ascii_uppercase();
     let table_name = meta
         .as_ref()
         .map(|m| m.table_name.clone())
@@ -3001,8 +3175,8 @@ async fn close_club_ledger_cycle_handler(
                 "CLUB_LEDGER_CLOSED",
                 Some(club_id),
                 None,
-                format!("Settlement ready • {club_name}"),
-                format!("Ledger period #{archived_id} was closed. View your final settlement."),
+                format!("Cycle summary ready • {club_name}"),
+                format!("Ledger period #{archived_id} was closed. View your final Chips In/Out summary."),
                 serde_json::json!({
                     "archived_period_id": archived_id,
                     "new_period_id": new_id,
@@ -3080,12 +3254,8 @@ async fn get_club_leaderboard_handler(
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    state
-        .handle
-        .services()
-        .clubs
-        .verify_table_join_eligible(AuthClubId(club_id), claims.sub)
-        .await?;
+    // SEC-15: Leaderboard aggregates Chips In/Out/Net Delta and must respect show_ledger_to_all RBAC.
+    authorize_view_club_ledger(&state, club_id, claims.sub).await?;
 
     let window = poker_pg::LeaderboardWindow::from_query(q.window.as_deref()).ok_or_else(|| {
         ApiError::new(
@@ -4637,17 +4807,29 @@ async fn authorize_view_club_ledger(
             .await?;
         Ok(())
     } else {
-        state
-            .handle
-            .services()
-            .clubs
+        let clubs = &state.handle.services().clubs;
+        if clubs
             .authorize_floor_action(
                 AuthClubId(club_id),
                 user_id,
                 FloorPermission::ViewFullLedger,
             )
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        clubs
+            .verify_table_join_eligible(AuthClubId(club_id), user_id)
             .await?;
-        Ok(())
+        if clubs.is_show_ledger_to_all(AuthClubId(club_id)).await {
+            Ok(())
+        } else {
+            Err(poker_clubs::ClubError::Unauthorized(
+                "club ledger is restricted to the owner and managers".to_owned(),
+            )
+            .into())
+        }
     }
 }
 
@@ -4706,7 +4888,8 @@ async fn get_club_settings_handler(
     let settings = pg_club
         .get_club_settings(AuthClubId(club_id), claims.sub)
         .await?;
-    Ok(Json(serde_json::json!({
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let mut resp = serde_json::json!({
         "club_id": settings.club_id.0,
         "name": settings.name,
         "allow_members_to_host": settings.allow_members_to_host,
@@ -4717,11 +4900,17 @@ async fn get_club_settings_handler(
         "allow_run_it_twice": settings.allow_run_it_twice,
         "allow_rabbit_hunt": settings.allow_rabbit_hunt,
         "allow_bomb_pots": settings.allow_bomb_pots,
-        "default_club_pool_bps": settings.default_club_pool_bps,
-        "default_club_pool_cap_chips": settings.default_club_pool_cap_chips,
-        "default_club_pool_no_flop_no_drop": settings.default_club_pool_no_flop_no_drop,
         "allow_opponent_hud": settings.allow_opponent_hud,
-    })))
+    });
+    // SEC-15: Club Pool configuration is strictly Owner/Manager-only.
+    if is_director {
+        resp["default_club_pool_bps"] = serde_json::json!(settings.default_club_pool_bps);
+        resp["default_club_pool_cap_chips"] =
+            serde_json::json!(settings.default_club_pool_cap_chips);
+        resp["default_club_pool_no_flop_no_drop"] =
+            serde_json::json!(settings.default_club_pool_no_flop_no_drop);
+    }
+    Ok(Json(resp))
 }
 
 #[derive(Deserialize, Default)]
@@ -5926,9 +6115,11 @@ async fn launch_standalone_table_handler(
     ))
 }
 
-async fn ensure_club_table_member(
+/// Verifies club membership (or tournament registration) AND standalone/Quick-Seat access (`SEC-18`).
+async fn ensure_table_access(
     state: &ApiState,
     tid: poker_core::TableId,
+    id_or_code: &str,
     user_id: AuthUserId,
 ) -> Result<(), ApiError> {
     if let Some(meta) = state.handle.table_metadata(tid) {
@@ -5940,7 +6131,7 @@ async fn ensure_club_table_member(
                 .verify_table_join_eligible(AuthClubId(cid.0), user_id)
                 .await
             {
-                Ok(_) => {}
+                Ok(_) => return Ok(()),
                 Err(poker_clubs::ClubError::NotAMember(_)) => {
                     if let Some(tourney_id) = meta.tournament_id {
                         if state
@@ -5956,6 +6147,55 @@ async fn ensure_club_table_member(
                 Err(e) => return Err(e.into()),
             }
         }
+        let is_owner = meta.owner_id.0 == user_id.0;
+        if is_owner {
+            return Ok(());
+        }
+        if meta.is_quick_seat {
+            let is_seated = state
+                .handle
+                .project_table_view_async(tid, Some(UserId(user_id.0)))
+                .await
+                .is_ok_and(|v| {
+                    v.seats
+                        .iter()
+                        .flatten()
+                        .any(|s| s.player_id.0 == user_id.0)
+                });
+            if is_seated {
+                return Ok(());
+            }
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Quick Seat table is restricted to its participants.",
+            ));
+        }
+        let has_room_code = meta.room_code.as_deref().is_some_and(|rc| {
+            !rc.is_empty() && rc.eq_ignore_ascii_case(id_or_code.trim())
+        });
+        if has_room_code {
+            return Ok(());
+        }
+        let is_participant = state
+            .handle
+            .project_table_view_async(tid, Some(UserId(user_id.0)))
+            .await
+            .is_ok_and(|v| {
+                v.seats
+                    .iter()
+                    .flatten()
+                    .any(|s| s.player_id.0 == user_id.0)
+                    || v.waitlist.iter().any(|w| w.0 == user_id.0)
+            });
+        if is_participant {
+            return Ok(());
+        }
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "room_code_required",
+            "Enter the room code or join the table first.",
+        ));
     }
     Ok(())
 }
@@ -6520,11 +6760,33 @@ async fn get_table_ledger_handler(
 
     // 1. Check if table is currently running.
     if let Some(tid) = state.handle.resolve_table_id(&id_or_code) {
-        ensure_club_table_member(&state, tid, claims.sub).await?;
         let meta = state
             .handle
             .table_metadata(tid)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+        if let Some(cid) = meta.club_id {
+            // SEC-18: Club table ledger must enforce authorize_view_club_ledger RBAC.
+            // Preserve registered guest participant access on tournament child tables.
+            if let Err(err) = authorize_view_club_ledger(&state, cid.0, claims.sub).await {
+                let allowed_tourney_guest = if err.code == "not_a_club_member" {
+                    if let Some(tourney_id) = meta.tournament_id {
+                        state
+                            .tournaments
+                            .is_tournament_participant(tourney_id as i64, claims.sub.0)
+                            .await
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !allowed_tourney_guest {
+                    return Err(err);
+                }
+            }
+        } else {
+            ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
+        }
         let view = state.handle.project_table_view_async(tid, None).await?;
         let snap = state.handle.snapshot_table_ledger_async(tid).await?;
 
@@ -6572,12 +6834,6 @@ async fn get_table_ledger_handler(
         let club_pool_active = view.config.club_pool_bps > 0 || snap.club_pool_collected > 0;
         let show_club_pool = is_host_or_manager;
         let show_summary_totals = !club_pool_active || is_host_or_manager;
-        let pool_chips = if show_club_pool { snap.club_pool_collected } else { 0 };
-        let net_check = if show_summary_totals {
-            (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64
-        } else {
-            0
-        };
         let mut resp = serde_json::json!({
             "table_id": tid.0,
             "table_name": meta.table_name,
@@ -6590,12 +6846,21 @@ async fn get_table_ledger_handler(
             "big_blind": view.config.big_blind,
             "created_at_ms": meta.created_at_ms,
             "terminated_at_ms": serde_json::Value::Null,
-            "total_buy_in": total_buy_in,
-            "total_chips_out": total_chips_out,
-            "net_check": net_check,
-            "show_summary_totals": show_summary_totals,
             "rows": rows,
         });
+        // SEC-15: Strip summary totals and show_summary_totals oracle when Club Pool is active for non-directors.
+        if show_summary_totals {
+            let pool_chips = if show_club_pool {
+                snap.club_pool_collected
+            } else {
+                0
+            };
+            let net_check =
+                (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64;
+            resp["total_buy_in"] = serde_json::json!(total_buy_in);
+            resp["total_chips_out"] = serde_json::json!(total_chips_out);
+            resp["net_check"] = serde_json::json!(net_check);
+        }
         if show_club_pool {
             resp["total_club_pool_chips"] = serde_json::json!(snap.club_pool_collected);
         }
@@ -6612,17 +6877,26 @@ async fn get_table_ledger_handler(
     if let Some(pg_tables) = &state.pg_tables {
         if let Ok(Some(rec)) = pg_tables.get_table_record(numeric_tid).await {
             if let Some(cid) = rec.club_id {
-                state
-                    .handle
-                    .services()
-                    .clubs
-                    .verify_table_join_eligible(AuthClubId(cid.0), claims.sub)
-                    .await?;
+                authorize_view_club_ledger(&state, cid.0, claims.sub).await?;
             }
             let pg_sessions = pg_tables
                 .list_table_sessions(numeric_tid)
                 .await
                 .unwrap_or_default();
+            if rec.club_id.is_none()
+                && rec.owner_id.0 != claims.sub.0
+                && !pg_sessions.iter().any(|s| s.user_id.0 == claims.sub.0)
+                && !rec
+                    .room_code
+                    .as_deref()
+                    .is_some_and(|rc| !rc.is_empty() && rc.eq_ignore_ascii_case(id_or_code.trim()))
+            {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "You do not have access to this table ledger.",
+                ));
+            }
             let entries: Vec<crate::actor::TableLedgerSessionEntry> = pg_sessions
                 .into_iter()
                 .map(|s| crate::actor::TableLedgerSessionEntry {
@@ -6649,12 +6923,6 @@ async fn get_table_ledger_handler(
             let club_pool_active = rec.config.club_pool_bps > 0 || rec.club_pool_collected > 0;
             let show_club_pool = is_host_or_manager;
             let show_summary_totals = !club_pool_active || is_host_or_manager;
-            let pool_chips = if show_club_pool { rec.club_pool_collected } else { 0 };
-            let net_check = if show_summary_totals {
-                (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64
-            } else {
-                0
-            };
             let mut resp = serde_json::json!({
                 "table_id": rec.table_id.0,
                 "table_name": rec.table_name,
@@ -6667,12 +6935,20 @@ async fn get_table_ledger_handler(
                 "big_blind": rec.config.big_blind,
                 "created_at_ms": rec.created_at_ms,
                 "terminated_at_ms": rec.terminated_at_ms,
-                "total_buy_in": total_buy_in,
-                "total_chips_out": total_chips_out,
-                "net_check": net_check,
-                "show_summary_totals": show_summary_totals,
                 "rows": rows,
             });
+            if show_summary_totals {
+                let pool_chips = if show_club_pool {
+                    rec.club_pool_collected
+                } else {
+                    0
+                };
+                let net_check =
+                    (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64;
+                resp["total_buy_in"] = serde_json::json!(total_buy_in);
+                resp["total_chips_out"] = serde_json::json!(total_chips_out);
+                resp["net_check"] = serde_json::json!(net_check);
+            }
             if show_club_pool {
                 resp["total_club_pool_chips"] = serde_json::json!(rec.club_pool_collected);
             }
@@ -6682,12 +6958,36 @@ async fn get_table_ledger_handler(
 
     if let Some(rec) = state.handle.get_terminated_table_in_memory(numeric_tid) {
         if let Some(cid) = rec.meta.club_id {
-            state
-                .handle
-                .services()
-                .clubs
-                .verify_table_join_eligible(AuthClubId(cid.0), claims.sub)
-                .await?;
+            if let Err(err) = authorize_view_club_ledger(&state, cid.0, claims.sub).await {
+                let allowed_tourney_guest = if err.code == "not_a_club_member" {
+                    if let Some(tourney_id) = rec.meta.tournament_id {
+                        state
+                            .tournaments
+                            .is_tournament_participant(tourney_id as i64, claims.sub.0)
+                            .await
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !allowed_tourney_guest {
+                    return Err(err);
+                }
+            }
+        } else if rec.meta.owner_id.0 != claims.sub.0
+            && !rec.sessions.iter().any(|s| s.user_id.0 == claims.sub.0)
+            && !rec
+                .meta
+                .room_code
+                .as_deref()
+                .is_some_and(|rc| !rc.is_empty() && rc.eq_ignore_ascii_case(id_or_code.trim()))
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "You do not have access to this table ledger.",
+            ));
         }
         let total_buy_in: u64 = rec.sessions.iter().map(|e| e.chips_in).sum();
         let total_chips_out: u64 = rec.sessions.iter().map(|e| e.chips_out).sum();
@@ -6702,12 +7002,6 @@ async fn get_table_ledger_handler(
         let club_pool_active = rec.config.club_pool_bps > 0 || rec.club_pool_collected > 0;
         let show_club_pool = is_host_or_manager;
         let show_summary_totals = !club_pool_active || is_host_or_manager;
-        let pool_chips = if show_club_pool { rec.club_pool_collected } else { 0 };
-        let net_check = if show_summary_totals {
-            (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64
-        } else {
-            0
-        };
         let mut resp = serde_json::json!({
             "table_id": rec.meta.table_id.0,
             "table_name": rec.meta.table_name,
@@ -6720,12 +7014,20 @@ async fn get_table_ledger_handler(
             "big_blind": rec.config.big_blind,
             "created_at_ms": rec.meta.created_at_ms,
             "terminated_at_ms": rec.terminated_at_ms,
-            "total_buy_in": total_buy_in,
-            "total_chips_out": total_chips_out,
-            "net_check": net_check,
-            "show_summary_totals": show_summary_totals,
             "rows": rows,
         });
+        if show_summary_totals {
+            let pool_chips = if show_club_pool {
+                rec.club_pool_collected
+            } else {
+                0
+            };
+            let net_check =
+                (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64;
+            resp["total_buy_in"] = serde_json::json!(total_buy_in);
+            resp["total_chips_out"] = serde_json::json!(total_chips_out);
+            resp["net_check"] = serde_json::json!(net_check);
+        }
         if show_club_pool {
             resp["total_club_pool_chips"] = serde_json::json!(rec.club_pool_collected);
         }
@@ -7287,23 +7589,22 @@ async fn combined_club_ledger_handler(
         .collect();
 
     let show_summary_totals = !any_club_pool_active || show_club_pool;
-    let net_check = if show_summary_totals {
-        (total_chips_out.saturating_add(total_club_pool_chips)) as i64 - total_buy_in as i64
-    } else {
-        0
-    };
     let mut resp = serde_json::json!({
         "club_id": club_id,
         "club_name": club_name,
         "table_count": table_summaries.len(),
         "has_live_tables": has_live_tables,
-        "total_buy_in": total_buy_in,
-        "total_chips_out": total_chips_out,
-        "net_check": net_check,
-        "show_summary_totals": show_summary_totals,
         "tables": table_summaries,
         "rows": player_rows,
     });
+    // SEC-15: Strip summary totals and show_summary_totals oracle when Club Pool is active for non-directors.
+    if show_summary_totals {
+        let net_check =
+            (total_chips_out.saturating_add(total_club_pool_chips)) as i64 - total_buy_in as i64;
+        resp["total_buy_in"] = serde_json::json!(total_buy_in);
+        resp["total_chips_out"] = serde_json::json!(total_chips_out);
+        resp["net_check"] = serde_json::json!(net_check);
+    }
     if show_club_pool {
         resp["total_club_pool_chips"] = serde_json::json!(total_club_pool_chips);
     }
@@ -7347,12 +7648,16 @@ async fn list_active_tables_handler(
     let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
 
     for m in metas {
-        if m.tournament_id.is_some() {
-            continue;
-        }
         let mut preloaded_summary: Option<&UserClubSummary> = None;
         if let Some(cid) = m.club_id {
-            if let Some((eligible, clubs)) = &preloaded_clubs {
+            if m.tournament_id.is_some() {
+                // Tournament child tables can seat non-club guest entrants via invite links;
+                // only populate preloaded_summary for club_name lookup and enforce seated-only
+                // visibility below.
+                if let Some((_, clubs)) = &preloaded_clubs {
+                    preloaded_summary = clubs.get(&cid.0);
+                }
+            } else if let Some((eligible, clubs)) = &preloaded_clubs {
                 if !eligible {
                     continue;
                 }
@@ -7397,8 +7702,11 @@ async fn list_active_tables_handler(
                 .find(|s| s.player_id.0 == claims.sub.0 && !s.leaving_after_hand)
                 .map(|s| s.seat);
             let is_hero_seated = hero_seat.is_some();
+            if m.tournament_id.is_some() && !is_hero_seated {
+                continue;
+            }
             let is_hero_turn = hero_seat.is_some() && view.acting_seat == hero_seat;
-            if m.is_quick_seat {
+            if m.tournament_id.is_none() && m.is_quick_seat {
                 let is_pending = if is_hero_seated {
                     false
                 } else if let Ok(actor) = state.handle.get_actor(m.table_id) {
@@ -7412,7 +7720,7 @@ async fn list_active_tables_handler(
                 if !is_hero_seated && !is_pending {
                     continue;
                 }
-            } else if m.club_id.is_none() {
+            } else if m.tournament_id.is_none() && m.club_id.is_none() {
                 let is_owner_or_launcher =
                     m.owner_id.0 == claims.sub.0 || m.launched_by.0 == claims.sub.0;
                 let participated = ledger_snap
@@ -7423,7 +7731,9 @@ async fn list_active_tables_handler(
                     continue;
                 }
             }
-            let can_terminate = if m.is_quick_seat || m.launched_by.0 == claims.sub.0 {
+            let can_terminate = if m.tournament_id.is_some() {
+                false
+            } else if m.is_quick_seat || m.launched_by.0 == claims.sub.0 {
                 true
             } else {
                 match (m.club_id, preloaded_summary) {
@@ -7481,6 +7791,8 @@ async fn list_active_tables_handler(
                 "can_terminate": can_terminate,
                 "terminating": terminating,
                 "is_quick_seat": m.is_quick_seat,
+                "tournament_id": m.tournament_id,
+                "tournament_name": m.tournament_name,
                 "created_at_ms": m.created_at_ms,
             }));
         }
@@ -7561,6 +7873,8 @@ async fn seat_player_handler(
             if !profile.club_nickname.trim().is_empty() {
                 club_nickname = Some(profile.club_nickname);
             }
+        } else {
+            ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
         }
     }
     let resolved_name = match body
@@ -7694,7 +8008,7 @@ async fn stand_up_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
-    ensure_club_table_member(&state, tid, claims.sub).await?;
+    ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
     state
         .handle
         .apply_table_command_async(
@@ -7731,7 +8045,7 @@ async fn topup_player_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
-    ensure_club_table_member(&state, tid, claims.sub).await?;
+    ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
 
     if body.amount == 0 {
         return Err(ApiError::new(
@@ -8014,7 +8328,7 @@ async fn sit_out_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
-    ensure_club_table_member(&state, tid, claims.sub).await?;
+    ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
     state
         .handle
         .apply_table_command_async(
@@ -8066,7 +8380,32 @@ async fn start_hand_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
-    ensure_club_table_member(&state, tid, claims.sub).await?;
+    ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
+    // SEC-18: Require seated player or floor/owner role to trigger start-hand.
+    let meta = state.handle.table_metadata(tid);
+    let is_floor = match &meta {
+        Some(m) => is_table_floor_authorized(&state, m, claims.sub).await,
+        None => false,
+    };
+    if !is_floor {
+        let is_seated = state
+            .handle
+            .project_table_view_async(tid, Some(UserId(claims.sub.0)))
+            .await
+            .is_ok_and(|v| {
+                v.seats
+                    .iter()
+                    .flatten()
+                    .any(|s| s.player_id.0 == claims.sub.0)
+            });
+        if !is_seated {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only seated players or table floor staff can start a hand.",
+            ));
+        }
+    }
     let events = state
         .handle
         .start_hand_with_ceremony_async(tid, false)
@@ -8097,7 +8436,7 @@ async fn get_table_view_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
-    ensure_club_table_member(&state, tid, claims.sub).await?;
+    ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
     let meta = state.handle.table_metadata(tid);
     let can_terminate = match &meta {
         Some(m) if m.is_quick_seat => true,
@@ -8170,7 +8509,11 @@ async fn list_table_hands_handler(
             poker_core::TableId(num)
         }
     };
-    ensure_club_table_member_any(&state, tid, claims.sub).await?;
+    if state.handle.table_metadata(tid).is_some() {
+        ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
+    } else {
+        ensure_club_table_member_any(&state, tid, claims.sub).await?;
+    }
     let services = state.handle.services();
     services.history_query.flush_pending().await;
     let list = services
@@ -9194,11 +9537,11 @@ struct CreatePromoCodePayload {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    // SEC-24: Hash both inputs with SHA-256 first to eliminate length side-channel.
+    let da = poker_auth::sha256(a);
+    let db = poker_auth::sha256(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in da.iter().zip(db.iter()) {
         diff |= x ^ y;
     }
     diff == 0
@@ -9206,18 +9549,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn create_promo_code_handler(
     headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
     State(state): State<ApiState>,
     Json(body): Json<CreatePromoCodePayload>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let ip = client_ip
+        .map(|Extension(c)| c.0)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !state.admin_limiter.allow(ip) {
+        telemetry::inc_rate_limit_rejected("admin");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many admin requests. Please try again shortly.",
+        ));
+    }
     let header_secret = headers
         .get("x-admin-secret")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // SEC-24: Never allow unauthenticated admin access even when allow_dev_login is enabled.
     let authorized = match &state.config.promo_admin_secret {
         Some(expected) => header_secret
             .is_some_and(|provided| constant_time_eq(expected.as_bytes(), provided.as_bytes())),
-        None => state.config.allow_dev_login,
+        None => false,
     };
     if !authorized {
         return Err(ApiError::new(
@@ -10400,18 +10756,31 @@ struct AdminRemoteConfigUpdatePayload {
 
 async fn put_admin_remote_config_handler(
     headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
     State(state): State<ApiState>,
     Json(raw_body): Json<serde_json::Value>,
 ) -> Result<Response, ApiError> {
+    let ip = client_ip
+        .map(|Extension(c)| c.0)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !state.admin_limiter.allow(ip) {
+        telemetry::inc_rate_limit_rejected("admin");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many admin requests. Please try again shortly.",
+        ));
+    }
     let header_secret = headers
         .get("x-admin-secret")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // SEC-24: Never allow unauthenticated admin access even when allow_dev_login is enabled.
     let authorized = match &state.config.promo_admin_secret {
         Some(expected) => header_secret
             .is_some_and(|provided| constant_time_eq(expected.as_bytes(), provided.as_bytes())),
-        None => state.config.allow_dev_login,
+        None => false,
     };
     if !authorized {
         return Err(ApiError::new(
@@ -10658,9 +11027,21 @@ async fn enrich_tournament_lobby_response(
 }
 
 async fn public_tournament_invite_landing_handler(
+    client_ip: Option<Extension<ClientIp>>,
     Path(invite_code): Path<String>,
     State(state): State<ApiState>,
 ) -> Result<Response, ApiError> {
+    let ip = client_ip
+        .map(|Extension(c)| c.0)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !state.redeem_limiter.allow_ip(ip) {
+        telemetry::inc_rate_limit_rejected("tourney_invite");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many invite lookups. Please try again in a minute.",
+        ));
+    }
     let preview = state
         .tournaments
         .get_public_invite_preview(&invite_code)
@@ -10788,10 +11169,22 @@ async fn public_tournament_invite_landing_handler(
 
 async fn resolve_tournament_invite_handler(
     headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
     Path(invite_code): Path<String>,
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
+    let ip = client_ip
+        .map(|Extension(c)| c.0)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !state.redeem_limiter.allow(claims.sub.0, ip) {
+        telemetry::inc_rate_limit_rejected("tourney_invite");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many invite lookups. Please try again in a minute.",
+        ));
+    }
     let (club_id, tournament_id, _allow_guest) = state
         .tournaments
         .resolve_invite_code(&invite_code)
@@ -10912,6 +11305,25 @@ async fn join_club_from_tournament_handler(
         .await
     {
         return Err(poker_clubs::ClubError::MemberBanned(claims.sub).into());
+    }
+    // SEC-12: Verify tournament actually belongs to path club_id before checking participation.
+    let actual_club_id = state
+        .tournaments
+        .get_tournament_club_id(tournament_id)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "tournament_not_found",
+                "Tournament not found.",
+            )
+        })?;
+    if actual_club_id != club_id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Tournament does not belong to this club.",
+        ));
     }
     if !state
         .tournaments
@@ -11299,6 +11711,11 @@ impl From<crate::stats::StatsServiceError> for ApiError {
                     "You need {required_centi} centi-credits in Hosting Credits (available: {available_centi})."
                 ),
             ),
+            S::WalletDelinquent => Self::new(
+                StatusCode::PAYMENT_REQUIRED,
+                "wallet_delinquent",
+                "Your Hosting Credit wallet is temporarily suspended pending billing resolution.",
+            ),
             S::Internal(m) => {
                 tracing::error!(error = %m, "stats service internal error");
                 Self::new(
@@ -11454,12 +11871,29 @@ async fn get_table_hud_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
-    ensure_club_table_member(&state, tid, claims.sub).await?;
+    ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
     let meta = state.handle.table_metadata(tid);
     let view = state
         .handle
         .project_table_view_async(tid, Some(UserId(claims.sub.0)))
         .await?;
+    // SEC-16: Table HUD requires viewer to be seated at the table (or table owner/floor).
+    let is_seated = view
+        .seats
+        .iter()
+        .flatten()
+        .any(|s| s.player_id.0 == claims.sub.0);
+    let is_floor = match &meta {
+        Some(m) => is_table_floor_authorized(&state, m, claims.sub).await,
+        None => false,
+    };
+    if !is_seated && !is_floor {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Take a seat at this table to view the Table Intel HUD.",
+        ));
+    }
     let club_id = view.club_id.map(|c| c.0).or_else(|| meta.as_ref().and_then(|m| m.club_id.map(|c| c.0)));
     let club_hud_enabled = match club_id {
         Some(cid) => resolve_club_hud_enabled(&state, cid).await,
@@ -11519,15 +11953,81 @@ async fn get_player_stats_handler(
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
     let cfg = require_stats_enabled(&state).await?;
+    // SEC-16: Strict per-user 15 req/min rate limit to prevent club-wide stats scraping.
+    if !state.stats_user_limiter.allow(claims.sub.0) {
+        telemetry::inc_rate_limit_rejected("stats_player");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many player stats lookups. Please try again in a minute.",
+        ));
+    }
     let is_self = claims.sub.0 == target_user_id;
-    let club_hud_enabled = if let Some(cid) = query.club_id {
+    let (club_hud_enabled, show_profit_split) = if let Some(cid) = query.club_id {
         state
             .handle
             .services()
             .clubs
             .verify_table_join_eligible(AuthClubId(cid), claims.sub)
             .await?;
-        resolve_club_hud_enabled(&state, cid).await
+        if !is_self {
+            // SEC-16: Verify target_user_id is an active member of club_id.
+            state
+                .handle
+                .services()
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid), AuthUserId(target_user_id))
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "Player is not an active member of this club.",
+                    )
+                })?;
+            // SEC-16: Require at least 1 shared hand in this club (or currently seated together).
+            let shared = state
+                .stats
+                .has_shared_hands(cid, claims.sub.0, target_user_id)
+                .await
+                .unwrap_or(false);
+            if !shared {
+                let mut seated_together = false;
+                for m in state.handle.list_active_tables() {
+                    if m.club_id.map(|c| c.0) == Some(cid) {
+                        if let Ok(v) = state.handle.project_table_view_async(m.table_id, None).await
+                        {
+                            let has_viewer = v
+                                .seats
+                                .iter()
+                                .flatten()
+                                .any(|s| s.player_id.0 == claims.sub.0);
+                            let has_target = v
+                                .seats
+                                .iter()
+                                .flatten()
+                                .any(|s| s.player_id.0 == target_user_id);
+                            if has_viewer && has_target {
+                                seated_together = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !seated_together {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "shared_hand_required",
+                        "Play at least one hand with this player in the club to view their profile.",
+                    ));
+                }
+            }
+        }
+        let ledger_visible = is_self
+            || authorize_view_club_ledger(&state, cid, claims.sub)
+                .await
+                .is_ok();
+        (resolve_club_hud_enabled(&state, cid).await, ledger_visible)
     } else if !is_self {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -11535,7 +12035,7 @@ async fn get_player_stats_handler(
             "club_id is required when viewing another player's stats",
         ));
     } else {
-        true
+        (true, true)
     };
     let resp = state
         .stats
@@ -11545,6 +12045,7 @@ async fn get_player_stats_handler(
             query.club_id,
             query.variant.as_deref(),
             club_hud_enabled,
+            show_profit_split,
             &cfg,
             now_secs(),
         )

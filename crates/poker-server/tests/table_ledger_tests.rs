@@ -118,6 +118,7 @@ fn table_ledger_and_graceful_end_of_hand_termination() {
     );
     assert_eq!(st, 201, "create table failed: {created}");
     let tid = created["table_id"].as_u64().unwrap();
+    let room_code = created["room_code"].as_str().unwrap();
 
     assert_eq!(
         http_json(
@@ -130,11 +131,12 @@ fn table_ledger_and_graceful_end_of_hand_termination() {
         .0,
         200
     );
+    // SEC-18: Non-owner seating on a standalone table passes the room_code.
     assert_eq!(
         http_json(
             addr,
             "POST",
-            &format!("/v1/tables/{tid}/seat"),
+            &format!("/v1/tables/{room_code}/seat"),
             Some(&jwt2),
             Some(serde_json::json!({ "seat": 1, "buyin": 1000, "display_name": "Bob" })),
         )
@@ -345,6 +347,7 @@ fn table_topup_between_hands_mid_hand_and_max_buyin_cap() {
     );
     assert_eq!(st_create, 201, "created={created}");
     let tid = created["table_id"].as_u64().unwrap();
+    let room_code = created["room_code"].as_str().unwrap();
 
     // Seat Alice with 1000 and Bob with 1000
     let (s1, _) = http_json(
@@ -355,10 +358,11 @@ fn table_topup_between_hands_mid_hand_and_max_buyin_cap() {
         Some(serde_json::json!({ "seat": 0, "buyin": 1000, "display_name": "Alice" })),
     );
     assert_eq!(s1, 200);
+    // SEC-18: Non-owner seating on a standalone table passes the room_code.
     let (s2, _) = http_json(
         addr,
         "POST",
-        &format!("/v1/tables/{tid}/seat"),
+        &format!("/v1/tables/{room_code}/seat"),
         Some(&jwt2),
         Some(serde_json::json!({ "seat": 1, "buyin": 1000, "display_name": "Bob" })),
     );

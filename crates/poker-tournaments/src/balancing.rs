@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
 use poker_core::{TableId, UserId};
+use poker_eval::ChaCha20Rng;
 
 use crate::types::{BalanceMove, TournamentTableState};
 
@@ -25,10 +26,13 @@ pub fn initial_seat_draw(
     }
 
     let mut shuffled = player_ids.to_vec();
-    let mut rng = SplitMix64::new(seed);
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    seed_bytes[8..16].copy_from_slice(&(seed ^ 0xA5A5_5A5A_9E37_79B9).to_le_bytes());
+    let mut rng = ChaCha20Rng::from_seed(seed_bytes);
     if shuffled.len() > 1 {
         for i in (1..shuffled.len()).rev() {
-            let j = rng.next_usize(i + 1);
+            let j = rng.gen_range_u32((i + 1) as u32) as usize;
             shuffled.swap(i, j);
         }
     }
@@ -231,23 +235,43 @@ fn pick_open_destination_seat(table: &TournamentTableState) -> Option<u8> {
     }
 }
 
-/// Deterministic zero-dependency SplitMix64 PRNG for reproducible seat draws.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
+/// Cryptographically strong unbiased seat draw using a full 256-bit seed (`ChaCha20Rng` +
+/// Lemire rejection sampling). Preferred over [`initial_seat_draw`] for live tournaments.
+pub fn initial_seat_draw_with_seed(
+    player_ids: &[UserId],
+    table_size: u8,
+    seed_256: [u8; 32],
+) -> Vec<TournamentTableState> {
+    if player_ids.is_empty() || table_size == 0 {
+        return Vec::new();
     }
 
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+    let mut shuffled = player_ids.to_vec();
+    let mut rng = ChaCha20Rng::from_seed(seed_256);
+    if shuffled.len() > 1 {
+        for i in (1..shuffled.len()).rev() {
+            let j = rng.gen_range_u32((i + 1) as u32) as usize;
+            shuffled.swap(i, j);
+        }
     }
 
-    fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() % (bound as u64)) as usize
+    let num_tables = shuffled.len().div_ceil(usize::from(table_size));
+    let mut tables: Vec<TournamentTableState> = (0..num_tables)
+        .map(|idx| TournamentTableState {
+            table_id: TableId((idx as u64) + 1),
+            table_number: (idx as u32) + 1,
+            table_size,
+            seats: BTreeMap::new(),
+            current_bb_seat: None,
+            hand_in_progress: false,
+        })
+        .collect();
+
+    for (idx, player_id) in shuffled.into_iter().enumerate() {
+        let table_idx = idx % num_tables;
+        let seat_idx = (idx / num_tables) as u8;
+        tables[table_idx].seats.insert(seat_idx, player_id);
     }
+
+    tables
 }

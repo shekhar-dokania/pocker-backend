@@ -13,7 +13,7 @@ use poker_pg::{
     PersistedTournamentTable, PgClubRepo, PgTournamentRepo,
 };
 use poker_tournaments::{
-    compute_payouts, generate_blind_schedule, initial_seat_draw, plan_balance_moves,
+    compute_payouts, generate_blind_schedule, initial_seat_draw_with_seed, plan_balance_moves,
     plan_table_break, resolve_knockout_bounty, BalanceMove, BlindLevel, BlindSpeed, BountyMode,
     PayoutScheme, TournamentConfig, TournamentEntryMode, TournamentStartMode, TournamentStatus,
     TournamentTableState,
@@ -728,6 +728,11 @@ pub struct UserTournamentSummary {
     pub ended_at_ms: Option<u64>,
 }
 
+/// Maximum concurrent lobby WebSocket observer sockets per user per tournament (`SEC-26`).
+const MAX_OBSERVERS_PER_USER_PER_TOURNAMENT: usize = 2;
+/// Maximum concurrent lobby WebSocket observer sockets per tournament (`SEC-26`).
+const MAX_OBSERVERS_PER_TOURNAMENT: usize = 500;
+
 /// Central coordinator managing all active Club Tournaments (MTT + SNG).
 #[derive(Clone)]
 pub struct TournamentManager {
@@ -739,6 +744,7 @@ pub struct TournamentManager {
     pg_club: Option<Arc<PgClubRepo>>,
     next_id: Arc<AtomicI64>,
     state: Arc<TokioMutex<ManagerState>>,
+    seat_locks: Arc<TokioMutex<HashMap<i64, Arc<TokioMutex<()>>>>>,
     event_tx: tokio_mpsc::UnboundedSender<TournamentTableEvent>,
     tick_interval_ms: u64,
 }
@@ -768,6 +774,7 @@ impl TournamentManager {
             pg_club,
             next_id: Arc::new(AtomicI64::new(1)),
             state: Arc::new(TokioMutex::new(ManagerState::default())),
+            seat_locks: Arc::new(TokioMutex::new(HashMap::new())),
             event_tx,
             tick_interval_ms,
         };
@@ -786,19 +793,45 @@ impl TournamentManager {
         Arc::clone(&self.remote_config)
     }
 
-    /// Register a lobby WebSocket observer for `tournament_id`.
+    async fn tournament_seat_lock(&self, tournament_id: i64) -> Arc<TokioMutex<()>> {
+        let mut map = self.seat_locks.lock().await;
+        Arc::clone(
+            map.entry(tournament_id)
+                .or_insert_with(|| Arc::new(TokioMutex::new(()))),
+        )
+    }
+
+    /// Returns the owning `club_id` for `tournament_id`, if present.
+    pub async fn get_tournament_club_id(&self, tournament_id: i64) -> Option<u64> {
+        let g = self.state.lock().await;
+        g.tournaments.get(&tournament_id).map(|t| t.club_id)
+    }
+
+    /// Register a lobby WebSocket observer for `tournament_id` enforcing per-user and per-tournament caps (`SEC-26`).
+    /// Returns `true` if registered, `false` if rejected because a cap was reached.
     pub async fn register_observer(
         &self,
         tournament_id: u64,
         conn_id: ConnId,
         user_id: Option<u64>,
         outbound: BoundedWsOutbound,
-    ) {
+    ) -> bool {
         let mut g = self.state.lock().await;
-        g.observers
-            .entry(tournament_id)
-            .or_default()
-            .insert(conn_id, (user_id, outbound));
+        let map = g.observers.entry(tournament_id).or_default();
+        if map.len() >= MAX_OBSERVERS_PER_TOURNAMENT {
+            return false;
+        }
+        if let Some(uid) = user_id {
+            let user_conns = map
+                .values()
+                .filter(|(existing_uid, _)| *existing_uid == Some(uid))
+                .count();
+            if user_conns >= MAX_OBSERVERS_PER_USER_PER_TOURNAMENT {
+                return false;
+            }
+        }
+        map.insert(conn_id, (user_id, outbound));
+        true
     }
 
     /// Remove a lobby WebSocket observer for `tournament_id`.
@@ -2111,7 +2144,17 @@ impl TournamentManager {
         is_director: bool,
     ) -> Result<Value, TournamentApiError> {
         let t_ms = now_ms();
-        let (seat_info, grant_id, amount, need_reseat, hud_env, persist_rec, ev_to_persist) = {
+        let (
+            table_id_opt,
+            grant_id,
+            rebuy_chips,
+            need_reseat,
+            starting_stack_threshold,
+            club_share,
+            bounty_share,
+            prize_share,
+            buyin_chips,
+        ) = {
             let mut g = self.state.lock().await;
             let rec = g
                 .tournaments
@@ -2132,21 +2175,28 @@ impl TournamentManager {
                     "Tournament is not currently accepting rebuys.".to_owned(),
                 ));
             }
-            if rec.playing_levels_started_count() > rec.config.rebuy_levels {
+            if rec.late_reg_closed
+                || rec.playing_levels_started_count() > rec.config.rebuy_levels
+            {
                 return Err(TournamentApiError::Conflict(
                     "The rebuy period has ended.".to_owned(),
                 ));
             }
-            let (status, stack, table_id) = {
+            let (status, cached_stack, table_id, rebuy_count) = {
                 let entry = rec
                     .entries
                     .get(&user_id)
                     .ok_or_else(|| TournamentApiError::NotFound("Entry not found.".to_owned()))?;
-                (entry.status.clone(), entry.stack_chips, entry.table_id)
+                (
+                    entry.status.clone(),
+                    entry.stack_chips,
+                    entry.table_id,
+                    entry.rebuy_count,
+                )
             };
-            if status == "seated" && stack > rec.config.starting_stack {
+            if rec.config.max_reentries > 0 && rebuy_count >= u32::from(rec.config.max_reentries) {
                 return Err(TournamentApiError::Conflict(
-                    "Stack is above the rebuy threshold.".to_owned(),
+                    "Maximum rebuys reached.".to_owned(),
                 ));
             }
             if !matches!(status.as_str(), "seated" | "eliminated") {
@@ -2154,25 +2204,115 @@ impl TournamentManager {
                     "Player is not eligible for a rebuy.".to_owned(),
                 ));
             }
-
-            let club_share = ((rec.config.buyin_chips as u128)
-                * (rec.config.club_pool_entry_bps as u128)
-                / 10_000) as u64;
-            let prize_share = rec.config.buyin_chips.saturating_sub(club_share);
+            if status == "seated" && cached_stack > rec.config.starting_stack {
+                return Err(TournamentApiError::Conflict(
+                    "Stack is above the rebuy threshold.".to_owned(),
+                ));
+            }
+            let (club_share, bounty_share, prize_share) = split_entry_fee(
+                rec.config.buyin_chips,
+                rec.config.club_pool_entry_bps,
+                rec.config.bounty_mode,
+                rec.config.bounty_chips,
+            )?;
             let rebuy_chips = rec.config.rebuy_chips;
             let need_reseat = status == "eliminated";
+            let gid = rec.next_grant_id;
+            rec.next_grant_id += 1;
+            (
+                table_id,
+                gid,
+                rebuy_chips,
+                need_reseat,
+                rec.config.starting_stack,
+                club_share,
+                bounty_share,
+                prize_share,
+                rec.config.buyin_chips,
+            )
+        };
+
+        // SEC-14: Execute live stack check + actor grant/reseat BEFORE committing pool accounting.
+        if need_reseat {
+            {
+                let mut g = self.state.lock().await;
+                if let Some(rec) = g.tournaments.get_mut(&tournament_id) {
+                    if let Some(e) = rec.entries.get_mut(&user_id) {
+                        if e.status != "eliminated" {
+                            return Err(TournamentApiError::Conflict(
+                                "Player is no longer eligible for a rebuy.".to_owned(),
+                            ));
+                        }
+                        e.stack_chips = rebuy_chips;
+                        e.current_bounty_chips = bounty_share;
+                    }
+                }
+            }
+            if let Err(err) = self
+                .seat_late_or_reentry_player(tournament_id, user_id)
+                .await
+            {
+                let mut g = self.state.lock().await;
+                if let Some(rec) = g.tournaments.get_mut(&tournament_id) {
+                    if let Some(e) = rec.entries.get_mut(&user_id) {
+                        e.stack_chips = 0;
+                        e.current_bounty_chips = 0;
+                    }
+                }
+                return Err(err);
+            }
+        } else if let Some(tid) = table_id_opt {
+            let actor = self
+                .handle
+                .get_table_actor(TableId(tid))
+                .map_err(|e| TournamentApiError::Internal(e.to_string()))?;
+            let live_st = actor
+                .inspect_tournament_table_state_async()
+                .await
+                .map_err(TournamentApiError::Conflict)?;
+            let live_stack = live_st
+                .seats
+                .iter()
+                .find(|(_, uid, _, _)| uid.0 == user_id)
+                .map(|(_, _, _, stk)| *stk)
+                .ok_or_else(|| {
+                    TournamentApiError::Conflict("Player is not currently seated at table.".to_owned())
+                })?;
+            if live_stack > starting_stack_threshold {
+                return Err(TournamentApiError::Conflict(
+                    "Stack is above the rebuy threshold.".to_owned(),
+                ));
+            }
+            actor
+                .apply_tournament_stack_grant_async(
+                    UserId(user_id),
+                    rebuy_chips,
+                    GrantId(0xC000_0000_0000_0000 | (grant_id & 0x0FFF_FFFF_FFFF_FFFF)),
+                    t_ms,
+                )
+                .await
+                .map_err(TournamentApiError::Conflict)?;
+        }
+
+        let (hud_env, persist_rec, ev_to_persist) = {
+            let mut g = self.state.lock().await;
+            let rec = g
+                .tournaments
+                .get_mut(&tournament_id)
+                .filter(|t| t.club_id == club_id)
+                .ok_or_else(|| TournamentApiError::NotFound("Tournament not found.".to_owned()))?;
             let display_name = {
                 let Some(e) = rec.entries.get_mut(&user_id) else {
                     return Err(TournamentApiError::NotFound("Entry not found.".to_owned()));
                 };
                 e.rebuy_count = e.rebuy_count.saturating_add(1);
                 if need_reseat {
-                    e.status = "registered".to_owned();
-                    e.stack_chips = rebuy_chips;
                     e.finish_rank = None;
                     e.eliminated_by.clear();
                     e.eliminated_at_ms = None;
                     e.elimination_seq = None;
+                    e.current_bounty_chips = bounty_share;
+                    e.stack_chips = rebuy_chips;
                 } else {
                     e.stack_chips = e.stack_chips.saturating_add(rebuy_chips);
                 }
@@ -2180,13 +2320,10 @@ impl TournamentManager {
                 e.display_name.clone()
             };
             rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
+            rec.bounty_pool_chips = rec.bounty_pool_chips.saturating_add(bounty_share);
             rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
             rec.total_rebuys = rec.total_rebuys.saturating_add(1);
-            rec.total_buyin_collected = rec
-                .total_buyin_collected
-                .saturating_add(rec.config.buyin_chips);
-            let gid = rec.next_grant_id;
-            rec.next_grant_id += 1;
+            rec.total_buyin_collected = rec.total_buyin_collected.saturating_add(buyin_chips);
             rec.updated_at_ms = t_ms;
             let ev = rec.push_event(
                 "PLAYER_REBUY",
@@ -2196,27 +2333,8 @@ impl TournamentManager {
                 t_ms,
             );
             let hud = rec.build_hud_event(t_ms);
-            (table_id, gid, rebuy_chips, need_reseat, hud, rec.clone(), ev)
+            (hud, rec.clone(), ev)
         };
-
-        if need_reseat {
-            self.seat_late_or_reentry_player(tournament_id, user_id)
-                .await?;
-        } else if let Some(tid) = seat_info {
-            let actor = self
-                .handle
-                .get_table_actor(TableId(tid))
-                .map_err(|e| TournamentApiError::Internal(e.to_string()))?;
-            actor
-                .apply_tournament_stack_grant_async(
-                    UserId(user_id),
-                    amount,
-                    GrantId(0xC000_0000_0000_0000 | (grant_id & 0x0FFF_FFFF_FFFF_FFFF)),
-                    t_ms,
-                )
-                .await
-                .map_err(TournamentApiError::Conflict)?;
-        }
 
         self.persist_tournament_and_entries(&persist_rec).await;
         self.persist_event(&ev_to_persist).await;
@@ -2234,7 +2352,7 @@ impl TournamentManager {
             .await
     }
 
-    /// Purchase an add-on during or after `rebuy_levels` in `RebuyAddon` mode.
+    /// Purchase an add-on during the add-on break window in `RebuyAddon` mode.
     pub async fn addon_player(
         &self,
         club_id: u64,
@@ -2243,7 +2361,7 @@ impl TournamentManager {
         is_director: bool,
     ) -> Result<Value, TournamentApiError> {
         let t_ms = now_ms();
-        let (tid, grant_id, amount, hud_env, persist_rec, ev_to_persist) = {
+        let (tid, grant_id, amount, club_share, prize_share, addon_cost_chips) = {
             let mut g = self.state.lock().await;
             let rec = g
                 .tournaments
@@ -2266,10 +2384,15 @@ impl TournamentManager {
                     "Add-ons are not currently available.".to_owned(),
                 ));
             }
+            // SEC-14: Enforce both lower AND upper bounds on the add-on window (at rebuy_levels break).
             let cur_playing = rec.playing_levels_started_count();
-            if rec.status != TournamentStatus::OnBreak && cur_playing < rec.config.rebuy_levels {
+            let in_addon_window = cur_playing == rec.config.rebuy_levels
+                || (rec.status == TournamentStatus::OnBreak
+                    && cur_playing == rec.config.rebuy_levels.saturating_add(1));
+            if !in_addon_window {
                 return Err(TournamentApiError::Conflict(
-                    "Add-ons open at the end of the rebuy period.".to_owned(),
+                    "Add-ons are only available during the add-on break at the end of the rebuy period."
+                        .to_owned(),
                 ));
             }
             let (status, addon_taken, table_id) = {
@@ -2300,35 +2423,19 @@ impl TournamentManager {
                 / 10_000) as u64;
             let prize_share = rec.config.addon_cost_chips.saturating_sub(club_share);
             let addon_chips = rec.config.addon_chips;
-            let display_name = {
-                let Some(e) = rec.entries.get_mut(&user_id) else {
-                    return Err(TournamentApiError::NotFound("Entry not found.".to_owned()));
-                };
-                e.addon_taken = true;
-                e.stack_chips = e.stack_chips.saturating_add(addon_chips);
-                e.updated_at_ms = t_ms;
-                e.display_name.clone()
-            };
-            rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
-            rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
-            rec.total_addons = rec.total_addons.saturating_add(1);
-            rec.total_buyin_collected = rec
-                .total_buyin_collected
-                .saturating_add(rec.config.addon_cost_chips);
             let gid = rec.next_grant_id;
             rec.next_grant_id += 1;
-            rec.updated_at_ms = t_ms;
-            let ev = rec.push_event(
-                "PLAYER_ADDON",
-                format!("{display_name} purchased an add-on (+{addon_chips} chips)."),
-                json!({ "user_id": user_id, "chips": addon_chips }),
-                Some(user_id),
-                t_ms,
-            );
-            let hud = rec.build_hud_event(t_ms);
-            (table_id, gid, addon_chips, hud, rec.clone(), ev)
+            (
+                table_id,
+                gid,
+                addon_chips,
+                club_share,
+                prize_share,
+                rec.config.addon_cost_chips,
+            )
         };
 
+        // SEC-14: Apply stack grant BEFORE mutating pool accounting / addon_taken.
         let actor = self
             .handle
             .get_table_actor(TableId(tid))
@@ -2342,6 +2449,38 @@ impl TournamentManager {
             )
             .await
             .map_err(TournamentApiError::Conflict)?;
+
+        let (hud_env, persist_rec, ev_to_persist) = {
+            let mut g = self.state.lock().await;
+            let rec = g
+                .tournaments
+                .get_mut(&tournament_id)
+                .filter(|t| t.club_id == club_id)
+                .ok_or_else(|| TournamentApiError::NotFound("Tournament not found.".to_owned()))?;
+            let display_name = {
+                let Some(e) = rec.entries.get_mut(&user_id) else {
+                    return Err(TournamentApiError::NotFound("Entry not found.".to_owned()));
+                };
+                e.addon_taken = true;
+                e.stack_chips = e.stack_chips.saturating_add(amount);
+                e.updated_at_ms = t_ms;
+                e.display_name.clone()
+            };
+            rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
+            rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
+            rec.total_addons = rec.total_addons.saturating_add(1);
+            rec.total_buyin_collected = rec.total_buyin_collected.saturating_add(addon_cost_chips);
+            rec.updated_at_ms = t_ms;
+            let ev = rec.push_event(
+                "PLAYER_ADDON",
+                format!("{display_name} purchased an add-on (+{amount} chips)."),
+                json!({ "user_id": user_id, "chips": amount }),
+                Some(user_id),
+                t_ms,
+            );
+            let hud = rec.build_hud_event(t_ms);
+            (hud, rec.clone(), ev)
+        };
 
         self.persist_tournament_and_entries(&persist_rec).await;
         self.persist_event(&ev_to_persist).await;
@@ -2674,6 +2813,24 @@ impl TournamentManager {
                         .ok_or_else(|| {
                             TournamentApiError::NotFound("Tournament not found.".to_owned())
                         })?;
+                    if matches!(
+                        rec.status,
+                        TournamentStatus::Finished | TournamentStatus::Cancelled
+                    ) {
+                        return Err(TournamentApiError::Conflict(
+                            "Tournament has already ended.".to_owned(),
+                        ));
+                    }
+                    if rec.late_reg_closed {
+                        return Err(TournamentApiError::Conflict(
+                            "Late registration is closed.".to_owned(),
+                        ));
+                    }
+                    if rec.registered_count() >= usize::from(rec.config.max_players) {
+                        return Err(TournamentApiError::Conflict(
+                            "Tournament is already full.".to_owned(),
+                        ));
+                    }
                     let is_pending = rec
                         .entries
                         .get(&target)
@@ -3069,8 +3226,9 @@ impl TournamentManager {
             players.iter().map(|(u, n, _)| (*u, n.clone())).collect();
         let stack_map: HashMap<UserId, u64> = players.iter().map(|(u, _, s)| (*u, *s)).collect();
 
-        let seed = (tournament_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ t_ms;
-        let drawn_tables = initial_seat_draw(&player_ids, table_size, seed);
+        let mut seed_256 = [0u8; 32];
+        crate::server::fill_os_random_bytes(&mut seed_256);
+        let drawn_tables = initial_seat_draw_with_seed(&player_ids, table_size, seed_256);
         let single_table = drawn_tables.len() == 1;
         let hook = self.build_table_hook();
 
@@ -3217,6 +3375,9 @@ impl TournamentManager {
         tournament_id: i64,
         user_id: u64,
     ) -> Result<(), TournamentApiError> {
+        // SEC-14: Serialize seat lease allocation per tournament before actor dispatch.
+        let seat_lock = self.tournament_seat_lock(tournament_id).await;
+        let _seat_guard = seat_lock.lock().await;
         let t_ms = now_ms();
         let (active_table_ids, club_id, creator_user_id, name, table_cfg, disp, stack, max_tables, next_tnum) = {
             let g = self.state.lock().await;
@@ -3574,7 +3735,11 @@ impl TournamentManager {
             ) {
                 return;
             }
-            rec.active_player_count() <= 1
+            let has_unseated_registered = rec
+                .entries
+                .values()
+                .any(|e| e.status == "registered");
+            rec.active_player_count() <= 1 && rec.late_reg_closed && !has_unseated_registered
         };
         if should_finish {
             self.finish_tournament(tournament_id).await;
@@ -3692,19 +3857,31 @@ impl TournamentManager {
                     .find(|t| t.table_id.0 == break_tid)
                     .is_some_and(|t| !t.hand_in_progress);
                 if source_idle {
+                    let expected_moves = break_moves.len();
                     let will_be_final = active_ids.len() == 2;
-                    self.execute_moves(
-                        tournament_id,
-                        break_moves,
-                        &table_numbers,
-                        if will_be_final {
-                            "final_table"
-                        } else {
-                            "table_break"
-                        },
-                        will_be_final,
-                    )
-                    .await;
+                    let moved_count = self
+                        .execute_moves(
+                            tournament_id,
+                            break_moves,
+                            &table_numbers,
+                            if will_be_final {
+                                "final_table"
+                            } else {
+                                "table_break"
+                            },
+                            will_be_final,
+                        )
+                        .await;
+                    if moved_count != expected_moves {
+                        tracing::error!(
+                            tournament_id,
+                            break_tid,
+                            moved_count,
+                            expected_moves,
+                            "table break incomplete; keeping source table open to prevent orphaned players"
+                        );
+                        return;
+                    }
                     // Close the broken child table immediately (stops 1 credit/hr billing!).
                     let (hud, ev, snap) = {
                         let mut g = self.state.lock().await;
@@ -3819,8 +3996,9 @@ impl TournamentManager {
         table_numbers: &HashMap<u64, u32>,
         reason: &str,
         is_final_table_move: bool,
-    ) {
+    ) -> usize {
         let t_ms = now_ms();
+        let mut succeeded = 0usize;
         for mv in moves {
             let Ok(from_actor) = self.handle.get_table_actor(mv.from_table_id) else {
                 continue;
@@ -3849,12 +4027,23 @@ impl TournamentManager {
                 .await
                 .is_err()
             {
-                // Best-effort rollback back to source table if destination rejected.
-                let _ = from_actor
+                // Best-effort rollback back to source table if destination rejected; log loudly if rollback fails.
+                if let Err(rb_err) = from_actor
                     .seat_tournament_player_async(mv.user_id, disp, mv.from_seat, stack, t_ms)
-                    .await;
+                    .await
+                {
+                    tracing::error!(
+                        tournament_id,
+                        user_id = mv.user_id.0,
+                        from_table = mv.from_table_id.0,
+                        to_table = mv.to_table_id.0,
+                        error = %rb_err,
+                        "CRITICAL: failed to roll back player after tournament move failure"
+                    );
+                }
                 continue;
             }
+            succeeded += 1;
 
             let to_table_number = table_numbers
                 .get(&mv.to_table_id.0)
@@ -3938,6 +4127,7 @@ impl TournamentManager {
                 .await;
             });
         }
+        succeeded
     }
 
     async fn finish_tournament(&self, tournament_id: i64) {
@@ -5163,23 +5353,14 @@ fn parse_status(raw: &str) -> TournamentStatus {
     }
 }
 
-fn generate_tournament_invite_code(seed: u64) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut state = seed
-        ^ (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0));
-    if state == 0 {
-        state = 0xD1B5_4A32_D192_ED03;
-    }
-    let mut out = String::with_capacity(8);
-    for _ in 0..8 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let idx = (state as usize) % ALPHABET.len();
-        out.push(ALPHABET[idx] as char);
+fn generate_tournament_invite_code(_seed: u64) -> String {
+    // SEC-17: OS CSPRNG invite code with 10 chars over a 32-symbol alphabet (50 bits uniform entropy).
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0u8; 10];
+    crate::server::fill_os_random_bytes(&mut bytes);
+    let mut out = String::with_capacity(10);
+    for b in bytes {
+        out.push(ALPHABET[(b & 31) as usize] as char);
     }
     out
 }

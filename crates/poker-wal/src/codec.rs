@@ -17,6 +17,7 @@ const SNAPSHOT_MAGIC_V3: [u8; 4] = *b"PWS3";
 const SNAPSHOT_MAGIC_V4: [u8; 4] = *b"PWS4";
 const SNAPSHOT_MAGIC_V5: [u8; 4] = *b"PWS5";
 const SNAPSHOT_MAGIC_V6: [u8; 4] = *b"PWS6";
+const SNAPSHOT_MAGIC_V7: [u8; 4] = *b"PWS7";
 const WAL_FRAME_MAGIC_V1: [u8; 4] = *b"PWF1";
 const WAL_FRAME_MAGIC_V2: [u8; 4] = *b"PWF2";
 const WAL_FRAME_MAGIC_V3: [u8; 4] = *b"PWF3";
@@ -62,7 +63,7 @@ pub fn encode_snapshot(data: &WalSnapshotData) -> Result<Vec<u8>, WalError> {
         ));
     }
     let mut raw = Vec::new();
-    raw.extend_from_slice(&SNAPSHOT_MAGIC_V6);
+    raw.extend_from_slice(&SNAPSHOT_MAGIC_V7);
     write_u64(&mut raw, data.wal_seq);
     write_u64(&mut raw, data.timestamp_ms);
     write_table_state_base(&mut raw, &data.base_state);
@@ -103,7 +104,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
     let raw = decompress_bytes(body)?;
     let mut cur = Cursor::new(&raw);
     let magic = cur.read_fixed::<4>()?;
-    let version = if magic == SNAPSHOT_MAGIC_V6 {
+    let version = if magic == SNAPSHOT_MAGIC_V7 {
+        7
+    } else if magic == SNAPSHOT_MAGIC_V6 {
         6
     } else if magic == SNAPSHOT_MAGIC_V5 {
         5
@@ -1358,6 +1361,12 @@ fn write_table_state_base(buf: &mut Vec<u8>, state: &TableState) {
         write_bool(b, pb.big_blind_ante);
     });
     write_bool(buf, state.pause_after_hand);
+    write_u32(buf, state.saved_timebanks.len() as u32);
+    for (&uid, &(chips, ms)) in &state.saved_timebanks {
+        write_u64(buf, uid.0);
+        write_u8(buf, chips);
+        write_u64(buf, ms);
+    }
 }
 
 fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState, WalError> {
@@ -1466,6 +1475,20 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         (None, false)
     };
 
+    let saved_timebanks = if version >= 7 {
+        let len = cur.read_len()?;
+        let mut map = std::collections::BTreeMap::new();
+        for _ in 0..len {
+            let uid = UserId(cur.read_u64()?);
+            let chips = cur.read_u8()?;
+            let ms = cur.read_u64()?;
+            map.insert(uid, (chips, ms));
+        }
+        map
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
     Ok(TableState {
         table_id,
         club_id,
@@ -1496,6 +1519,7 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         rathole_records,
         table_player_net,
         club_pool_collected,
+        saved_timebanks,
     })
 }
 

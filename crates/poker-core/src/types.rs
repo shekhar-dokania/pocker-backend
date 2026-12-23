@@ -13,6 +13,15 @@ pub const DEFAULT_WAITLIST_CLAIM_MS: u64 = 45_000;
 /// Default anti-rathole ("going south") cooldown window in milliseconds (`60 minutes`).
 pub const DEFAULT_RATHOLE_COOLDOWN_MS: u64 = 60 * 60 * 1_000;
 
+/// Maximum virtual chip amount permitted for blinds, antes, buy-ins, and caps (10 billion Play Chips).
+pub const MAX_CHIPS: u64 = 10_000_000_000;
+
+/// Maximum discrete timebank chips that may be activated during a single turn.
+pub const MAX_TIMEBANK_CHIPS_PER_TURN: u8 = 2;
+
+/// Cooldown after a disconnect grace timer ends before a new disconnect can pause the action clock.
+pub const DISCONNECT_GRACE_COOLDOWN_MS: u64 = 10_000;
+
 /// Number of consecutive regular action-clock timeouts before auto-sit-out triggers.
 pub const CONSECUTIVE_TIMEOUTS_FOR_SITOUT: u8 = 3;
 
@@ -204,6 +213,12 @@ impl TableConfig {
         if self.big_blind == 0 {
             return Err(EngineError::InvalidConfig("big_blind must be > 0"));
         }
+        if self.small_blind > MAX_CHIPS || self.big_blind > MAX_CHIPS {
+            return Err(EngineError::InvalidConfig("blinds exceed MAX_CHIPS"));
+        }
+        if self.ante > MAX_CHIPS {
+            return Err(EngineError::InvalidConfig("ante exceeds MAX_CHIPS"));
+        }
         if self.small_blind > self.big_blind {
             return Err(EngineError::InvalidConfig(
                 "small_blind must be <= big_blind",
@@ -213,6 +228,9 @@ impl TableConfig {
             return Err(EngineError::InvalidConfig(
                 "min_buyin must be > 0 and <= max_buyin",
             ));
+        }
+        if self.max_buyin > MAX_CHIPS {
+            return Err(EngineError::InvalidConfig("max_buyin exceeds MAX_CHIPS"));
         }
         if self.timebank_initial_ms > 120_000 {
             return Err(EngineError::InvalidConfig(
@@ -224,10 +242,21 @@ impl TableConfig {
                 "timebank_max_chips must be <= 10",
             ));
         }
-        if let Some(BombPotRule::EveryNHands { n: 0, .. }) = self.bomb_pot_rule {
-            return Err(EngineError::InvalidConfig(
-                "bomb pot EveryNHands interval must be >= 1",
-            ));
+        match self.bomb_pot_rule {
+            Some(BombPotRule::EveryNHands { n: 0, .. }) => {
+                return Err(EngineError::InvalidConfig(
+                    "bomb pot EveryNHands interval must be >= 1",
+                ));
+            }
+            Some(BombPotRule::Manual { ante, .. })
+            | Some(BombPotRule::EveryNHands { ante, .. })
+                if ante > MAX_CHIPS =>
+            {
+                return Err(EngineError::InvalidConfig(
+                    "bomb pot ante exceeds MAX_CHIPS",
+                ));
+            }
+            _ => {}
         }
         if self.club_pool_bps > 1_000 {
             return Err(EngineError::InvalidConfig("club_pool_bps must be <= 1000"));
@@ -235,6 +264,11 @@ impl TableConfig {
         if self.club_pool_bps > 0 && self.club_pool_cap_chips == 0 {
             return Err(EngineError::InvalidConfig(
                 "club_pool_cap_chips must be > 0 when club_pool_bps > 0",
+            ));
+        }
+        if self.club_pool_cap_chips > MAX_CHIPS {
+            return Err(EngineError::InvalidConfig(
+                "club_pool_cap_chips exceeds MAX_CHIPS",
             ));
         }
         Ok(())

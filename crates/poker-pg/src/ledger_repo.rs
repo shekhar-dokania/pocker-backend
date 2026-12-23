@@ -906,8 +906,11 @@ impl LedgerPort for PgLedgerRepo {
             let period_id =
                 Self::ensure_active_period(&mut tx, req.club_id, req.requested_at).await?;
 
-            let limit_opt: Option<Option<i64>> = sqlx::query_scalar(
-                "SELECT auto_approve_limit FROM member_chip_limits WHERE club_id = $1 AND user_id = $2",
+            let limit_row = sqlx::query(
+                "SELECT limit_scope, auto_approve_limit
+                 FROM member_chip_limits
+                 WHERE club_id = $1 AND user_id = $2
+                 FOR UPDATE",
             )
             .bind(req.club_id.0 as i64)
             .bind(req.user_id.0 as i64)
@@ -915,9 +918,60 @@ impl LedgerPort for PgLedgerRepo {
             .await
             .map_err(|e| map_ledger_db_err("submit_chip_request limit", e))?;
 
-            let auto_approved = limit_opt
-                .flatten()
-                .is_some_and(|lim| req.amount <= lim as u64);
+            let auto_approved = if let Some(row) = limit_row {
+                let lim_opt: Option<i64> = row
+                    .try_get("auto_approve_limit")
+                    .map_err(|e| map_ledger_db_err("submit_chip_request limit col", e))?;
+                let scope_str: String = row
+                    .try_get("limit_scope")
+                    .map_err(|e| map_ledger_db_err("submit_chip_request scope col", e))?;
+                if let Some(lim) = lim_opt.filter(|&v| v >= 0) {
+                    let already_approved: i64 = if scope_str == "PerSession" {
+                        sqlx::query_scalar(
+                            "SELECT COALESCE(SUM(amount), 0)::BIGINT
+                             FROM chip_requests
+                             WHERE club_id = $1
+                               AND user_id = $2
+                               AND period_id = $3
+                               AND table_id = $4
+                               AND session_id = $5
+                               AND status IN ('AutoApproved', 'Approved')",
+                        )
+                        .bind(req.club_id.0 as i64)
+                        .bind(req.user_id.0 as i64)
+                        .bind(period_id.0 as i64)
+                        .bind(req.table_id.0 as i64)
+                        .bind(req.session_id.0 as i64)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|e| map_ledger_db_err("submit_chip_request sum session", e))?
+                    } else {
+                        sqlx::query_scalar(
+                            "SELECT COALESCE(SUM(amount), 0)::BIGINT
+                             FROM chip_requests
+                             WHERE club_id = $1
+                               AND user_id = $2
+                               AND period_id = $3
+                               AND table_id = $4
+                               AND status IN ('AutoApproved', 'Approved')",
+                        )
+                        .bind(req.club_id.0 as i64)
+                        .bind(req.user_id.0 as i64)
+                        .bind(period_id.0 as i64)
+                        .bind(req.table_id.0 as i64)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|e| map_ledger_db_err("submit_chip_request sum table", e))?
+                    };
+                    (already_approved.max(0) as u64)
+                        .checked_add(req.amount)
+                        .is_some_and(|total| total <= lim as u64)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let status_str = if auto_approved {
                 "AutoApproved"
             } else {
@@ -1128,7 +1182,12 @@ impl LedgerPort for PgLedgerRepo {
             let period_id =
                 Self::ensure_active_period(&mut tx, summary.club_id, summary.closed_at).await?;
             let chips_in = summary.chips_in.unwrap_or(0);
-            let net_delta = (summary.chips_out as i64) - (chips_in as i64);
+            let net_delta = i64::try_from(i128::from(summary.chips_out) - i128::from(chips_in))
+                .unwrap_or(if summary.chips_out >= chips_in {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                });
 
             sqlx::query(
                 "INSERT INTO session_chip_records

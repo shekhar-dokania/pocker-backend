@@ -1455,10 +1455,11 @@ mod tests {
         );
         assert!(session.state().pause_after_hand);
 
-        // Snapshot directly verifies V6 magic ("PWS6") and full state roundtrip.
+        // Snapshot directly verifies V7 magic ("PWS7") and full state roundtrip (incl. saved_timebanks).
         let mut base = session.state().clone();
         base.hand = None;
         base.last_hand = None;
+        base.saved_timebanks.insert(UserId(42), (1, 15_000));
         let direct = WalSnapshotData {
             wal_seq: 1,
             timestamp_ms: 1_050,
@@ -1470,9 +1471,10 @@ mod tests {
         };
         let encoded = encode_snapshot(&direct).unwrap();
         let raw = decompress_bytes(&encoded[..encoded.len() - 4]).unwrap();
-        assert_eq!(&raw[..4], b"PWS6");
+        assert_eq!(&raw[..4], b"PWS7");
         let decoded = decode_snapshot(&encoded).unwrap();
         assert!(decoded.base_state.config.tournament_mode);
+        assert_eq!(decoded.base_state.saved_timebanks.get(&UserId(42)), Some(&(1, 15_000)));
         assert_eq!(
             decoded.base_state.pending_blinds,
             Some(poker_core::PendingBlinds {

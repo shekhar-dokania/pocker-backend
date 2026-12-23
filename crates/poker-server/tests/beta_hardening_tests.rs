@@ -136,11 +136,25 @@ fn send_http(
     bearer: Option<&str>,
     json_body: Option<&str>,
 ) -> (u16, serde_json::Value) {
+    send_http_headers(addr, method, path, bearer, json_body, &[])
+}
+
+fn send_http_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    json_body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, serde_json::Value) {
     let mut stream = TcpStream::connect(addr).expect("connect to local server");
     let body = json_body.unwrap_or("");
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if let Some(tok) = bearer {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     if json_body.is_some() {
         req.push_str(&format!(
@@ -223,6 +237,7 @@ fn ws_keepalive_default_interval_is_8s_and_axum_ws_sends_server_ping_and_handles
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.rate_limit_rpm = 500;
     cfg.allow_dev_login = true;
+    cfg.promo_admin_secret = Some("beta-admin-secret".to_owned());
     let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
     let addr = handle.local_addr();
 
@@ -293,6 +308,7 @@ fn mid_hand_disconnect_reconnect_gets_fresh_snapshot_and_active_ws_survives_jwt_
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.rate_limit_rpm = 500;
     cfg.allow_dev_login = true;
+    cfg.promo_admin_secret = Some("beta-admin-secret".to_owned());
     let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
     let addr = handle.local_addr();
 
@@ -943,6 +959,7 @@ fn beta_starter_grant_and_promo_codes_homegame10_beta20_friends50_e2e() {
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.rate_limit_rpm = 500;
     cfg.allow_dev_login = true;
+    cfg.promo_admin_secret = Some("beta-admin-secret".to_owned());
     let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
     let addr = handle.local_addr();
 
@@ -964,12 +981,13 @@ fn beta_starter_grant_and_promo_codes_homegame10_beta20_friends50_e2e() {
     assert_eq!(dis_body["error"], "promo_redemption_disabled");
 
     // Enable promo_redemption_enabled via remote config admin patch for redemption test.
-    let (st_cfg, cfg_body) = send_http(
+    let (st_cfg, cfg_body) = send_http_headers(
         addr,
         "PUT",
         "/v1/admin/config",
         Some(&jwt),
         Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
+        &[("X-Admin-Secret", "beta-admin-secret")],
     );
     assert_eq!(st_cfg, 200, "admin config patch failed: {cfg_body}");
 

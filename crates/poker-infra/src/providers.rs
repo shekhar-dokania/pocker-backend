@@ -2140,6 +2140,10 @@ impl ProductionReceiptVerifier {
                     "Pub/Sub OIDC JWT email or email_verified mismatch".to_owned(),
                 ));
             }
+        } else if !self.cfg.allow_unverified_iap {
+            tracing::warn!(
+                "POKER_GOOGLE_PUBSUB_SERVICE_ACCOUNT_EMAIL is unset in production; Pub/Sub JWT email claim is not pinned"
+            );
         }
 
         let envelope: serde_json::Value = serde_json::from_slice(body)
@@ -2338,6 +2342,25 @@ impl ProductionReceiptVerifier {
                             "google play productId mismatch: expected '{}', got '{resp_sku}'",
                             raw.product_sku
                         ),
+                    });
+                }
+            }
+
+            if let Some(obfuscated) = json
+                .get("obfuscatedExternalAccountId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let expected = expected_android_obfuscated_account_id(raw.owner_id.as_str());
+                if !constant_time_str_eq(
+                    &obfuscated.to_ascii_lowercase(),
+                    &expected,
+                ) {
+                    return Err(BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason: "google play obfuscatedExternalAccountId does not match authenticated user"
+                            .to_owned(),
                     });
                 }
             }
@@ -2642,6 +2665,20 @@ impl ProductionReceiptVerifier {
                 });
             }
         }
+        if let Some(app_account_token) = claims
+            .get("appAccountToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expected = expected_ios_app_account_token(raw.owner_id.as_str());
+            if !constant_time_str_eq(&app_account_token.to_ascii_lowercase(), &expected) {
+                return Err(BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason: "apple appAccountToken does not match authenticated user".to_owned(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -2816,6 +2853,9 @@ fn verify_apple_jws(
         .as_array()
         .filter(|arr| !arr.is_empty())
         .ok_or_else(|| "Apple JWS header missing non-empty x5c array".to_owned())?;
+    if x5c_arr.len() > 5 {
+        return Err("Apple JWS x5c certificate chain exceeds maximum length (5)".to_owned());
+    }
 
     let mut cert_ders = Vec::with_capacity(x5c_arr.len());
     for entry in x5c_arr {
@@ -2892,6 +2932,12 @@ fn verify_apple_jws(
 
     // Verify JWS ES256 signature with leaf certificate chain[0].
     let leaf = &parsed_chain[0];
+    if !leaf.has_apple_leaf_oid {
+        return Err(
+            "Apple JWS leaf certificate missing required App Store leaf OID 1.2.840.113635.100.6.11.1"
+                .to_owned(),
+        );
+    }
     if leaf.spki_alg_oid != "1.2.840.10045.2.1"
         || leaf.spki_curve_oid.as_deref() != Some("1.2.840.10045.3.1.7")
     {
@@ -2959,6 +3005,7 @@ struct ParsedCert<'a> {
     spki_curve_oid: Option<String>,
     spki_key_bytes: &'a [u8],
     is_ca: bool,
+    has_apple_leaf_oid: bool,
 }
 
 struct DerElem<'a> {
@@ -3185,6 +3232,7 @@ fn parse_x509_cert(der: &[u8]) -> Result<ParsedCert<'_>, String> {
 
     // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3]
     let mut is_ca = false;
+    let mut has_apple_leaf_oid = false;
     while !ext_rest.is_empty() {
         let (elem, next) = parse_der_elem(ext_rest)?;
         ext_rest = next;
@@ -3199,6 +3247,9 @@ fn parse_x509_cert(der: &[u8]) -> Result<ParsedCert<'_>, String> {
                 exts = exts_next;
                 let (oid_elem, mut ext_body) = expect_der_tag(ext_elem.value, 0x06)?;
                 let oid = parse_oid(oid_elem.value)?;
+                if oid == "1.2.840.113635.100.6.11.1" {
+                    has_apple_leaf_oid = true;
+                }
                 if ext_body.first().copied() == Some(0x01) {
                     let (_, after_crit) = parse_der_elem(ext_body)?;
                     ext_body = after_crit;
@@ -3230,7 +3281,48 @@ fn parse_x509_cert(der: &[u8]) -> Result<ParsedCert<'_>, String> {
         spki_curve_oid,
         spki_key_bytes,
         is_ca,
+        has_apple_leaf_oid,
     })
+}
+
+/// Computes the deterministic iOS StoreKit 2 `appAccountToken` UUIDv5-shaped binding for `user_id`:
+/// `SHA256("acekicker:user:<userId>")[0..16]` with version nibble `0x5_` and RFC 4122 variant `0b10__`.
+#[must_use]
+pub fn expected_ios_app_account_token(user_id: &str) -> String {
+    let input = format!("acekicker:user:{user_id}");
+    let digest = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest.as_ref()[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Computes the deterministic Android Google Play `obfuscatedAccountId` binding for `user_id`:
+/// lowercase 64-char hex `SHA256("acekicker:user:<userId>")`.
+#[must_use]
+pub fn expected_android_obfuscated_account_id(user_id: &str) -> String {
+    let input = format!("acekicker:user:{user_id}");
+    let digest = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let da = ring::digest::digest(&ring::digest::SHA256, a.as_bytes());
+    let db = ring::digest::digest(&ring::digest::SHA256, b.as_bytes());
+    let mut diff = 0u8;
+    for (&x, &y) in da.as_ref().iter().zip(db.as_ref().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0 && a.len() == b.len()
 }
 
 #[cfg(test)]

@@ -60,12 +60,19 @@ fn http_json(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
-    stream.write_all(&body_bytes).unwrap();
+    let mut wire = req.into_bytes();
+    wire.extend_from_slice(&body_bytes);
+    stream.write_all(&wire).unwrap();
     stream.flush().unwrap();
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
+    match stream.read_to_end(&mut raw) {
+        Ok(_) => {}
+        // macOS sends TCP RST on Connection: close when a bodyless POST handler closes before
+        // draining a small unread `{}` payload; accept only if the full HTTP response arrived.
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+        Err(e) => panic!("read_to_end failed ({method} {path}): {e}"),
+    }
     let text = String::from_utf8_lossy(&raw);
     let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status = head
@@ -1022,10 +1029,13 @@ fn sng_2_player_all_in_sweat_runout_finishes_and_blocks_manual_seat() {
     );
     assert_eq!(at_st, 200);
     let at_arr = active_tables["tables"].as_array().unwrap();
-    assert!(
-        !at_arr.iter().any(|t| t["table_id"].as_u64() == Some(table_id)),
-        "tournament table leaked into /v1/tables/active: {active_tables}"
-    );
+    let t_row = at_arr
+        .iter()
+        .find(|t| t["table_id"].as_u64() == Some(table_id))
+        .expect("seated tournament player must see running tournament table in /v1/tables/active");
+    assert_eq!(t_row["is_hero_seated"].as_bool(), Some(true));
+    assert_eq!(t_row["can_terminate"].as_bool(), Some(false));
+    assert!(t_row["tournament_id"].as_i64().is_some());
 
     // Manual cash seating MUST be blocked on tournament tables.
     let (seat_st, seat_err) = http_json(
@@ -1169,7 +1179,7 @@ fn guest_tournament_invite_link_access_and_isolation() {
     assert_eq!(st, 201, "create failed: {created}");
     let tid = created["id"].as_i64().unwrap();
     let invite_code = created["invite_code"].as_str().unwrap().to_owned();
-    assert_eq!(invite_code.len(), 8);
+    assert_eq!(invite_code.len(), 10);
     assert!(
         created["invite_url"]
             .as_str()
@@ -1826,4 +1836,170 @@ fn tournament_non_director_lobby_isolation_and_disabled_guest_landing_html() {
     assert!(!disabled_html.contains("Members Only Secret Cup"));
     assert!(disabled_html.contains("https://apps.apple.com/app/id6846965652"));
     assert!(disabled_html.contains("https://play.google.com/store/apps/details?id=com.shekhardokania.clubpoker"));
+}
+
+#[test]
+fn active_tables_lists_running_tournament_table_only_for_seated_participants_including_guests() {
+    let env = TestEnv::start();
+    env.enable_tournaments();
+    let (owner_uid, owner_tok) = env.login("+15559992001", "Owner", "10.20.0.1");
+    let (bystander_uid, bystander_tok) = env.login("+15559992002", "Bystander", "10.20.0.2");
+    let (_guest_uid, guest_tok) = env.login("+15559992003", "GuestEntrant", "10.20.0.3");
+    env.fund_host(owner_uid);
+    let (club_id, invite) = env.create_club(owner_uid, "Home List Club");
+    env.add_member(&invite, bystander_uid, "Bystander");
+
+    let (st, created) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "Home List Cup",
+            "config": {
+                "variant": "Nlh",
+                "table_size": 9,
+                "min_players": 2,
+                "max_players": 9,
+                "starting_stack": 5000,
+                "buyin_chips": 1000,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Turbo",
+                "late_reg_levels": 0,
+                "payout_scheme": "WinnerTakeAll",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": false,
+                "club_pool_entry_bps": 0,
+                "allow_guest_link": true
+            }
+        })),
+    );
+    assert_eq!(st, 201, "create failed: {created}");
+    let tid = created["id"].as_i64().unwrap();
+    let invite_code = created["invite_code"].as_str().unwrap().to_owned();
+
+    let (st, reg_owner) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/register"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({})),
+    );
+    assert_eq!(st, 200, "owner register failed: {reg_owner}");
+
+    let (st, reg_guest) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/register?invite_code={invite_code}"),
+        Some(&guest_tok),
+        &[],
+        Some(json!({})),
+    );
+    assert_eq!(st, 200, "guest register failed: {reg_guest}");
+
+    // Ensure tournament is running (auto-starts on 2nd SNG player, or explicitly via start_now).
+    let (st, lobby) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+        Some(&owner_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "lobby fetch failed: {lobby}");
+    if lobby["status"] != "running" {
+        let (st, started) = http_json(
+            env.addr,
+            "POST",
+            &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+            Some(&owner_tok),
+            &[],
+            Some(json!({ "action": "start_now" })),
+        );
+        assert_eq!(st, 200, "start_now failed: {started}");
+    }
+
+    // 1. Seated owner sees running tournament table with additive fields and can_terminate=false.
+    let (st, owner_active) = http_json(
+        env.addr,
+        "GET",
+        "/v1/tables/active",
+        Some(&owner_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "owner active tables failed: {owner_active}");
+    let owner_t_row = owner_active["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tournament_id"].as_i64() == Some(tid))
+        .expect("seated owner must see running tournament table in /v1/tables/active");
+    assert_eq!(owner_t_row["tournament_name"].as_str(), Some("Home List Cup"));
+    assert_eq!(owner_t_row["is_hero_seated"].as_bool(), Some(true));
+    assert_eq!(owner_t_row["can_terminate"].as_bool(), Some(false));
+
+    // 2. Seated non-club guest sees the running tournament table too.
+    let (st, guest_active) = http_json(
+        env.addr,
+        "GET",
+        "/v1/tables/active",
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "guest active tables failed: {guest_active}");
+    let guest_t_row = guest_active["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tournament_id"].as_i64() == Some(tid))
+        .expect("seated guest must see running tournament table in /v1/tables/active");
+    assert_eq!(guest_t_row["tournament_name"].as_str(), Some("Home List Cup"));
+    assert_eq!(guest_t_row["is_hero_seated"].as_bool(), Some(true));
+    assert_eq!(guest_t_row["can_terminate"].as_bool(), Some(false));
+
+    // 3. Unseated active club member does NOT see the tournament child table.
+    let (st, bystander_active) = http_json(
+        env.addr,
+        "GET",
+        "/v1/tables/active",
+        Some(&bystander_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "bystander active tables failed: {bystander_active}");
+    assert!(
+        bystander_active["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["tournament_id"].as_i64() != Some(tid)),
+        "unseated club member must not see tournament child table: {bystander_active}"
+    );
+
+    // 4. Club cash tables endpoint still excludes tournament child tables.
+    let (st, club_tables) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tables"),
+        Some(&owner_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "club tables failed: {club_tables}");
+    assert!(
+        club_tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["tournament_id"].is_null()),
+        "club cash tables must exclude tournament child tables: {club_tables}"
+    );
 }

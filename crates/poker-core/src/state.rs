@@ -122,6 +122,10 @@ pub struct TurnTimerState {
     pub grace_deadline_ms: Option<u64>,
     /// Remaining grace ms saved while table is paused.
     pub saved_grace_remaining_ms: Option<u64>,
+    /// Timestamp when the currently running disconnect grace window started.
+    pub grace_started_at_ms: Option<u64>,
+    /// Discrete timebank chips activated during the current turn (capped per turn).
+    pub timebank_chips_used_this_turn: u8,
 }
 
 /// Active hand state (present during `Betting` and `AwaitingRitConsent`).
@@ -173,6 +177,10 @@ pub struct HandState {
     pub rit_offer: Option<RitOfferState>,
     /// Turn timer state for the active turn.
     pub timers: TurnTimerState,
+    /// Cumulative remaining disconnect grace budget (ms) per seat for this hand.
+    pub grace_remaining_by_seat: BTreeMap<u8, u64>,
+    /// Timestamp when the last disconnect grace window ended per seat (for reconnect cooldown).
+    pub last_grace_ended_at_by_seat: BTreeMap<u8, u64>,
     /// Ordered timeline of hand events for `CompletedHandRecord`.
     pub timeline: Vec<HandTimelineEntry>,
     /// Live SHA-256 commitment hash over upcoming community cards + secret salt
@@ -285,6 +293,8 @@ pub struct TableState {
     /// Cumulative virtual play chips collected into the Club Pool across completed hands at this table.
     /// Kept strictly server-side (never exposed in `PlayerView`); returned only to Owners/Managers via ledger APIs.
     pub club_pool_collected: u64,
+    /// Persisted `(timebank_chips, timebank_ms)` for players who stood up, preventing stand-up/re-sit refills.
+    pub saved_timebanks: BTreeMap<UserId, (u8, u64)>,
 }
 
 impl TableState {
@@ -331,6 +341,7 @@ impl TableState {
             rathole_records: BTreeMap::new(),
             table_player_net: BTreeMap::new(),
             club_pool_collected: 0,
+            saved_timebanks: BTreeMap::new(),
         })
     }
 
@@ -437,27 +448,38 @@ impl TableState {
 
     /// Compute the sum of all chips currently held on the table (`stacks + pending_topups + pots + street_bets`).
     pub fn total_chips_on_table(&self) -> u64 {
-        let seat_chips: u64 = self
+        let seat_chips: u128 = self
             .seats
             .iter()
             .flatten()
-            .map(|s| s.stack + s.pending_topup + s.street_bet)
+            .map(|s| u128::from(s.stack) + u128::from(s.pending_topup) + u128::from(s.street_bet))
             .sum();
-        let pot_chips: u64 = self
+        let pot_chips: u128 = self
             .hand
             .as_ref()
-            .map(|h| h.pots.iter().map(|p| p.amount).sum::<u64>())
+            .map(|h| h.pots.iter().map(|p| u128::from(p.amount)).sum::<u128>())
             .unwrap_or(0);
-        seat_chips + pot_chips
+        u64::try_from(seat_chips.saturating_add(pot_chips)).unwrap_or(u64::MAX)
     }
 
     /// Check the fundamental chip conservation invariant (`on_table + club_pool_collected == total_in - total_out`).
     pub fn is_chip_conserved(&self) -> bool {
+        let seat_chips: u128 = self
+            .seats
+            .iter()
+            .flatten()
+            .map(|s| u128::from(s.stack) + u128::from(s.pending_topup) + u128::from(s.street_bet))
+            .sum();
+        let pot_chips: u128 = self
+            .hand
+            .as_ref()
+            .map(|h| h.pots.iter().map(|p| u128::from(p.amount)).sum::<u128>())
+            .unwrap_or(0);
         self.total_in >= self.total_out
-            && self
-                .total_chips_on_table()
-                .saturating_add(self.club_pool_collected)
-                == self.total_in - self.total_out
+            && seat_chips
+                .saturating_add(pot_chips)
+                .saturating_add(u128::from(self.club_pool_collected))
+                == u128::from(self.total_in - self.total_out)
     }
 
     /// Project a strictly redacted [`PlayerView`] for `viewer` (no deck, no unrevealed opponent hole cards).

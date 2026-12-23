@@ -51,6 +51,11 @@ pub trait ClubPort: Send + Sync {
     fn is_opponent_hud_allowed<'a>(&'a self, _club_id: ClubId) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
     }
+
+    /// Returns whether non-director Active members may view the Club Ledger (`show_ledger_to_all`).
+    fn is_show_ledger_to_all<'a>(&'a self, _club_id: ClubId) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// Public snapshot of Club metadata returned after creation or lookup by an active member.
@@ -1244,6 +1249,18 @@ impl<A: AuthPort> ClubPort for InMemoryClubService<A> {
                 .clubs
                 .get(&club_id)
                 .map_or(true, |c| c.guardrails.allow_opponent_hud)
+        })
+    }
+
+    fn is_show_ledger_to_all<'a>(&'a self, club_id: ClubId) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Ok(guard) = self.lock_state() else {
+                return false;
+            };
+            guard
+                .clubs
+                .get(&club_id)
+                .map_or(false, |c| c.guardrails.show_ledger_to_all)
         })
     }
 }

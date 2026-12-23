@@ -616,7 +616,7 @@ impl BillingPort for PgBillingRepo {
 
             // Lock owner wallet row
             let bal_row = sqlx::query(
-                "SELECT balance_centi FROM credit_wallets WHERE owner_id = $1 FOR UPDATE",
+                "SELECT balance_centi, delinquent FROM credit_wallets WHERE owner_id = $1 FOR UPDATE",
             )
             .bind(req.owner_id.as_str())
             .fetch_one(&mut *tx)
@@ -629,8 +629,13 @@ impl BillingPort for PgBillingRepo {
                     reason: format!("balance_centi col: {e}"),
                 }
             })? as u64;
+            let delinquent = bal_row.try_get::<bool, _>("delinquent").map_err(|e| {
+                BillingError::InternalError {
+                    reason: format!("delinquent col: {e}"),
+                }
+            })?;
 
-            if current_bal < cost {
+            if delinquent || current_bal < cost {
                 sqlx::query(
                     "UPDATE billing_tables SET status = 'PausedZeroBalance', paused_at_secs = $2
                      WHERE table_id = $1",

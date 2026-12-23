@@ -11,7 +11,10 @@ pub mod blinds;
 pub mod payouts;
 pub mod types;
 
-pub use balancing::{initial_seat_draw, is_final_table, plan_balance_moves, plan_table_break};
+pub use balancing::{
+    initial_seat_draw, initial_seat_draw_with_seed, is_final_table, plan_balance_moves,
+    plan_table_break,
+};
 pub use blinds::generate_blind_schedule;
 pub use payouts::{compute_payouts, resolve_knockout_bounty};
 pub use types::{

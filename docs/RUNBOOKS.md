@@ -35,8 +35,17 @@ Notes:
   - `POKER_TOMBSTONE_HMAC_KEY`: optional dedicated secret/64-char hex key for computing irreversible `HMAC-SHA256` digests stored in `deleted_identity_tombstones` on `DELETE /v1/users/me`. If unset, a domain-separated subkey is derived from `POKER_JWT_SECRET`.
 - **Availability & Resource Envelopes (`256 MB` Fly VM):**
   - `fly.toml` `[http_service.concurrency]` is capped at `hard_limit = 1500`, `soft_limit = 1000`.
-  - `/ws` enforces `1000` global and `10` per-IP concurrent upgrades (`429 ws_connection_limit_exceeded` before upgrade, released on socket drop).
+  - `/ws` enforces `1000` global and `10` per-IP (IPv6 normalized to `/64`) concurrent upgrades (`429 ws_connection_limit_exceeded` before upgrade, released on socket drop), a per-socket inbound limiter (`20 msg/s`, burst `40`), bounded `TableActor` mailboxes (`1024`), and tournament lobby observer caps (`<= 2/user`, `<= 500/tournament`).
+  - Behind Fly Proxy (`TlsMode::Proxy`), client IP extraction trusts strictly `Fly-Client-IP`.
+  - Rate limiters: `POKER_REDEEM_RATE_LIMIT_RPM` (default `10 rpm/IP`) also covers `/tourney/{code}` and `/v1/tournaments/invite/{code}`; `/v1/stats/players/*` is limited to `15 req/min` per user; admin routes (`POST /v1/billing/promo-codes`, `PUT /v1/admin/config`) are limited to `5 req/min` per IP.
   - Club ledger PNG exports are zlib-compressed (`flate2`), capped at `200` member rows (`4600px` max height), and guarded by a `Semaphore(2)` (`503 export_busy` after `2s`).
+- **Wave 2 Edge, Metrics & Admin Env Vars:**
+  - `POKER_METRICS_TOKEN`: optional bearer token gating `GET /metrics` (always rate-limited; health probes `/health`, `/healthz`, `/readyz` stay public and exempt).
+  - `POKER_PROMO_ADMIN_SECRET`: strictly required for `POST /v1/billing/promo-codes` and `PUT /v1/admin/config` (unauthenticated `POKER_ALLOW_DEV_LOGIN` fallback removed; compared via SHA-256 constant-time digest).
+  - `POKER_GOOGLE_PUBSUB_SERVICE_ACCOUNT_EMAIL`: expected Pub/Sub OIDC sender email claim (warns loudly in non-dev mode if unset).
+  - Security headers (`Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy` on HTML pages) are emitted globally.
+  - Remote config `PUT /v1/admin/config` enforces `https://` allowlisted hosts (`acekicker.app`, `apps.apple.com`, `play.google.com`) on `urls.*` and numeric bounds on `stats.*` prices/thresholds and `tournaments.*` caps.
+  - WAL snapshots write magic `PWS7` (adding bounded `saved_timebanks` persistence) while remaining backward-compatible reading `PWS1`–`PWS6`.
 - **Promo Codes:** `POST /v1/billing/redeem` enforces `remote_config.billing.promo_redemption_enabled` server-side (`403 promo_redemption_disabled` when off). Legacy seeded codes are deactivated by migration `0032`; dev/sandbox must explicitly enable remote config and activate/seed sandbox codes.
 - **Read-only Grafana role:** [infra/grafana/create_readonly_role.sql](../infra/grafana/create_readonly_role.sql).
   - Rotate password anytime in Neon SQL Editor:

@@ -279,7 +279,7 @@ fn production_http_gateway_health_metrics_age_gate_and_rate_limit() {
     assert_eq!(status, 201, "body={}", String::from_utf8_lossy(&body));
     let launched: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let room_code = launched["room_code"].as_str().unwrap().to_owned();
-    assert_eq!(room_code.len(), 6);
+    assert_eq!(room_code.len(), 8);
 
     let (status, _, _) = send_http(
         addr,
@@ -1101,7 +1101,7 @@ fn beta_purchase_disabled_returns_403_and_dev_login_enables_promo_creation() {
     assert_eq!(st, 403, "body={}", String::from_utf8_lossy(&body));
     assert!(String::from_utf8_lossy(&body).contains("beta_purchase_disabled"));
 
-    // With allow_dev_login=true, POST /v1/billing/promo-codes succeeds even without X-Admin-Secret.
+    // SEC-24: Even with allow_dev_login=true, POST /v1/billing/promo-codes fails closed (403) without promo_admin_secret.
     let (st, _, body) = send_http(
         addr,
         "POST",
@@ -1109,7 +1109,7 @@ fn beta_purchase_disabled_returns_403_and_dev_login_enables_promo_creation() {
         Some(&tok),
         Some(r#"{"code":"DEV15","amount_centi_credits":1500}"#),
     );
-    assert_eq!(st, 201, "body={}", String::from_utf8_lossy(&body));
+    assert_eq!(st, 403, "body={}", String::from_utf8_lossy(&body));
 
     handle.shutdown();
 }
@@ -1152,24 +1152,27 @@ fn active_tables_supports_gzip_compression_and_async_actor_oneshot_commands() {
 
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.allow_dev_login = true;
+    cfg.promo_admin_secret = Some("gzip-test-admin".to_owned());
     let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
     let addr = handle.local_addr();
 
-    // Seed credits via dev promo and launch a standalone table.
-    let (st_cfg, _, cfg_body) = send_http(
+    // Seed credits via promo admin secret and launch a standalone table.
+    let (st_cfg, _, cfg_body) = send_http_headers(
         addr,
         "PUT",
         "/v1/admin/config",
         Some(&tok),
         Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
+        &[("X-Admin-Secret", "gzip-test-admin")],
     );
     assert_eq!(st_cfg, 200, "cfg={}", String::from_utf8_lossy(&cfg_body));
-    let (st, _, body) = send_http(
+    let (st, _, body) = send_http_headers(
         addr,
         "POST",
         "/v1/billing/promo-codes",
         Some(&tok),
         Some(r#"{"code":"OPTGZIP","amount_centi_credits":2000}"#),
+        &[("X-Admin-Secret", "gzip-test-admin")],
     );
     assert_eq!(st, 201, "body={}", String::from_utf8_lossy(&body));
     let (st, _, body) = send_http(

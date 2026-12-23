@@ -13,8 +13,8 @@ use crate::types::{
     BetAction, BombPotRule, CompletedHandRecord, EngineCommand, EngineError, EngineEvent,
     HandId, HandParticipantRecord, HandTimelineEntry, PendingBlinds, PreAction, ShowMask,
     StackGrantSource, StraddleKind, Street, TableConfig, TablePhase, TimelineEventKind, UserId,
-    Variant,
-    CONSECUTIVE_TIMEOUTS_FOR_SITOUT, OFFLINE_HANDS_FOR_SITOUT,
+    Variant, CONSECUTIVE_TIMEOUTS_FOR_SITOUT, DISCONNECT_GRACE_COOLDOWN_MS, MAX_CHIPS,
+    MAX_TIMEBANK_CHIPS_PER_TURN, OFFLINE_HANDS_FOR_SITOUT,
 };
 
 /// Apply a single [`EngineCommand`] to [`TableState`] deterministically, returning emitted [`EngineEvent`]s.
@@ -113,6 +113,9 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                 None => (state.config.big_blind, false),
             };
             let resolved_ante = ante.unwrap_or(default_ante);
+            if resolved_ante > MAX_CHIPS {
+                return Err(EngineError::InvalidAmount("bomb pot ante exceeds MAX_CHIPS"));
+            }
             let resolved_db = double_board.unwrap_or(default_db);
             state.queued_bomb_pot = Some(QueuedBombPot {
                 ante: resolved_ante,
@@ -535,6 +538,26 @@ fn offer_waitlist_seats(state: &mut TableState, now_ms: u64, events: &mut Vec<En
     }
 }
 
+const MAX_SAVED_TIMEBANKS: usize = 512;
+
+fn save_player_timebank(
+    state: &mut TableState,
+    player_id: UserId,
+    timebank_chips: u8,
+    timebank_ms: u64,
+) {
+    if state.saved_timebanks.len() >= MAX_SAVED_TIMEBANKS
+        && !state.saved_timebanks.contains_key(&player_id)
+    {
+        if let Some(&first_key) = state.saved_timebanks.keys().next() {
+            state.saved_timebanks.remove(&first_key);
+        }
+    }
+    state
+        .saved_timebanks
+        .insert(player_id, (timebank_chips, timebank_ms));
+}
+
 fn record_rathole_exit(state: &mut TableState, player_id: UserId, cashout: u64, now_ms: u64) {
     state
         .rathole_records
@@ -610,12 +633,22 @@ fn seat_player(
 
     state.rathole_records.remove(&player_id);
 
-    let tb_chips = if state.config.timebank_initial_ms > 0 {
-        state.config.timebank_max_chips
+    let (tb_chips, timebank_ms) = if state.config.timebank_initial_ms > 0 {
+        if !state.config.tournament_mode {
+            if let Some((saved_chips, _saved_ms)) = state.saved_timebanks.remove(&player_id) {
+                let c = saved_chips.min(state.config.timebank_max_chips);
+                (c, u64::from(c).saturating_mul(state.config.timebank_initial_ms))
+            } else {
+                let c = state.config.timebank_max_chips;
+                (c, u64::from(c).saturating_mul(state.config.timebank_initial_ms))
+            }
+        } else {
+            let c = state.config.timebank_max_chips;
+            (c, u64::from(c).saturating_mul(state.config.timebank_initial_ms))
+        }
     } else {
-        0
+        (0, 0)
     };
-    let timebank_ms = u64::from(tb_chips) * state.config.timebank_initial_ms;
 
     state.seats[seat as usize] = Some(SeatState {
         player_id,
@@ -682,10 +715,26 @@ fn stand_up(
     }
 
     if let Some(removed) = state.seats[seat_idx as usize].take() {
-        let cashout = removed.stack + removed.pending_topup;
-        state.total_out += cashout;
-        let session_net = cashout.saturating_add(removed.session_chips_out_offset) as i64
-            - removed.session_chips_in as i64;
+        let cashout = removed
+            .stack
+            .checked_add(removed.pending_topup)
+            .ok_or(EngineError::InvalidAmount("cashout overflow"))?;
+        state.total_out = state
+            .total_out
+            .checked_add(cashout)
+            .ok_or(EngineError::InvalidAmount("total_out overflow"))?;
+        let session_net = i64::try_from(
+            u128::from(cashout).saturating_add(u128::from(removed.session_chips_out_offset)) as i128
+                - i128::from(removed.session_chips_in),
+        )
+        .unwrap_or(if cashout >= removed.session_chips_in {
+            i64::MAX
+        } else {
+            i64::MIN
+        });
+        if !state.config.tournament_mode {
+            save_player_timebank(state, player_id, removed.timebank_chips, removed.timebank_ms);
+        }
         let cumulative_net = {
             let entry = state.table_player_net.entry(player_id).or_insert(0);
             *entry = entry.saturating_add(session_net);
@@ -830,26 +879,33 @@ fn activate_timebank(
     if seat.timebank_chips == 0 || state.config.timebank_initial_ms == 0 {
         return Err(EngineError::InvalidAction("no timebank remaining"));
     }
+    if hand.timers.timebank_chips_used_this_turn >= MAX_TIMEBANK_CHIPS_PER_TURN {
+        return Err(EngineError::InvalidAction(
+            "maximum timebank chips per turn reached",
+        ));
+    }
     let old_adl = hand
         .timers
         .action_deadline_ms
         .ok_or(EngineError::InvalidAction("action clock disabled"))?;
-    let new_dl = old_adl.saturating_add(state.config.timebank_initial_ms);
-    if now_ms >= new_dl {
+    if now_ms >= old_adl {
         return Err(EngineError::StaleTurn);
     }
+    let new_dl = old_adl.saturating_add(state.config.timebank_initial_ms);
 
     let seat_mut = state.seats[seat_idx as usize]
         .as_mut()
         .ok_or(EngineError::SeatEmpty(seat_idx))?;
-    seat_mut.timebank_chips -= 1;
-    seat_mut.timebank_ms = u64::from(seat_mut.timebank_chips) * state.config.timebank_initial_ms;
-    seat_mut.consecutive_timeouts = 0;
+    seat_mut.timebank_chips = seat_mut.timebank_chips.saturating_sub(1);
+    seat_mut.timebank_ms =
+        u64::from(seat_mut.timebank_chips).saturating_mul(state.config.timebank_initial_ms);
 
     hand.timers.using_timebank = true;
     hand.timers.timebank_started_at_ms = Some(now_ms);
     hand.timers.saved_regular_before_timebank_ms = None;
     hand.timers.action_deadline_ms = Some(new_dl);
+    hand.timers.timebank_chips_used_this_turn =
+        hand.timers.timebank_chips_used_this_turn.saturating_add(1);
 
     events.push(EngineEvent::TimebankActivated {
         seat: seat_idx,
@@ -1156,6 +1212,8 @@ fn start_hand(
             dead_pot: 0,
             rit_offer: None,
             timers: TurnTimerState::default(),
+            grace_remaining_by_seat: std::collections::BTreeMap::new(),
+            last_grace_ended_at_by_seat: std::collections::BTreeMap::new(),
             timeline,
             fairness_hash: None,
             fairness_runout: fairness_runout.clone(),
@@ -1387,6 +1445,8 @@ fn start_hand(
         dead_pot,
         rit_offer: None,
         timers: TurnTimerState::default(),
+        grace_remaining_by_seat: std::collections::BTreeMap::new(),
+        last_grace_ended_at_by_seat: std::collections::BTreeMap::new(),
         timeline,
         fairness_hash: None,
         fairness_runout,
@@ -1412,10 +1472,27 @@ fn flush_between_hands(state: &mut TableState, now_ms: u64, events: &mut Vec<Eng
             .is_some_and(|s| s.leaving_after_hand);
         if should_remove {
             if let Some(removed) = state.seats[seat_idx].take() {
-                let cashout = removed.stack + removed.pending_topup;
-                state.total_out += cashout;
-                let session_net = cashout.saturating_add(removed.session_chips_out_offset) as i64
-                    - removed.session_chips_in as i64;
+                let cashout = removed.stack.saturating_add(removed.pending_topup);
+                state.total_out = state.total_out.saturating_add(cashout);
+                let session_net = i64::try_from(
+                    u128::from(cashout)
+                        .saturating_add(u128::from(removed.session_chips_out_offset))
+                        as i128
+                        - i128::from(removed.session_chips_in),
+                )
+                .unwrap_or(if cashout >= removed.session_chips_in {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                });
+                if !state.config.tournament_mode {
+                    save_player_timebank(
+                        state,
+                        removed.player_id,
+                        removed.timebank_chips,
+                        removed.timebank_ms,
+                    );
+                }
                 let cumulative_net = {
                     let entry = state.table_player_net.entry(removed.player_id).or_insert(0);
                     *entry = entry.saturating_add(session_net);
@@ -1786,9 +1863,20 @@ fn start_turn_for_seat(
 
         // Configure timers for this turn.
         let mut timers = TurnTimerState::default();
-        let deadline_ms = if !connected {
-            let grace = now_ms.saturating_add(state.config.disconnect_grace_ms);
+        let remaining_grace_ms = state
+            .hand
+            .as_ref()
+            .and_then(|h| h.grace_remaining_by_seat.get(&seat_idx).copied())
+            .unwrap_or(state.config.disconnect_grace_ms);
+        let in_grace_cooldown = state
+            .hand
+            .as_ref()
+            .and_then(|h| h.last_grace_ended_at_by_seat.get(&seat_idx).copied())
+            .is_some_and(|ended_at| now_ms.saturating_sub(ended_at) < DISCONNECT_GRACE_COOLDOWN_MS);
+        let deadline_ms = if !connected && remaining_grace_ms > 0 && !in_grace_cooldown {
+            let grace = now_ms.saturating_add(remaining_grace_ms);
             timers.grace_deadline_ms = Some(grace);
+            timers.grace_started_at_ms = Some(now_ms);
             timers.saved_action_remaining_ms = state.config.action_clock_ms;
             events.push(EngineEvent::DisconnectGraceStarted {
                 seat: seat_idx,
@@ -1899,14 +1987,14 @@ fn player_action(
     // Note: `hand.pots` already incorporates `hand.dead_pot` via `rebuild_pots`.
     let total_pot_with_street = {
         let hand = state.hand.as_ref().ok_or(EngineError::NoActiveHand)?;
-        let pots_sum: u64 = hand.pots.iter().map(|p| p.amount).sum();
-        let street_sum: u64 = state
+        let pots_sum: u128 = hand.pots.iter().map(|p| u128::from(p.amount)).sum();
+        let street_sum: u128 = state
             .seats
             .iter()
             .flatten()
-            .map(|s| s.street_bet)
+            .map(|s| u128::from(s.street_bet))
             .sum();
-        pots_sum + street_sum
+        u64::try_from(pots_sum.saturating_add(street_sum)).unwrap_or(u64::MAX)
     };
 
     let variant = state.active_variant();
@@ -2044,7 +2132,7 @@ fn player_action(
                         "betting not reopened by short all-in",
                     ));
                 }
-                let max_stack_target = seat.street_bet + seat.stack;
+                let max_stack_target = seat.street_bet.saturating_add(seat.stack);
                 if target <= current_bet || target > max_stack_target {
                     return Err(EngineError::InvalidAction(
                         "raise target outside valid range",
@@ -2557,7 +2645,12 @@ fn complete_hand(
             if !s.in_hand {
                 return None;
             }
-            let net_delta = (s.stack as i64) - (s.hand_starting_stack as i64);
+            let net_delta = i64::try_from(i128::from(s.stack) - i128::from(s.hand_starting_stack))
+                .unwrap_or(if s.stack >= s.hand_starting_stack {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                });
             Some(HandParticipantRecord {
                 seat: idx as u8,
                 player_id: s.player_id,
@@ -2666,10 +2759,19 @@ fn emit_tournament_eliminations(
         eliminated_by.dedup();
 
         if let Some(removed) = state.seats[seat_idx as usize].take() {
-            let cashout = removed.stack + removed.pending_topup;
-            state.total_out += cashout;
-            let session_net = cashout.saturating_add(removed.session_chips_out_offset) as i64
-                - removed.session_chips_in as i64;
+            let cashout = removed.stack.saturating_add(removed.pending_topup);
+            state.total_out = state.total_out.saturating_add(cashout);
+            let session_net = i64::try_from(
+                u128::from(cashout)
+                    .saturating_add(u128::from(removed.session_chips_out_offset))
+                    as i128
+                    - i128::from(removed.session_chips_in),
+            )
+            .unwrap_or(if cashout >= removed.session_chips_in {
+                i64::MAX
+            } else {
+                i64::MIN
+            });
             let entry = state.table_player_net.entry(player_id).or_insert(0);
             *entry = entry.saturating_add(session_net);
         }
@@ -2836,29 +2938,66 @@ fn set_connection_state(
         if let Some(hand) = state.hand.as_mut() {
             if hand.acting_seat == Some(seat_idx) {
                 if !connected {
-                    // Pause action clock / timebank and start DisconnectGraceTimer.
-                    if let Some(dl) = hand.timers.action_deadline_ms.take() {
-                        hand.timers.saved_action_remaining_ms = Some(dl.saturating_sub(now_ms));
-                        hand.timers.timebank_started_at_ms = None;
-                        hand.timers.saved_regular_before_timebank_ms = None;
-                    }
-                    if state.paused {
-                        hand.timers.saved_grace_remaining_ms =
-                            Some(state.config.disconnect_grace_ms);
-                    } else {
-                        let grace_dl = now_ms.saturating_add(state.config.disconnect_grace_ms);
-                        hand.timers.grace_deadline_ms = Some(grace_dl);
-                        events.push(EngineEvent::DisconnectGraceStarted {
-                            seat: seat_idx,
-                            player_id,
-                            deadline_ms: grace_dl,
+                    let remaining_grace_ms = hand
+                        .grace_remaining_by_seat
+                        .get(&seat_idx)
+                        .copied()
+                        .unwrap_or(state.config.disconnect_grace_ms);
+                    let in_cooldown = hand
+                        .last_grace_ended_at_by_seat
+                        .get(&seat_idx)
+                        .is_some_and(|ended_at| {
+                            now_ms.saturating_sub(*ended_at) < DISCONNECT_GRACE_COOLDOWN_MS
                         });
+                    if remaining_grace_ms > 0 && !in_cooldown {
+                        // Pause action clock / timebank and consume cumulative DisconnectGraceTimer budget.
+                        if let Some(dl) = hand.timers.action_deadline_ms.take() {
+                            hand.timers.saved_action_remaining_ms = Some(dl.saturating_sub(now_ms));
+                            hand.timers.timebank_started_at_ms = None;
+                            hand.timers.saved_regular_before_timebank_ms = None;
+                        }
+                        hand.grace_remaining_by_seat
+                            .entry(seat_idx)
+                            .or_insert(remaining_grace_ms);
+                        if state.paused {
+                            hand.timers.saved_grace_remaining_ms = Some(remaining_grace_ms);
+                            hand.timers.grace_started_at_ms = None;
+                        } else {
+                            let grace_dl = now_ms.saturating_add(remaining_grace_ms);
+                            hand.timers.grace_deadline_ms = Some(grace_dl);
+                            hand.timers.grace_started_at_ms = Some(now_ms);
+                            events.push(EngineEvent::DisconnectGraceStarted {
+                                seat: seat_idx,
+                                player_id,
+                                deadline_ms: grace_dl,
+                            });
+                        }
                     }
                 } else {
-                    // Cancel grace timer and resume action clock / timebank (preserving any explicit or timeout sitting_out).
-                    if hand.timers.grace_deadline_ms.take().is_some()
-                        || hand.timers.saved_grace_remaining_ms.take().is_some()
-                    {
+                    // Cancel grace timer, deduct elapsed grace from cumulative budget, start cooldown,
+                    // and resume action clock / timebank (preserving any explicit or timeout sitting_out).
+                    let had_active = hand.timers.grace_deadline_ms.take();
+                    let had_saved = hand.timers.saved_grace_remaining_ms.take();
+                    let started_at = hand.timers.grace_started_at_ms.take();
+                    if had_active.is_some() || had_saved.is_some() {
+                        let new_rem = if let Some(dl) = had_active {
+                            dl.saturating_sub(now_ms)
+                        } else if let Some(rem) = had_saved {
+                            rem
+                        } else if let Some(st) = started_at {
+                            hand.grace_remaining_by_seat
+                                .get(&seat_idx)
+                                .copied()
+                                .unwrap_or(state.config.disconnect_grace_ms)
+                                .saturating_sub(now_ms.saturating_sub(st))
+                        } else {
+                            hand.grace_remaining_by_seat
+                                .get(&seat_idx)
+                                .copied()
+                                .unwrap_or(state.config.disconnect_grace_ms)
+                        };
+                        hand.grace_remaining_by_seat.insert(seat_idx, new_rem);
+                        hand.last_grace_ended_at_by_seat.insert(seat_idx, now_ms);
                         events.push(EngineEvent::DisconnectGraceCancelled {
                             seat: seat_idx,
                             player_id,
@@ -2901,7 +3040,12 @@ fn pause_table(
             hand.timers.saved_regular_before_timebank_ms = None;
         }
         if let Some(dl) = hand.timers.grace_deadline_ms.take() {
-            hand.timers.saved_grace_remaining_ms = Some(dl.saturating_sub(now_ms));
+            let rem = dl.saturating_sub(now_ms);
+            hand.timers.saved_grace_remaining_ms = Some(rem);
+            hand.timers.grace_started_at_ms = None;
+            if let Some(seat_idx) = hand.acting_seat {
+                hand.grace_remaining_by_seat.insert(seat_idx, rem);
+            }
         }
         if let Some(rit) = hand.rit_offer.as_mut() {
             rit.paused_remaining_ms = Some(rit.deadline_ms.saturating_sub(now_ms));
@@ -2926,6 +3070,7 @@ fn resume_table(state: &mut TableState, now_ms: u64, events: &mut Vec<EngineEven
 
         if let Some(rem) = hand.timers.saved_grace_remaining_ms.take() {
             hand.timers.grace_deadline_ms = Some(now_ms.saturating_add(rem));
+            hand.timers.grace_started_at_ms = Some(now_ms);
         } else if acting_connected {
             if let Some(rem) = hand.timers.saved_action_remaining_ms.take() {
                 hand.timers.action_deadline_ms = Some(now_ms.saturating_add(rem));

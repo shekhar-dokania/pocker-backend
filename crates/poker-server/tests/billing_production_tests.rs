@@ -300,7 +300,16 @@ fn build_ecdsa_p256_cert(
         der_tlv(0x01, &[0xff]),
         der_tlv(0x04, &bc_val),
     ]);
-    let exts = der_tlv(0xa3, &der_seq(&[bc_ext]));
+    let exts = if is_ca {
+        der_tlv(0xa3, &der_seq(&[bc_ext]))
+    } else {
+        // Apple App Store leaf marker OID: 1.2.840.113635.100.6.11.1
+        let apple_leaf_ext = der_seq(&[
+            der_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 0x0b, 0x01]),
+            der_tlv(0x04, &[0x05, 0x00]),
+        ]);
+        der_tlv(0xa3, &der_seq(&[bc_ext, apple_leaf_ext]))
+    };
 
     let tbs = der_seq(&[
         version,
@@ -823,7 +832,7 @@ fn run_google_e2e_against_server(
         "/v1/admin/config",
         Some(tok1),
         Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
-        &[],
+        &[("X-Admin-Secret", "billing-test-admin")],
     );
     assert_eq!(st_cfg, 200, "cfg={cfg_body}");
     let (st, red) = send_http(
@@ -994,6 +1003,7 @@ fn e2e_google_play_receipt_verification_and_signed_rtdn_revocation_webhooks() {
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.rate_limit_rpm = 500;
     cfg.allow_dev_login = true;
+    cfg.promo_admin_secret = Some("billing-test-admin".to_owned());
     let extras = ProductionExtras {
         receipt_verifier: Some(verifier),
         ..ProductionExtras::default()
@@ -1055,6 +1065,7 @@ fn e2e_google_play_and_apple_webhooks_against_postgres_when_available() {
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.rate_limit_rpm = 500;
     cfg.allow_dev_login = true;
+    cfg.promo_admin_secret = Some("billing-test-admin".to_owned());
     let jwt_cfg = JwtConfig {
         issuer: cfg.jwt_issuer.clone(),
         secret: cfg.jwt_secret.clone().into_bytes(),

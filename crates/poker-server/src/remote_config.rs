@@ -200,6 +200,7 @@ impl RemoteConfigService {
         if !patch.is_object() {
             return Err("patch must be a JSON object".to_owned());
         }
+        validate_remote_config_patch(&patch)?;
 
         let ts = now_secs() as i64;
         let new_version = if let Some(repo) = &self.pg_repo {
@@ -296,6 +297,95 @@ pub fn merge_json_patch(target: &mut Value, patch: &Value) {
             *target_slot = patch_val.clone();
         }
     }
+}
+
+/// Validates remote config merge patches against URL allowlists and safe numeric bounds (`SEC-24`).
+pub fn validate_remote_config_patch(patch: &Value) -> Result<(), String> {
+    if let Some(urls) = patch.get("urls") {
+        let obj = urls
+            .as_object()
+            .ok_or_else(|| "urls must be a JSON object".to_owned())?;
+        for (key, val) in obj {
+            if val.is_null() {
+                continue;
+            }
+            let s = val
+                .as_str()
+                .ok_or_else(|| format!("urls.{key} must be a string"))?;
+            validate_allowlisted_https_url(key, s)?;
+        }
+    }
+    if let Some(stats) = patch.get("stats").and_then(Value::as_object) {
+        for price_key in [
+            "credit_pass_24h_cost_centi",
+            "credit_pass_7d_cost_centi",
+            "credit_pass_30d_cost_centi",
+        ] {
+            if let Some(v) = stats.get(price_key).filter(|v| !v.is_null()) {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| format!("stats.{price_key} must be a positive integer"))?;
+                if !(1..=100_000).contains(&n) {
+                    return Err(format!("stats.{price_key} must be between 1 and 100000"));
+                }
+            }
+        }
+        for hand_key in ["min_hands_for_reliable", "min_hands_for_archetype"] {
+            if let Some(v) = stats.get(hand_key).filter(|v| !v.is_null()) {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| format!("stats.{hand_key} must be a positive integer"))?;
+                if !(1..=100_000).contains(&n) {
+                    return Err(format!("stats.{hand_key} must be between 1 and 100000"));
+                }
+            }
+        }
+    }
+    if let Some(tourneys) = patch.get("tournaments").and_then(Value::as_object) {
+        if let Some(v) = tourneys.get("max_players_limit").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "tournaments.max_players_limit must be an integer".to_owned())?;
+            if !(2..=1_000).contains(&n) {
+                return Err("tournaments.max_players_limit must be between 2 and 1000".to_owned());
+            }
+        }
+        if let Some(v) = tourneys.get("max_tables_limit").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "tournaments.max_tables_limit must be an integer".to_owned())?;
+            if !(1..=200).contains(&n) {
+                return Err("tournaments.max_tables_limit must be between 1 and 200".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_allowlisted_https_url(field: &str, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(format!("urls.{field} must use https://"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("urls.{field} has invalid host"));
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "acekicker.app" | "apps.apple.com" | "play.google.com"
+    ) || host.ends_with(".acekicker.app");
+    if !allowed {
+        return Err(format!(
+            "urls.{field} host '{host}' is not in the allowed domain list"
+        ));
+    }
+    Ok(())
 }
 
 /// Enforces hard server-side security boundaries that cannot be weakened via config patches.

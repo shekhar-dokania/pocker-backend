@@ -49,6 +49,8 @@ pub enum StatsServiceError {
         /// Required centi-credits.
         required_centi: u64,
     },
+    /// Hosting Credit wallet is delinquent (e.g., pending chargeback or reversal).
+    WalletDelinquent,
     /// Unexpected internal or database failure.
     Internal(String),
 }
@@ -551,6 +553,7 @@ type H2hKey = (String, i64, u64, u64, String);
 #[derive(Default)]
 struct InMemoryStatsStore {
     ingested_hands: HashSet<u64>,
+    hand_participants: HashMap<u64, HashSet<u64>>,
     buckets: HashMap<BucketKey, PlayerStatCounters>,
     h2h: HashMap<H2hKey, H2hStatCounters>,
     showdowns: HashMap<(u64, Option<u64>), Vec<ShowdownSampleRecord>>,
@@ -597,6 +600,8 @@ impl StatsService {
         if !store.ingested_hands.insert(synthetic_id) {
             return;
         }
+        let participants: HashSet<u64> = record.participants.iter().map(|p| p.player_id.0).collect();
+        store.hand_participants.insert(synthetic_id, participants);
 
         for delta in extracted.player_deltas {
             let key = (
@@ -753,6 +758,7 @@ impl StatsService {
                         available_centi,
                         required_centi,
                     },
+                    StatsRepoError::WalletDelinquent => StatsServiceError::WalletDelinquent,
                     StatsRepoError::Database(m) => StatsServiceError::Internal(m),
                 })?;
             return Ok(RedeemPassResponse {
@@ -795,9 +801,14 @@ impl StatsService {
                 .entry(user_id)
                 .or_insert_with(|| StatsEntitlementRecord::free(user_id));
             if !idempotent_replay {
+                let active_sub_exp = if entry.sub_status.as_deref() == Some("active") {
+                    entry.sub_expires_at_secs.unwrap_or(0)
+                } else {
+                    0
+                };
                 let base = now_secs
                     .max(entry.pass_expires_at_secs.unwrap_or(0))
-                    .max(entry.sub_expires_at_secs.unwrap_or(0));
+                    .max(active_sub_exp);
                 entry.tier = "credit_pass".to_owned();
                 entry.pass_expires_at_secs = Some(base.saturating_add(duration_secs));
                 entry.updated_at_secs = now_secs;
@@ -975,7 +986,7 @@ impl StatsService {
 
         let (advanced, by_position, by_stack, sizing, profit_split, leaks, showdowns) = if is_pro {
             let samples = self
-                .load_showdowns(user_id, club_id, variant_filter.as_deref(), 30)
+                .load_showdowns(user_id, None, club_id, variant_filter.as_deref(), 30)
                 .await?;
             (
                 Some(to_advanced_view(&derived)),
@@ -1149,6 +1160,19 @@ impl StatsService {
         })
     }
 
+    /// Returns `true` if `viewer_id` and `target_user_id` share at least one tracked hand in `club_id`.
+    pub async fn has_shared_hands(
+        &self,
+        club_id: u64,
+        viewer_id: u64,
+        target_user_id: u64,
+    ) -> Result<bool, StatsServiceError> {
+        let h2h = self
+            .load_h2h("club", club_id as i64, viewer_id, target_user_id, None)
+            .await?;
+        Ok(h2h.hands_together >= 1)
+    }
+
     /// Builds `GET /v1/stats/players/{target_user_id}` enforcing club guardrails and Pro redaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn get_player_profile(
@@ -1158,6 +1182,7 @@ impl StatsService {
         club_id: Option<u64>,
         variant_raw: Option<&str>,
         club_hud_enabled: bool,
+        show_profit_split: bool,
         cfg: &RemoteStatsConfig,
         now_secs: u64,
     ) -> Result<PlayerProfileResponse, StatsServiceError> {
@@ -1245,14 +1270,25 @@ impl StatsService {
                     None
                 };
                 let samples = self
-                    .load_showdowns(target_user_id, club_id, variant_filter.as_deref(), 30)
+                    .load_showdowns(
+                        target_user_id,
+                        if is_self { None } else { Some(viewer_id) },
+                        club_id,
+                        variant_filter.as_deref(),
+                        30,
+                    )
                     .await?;
+                let profit_split_view = if is_self || show_profit_split {
+                    Some(to_profit_split_view(&overall, &derived))
+                } else {
+                    None
+                };
                 (
                     Some(to_advanced_view(&derived)),
                     Some(to_position_views(&by_pos)),
                     Some(to_stack_views(&by_stk)),
                     Some(to_sizing_view(&overall, &derived)),
-                    Some(to_profit_split_view(&overall, &derived)),
+                    profit_split_view,
                     h2h_view,
                     Some(generate_exploit_tips(&overall, cfg.min_hands_for_archetype)),
                     Some(samples),
@@ -1498,12 +1534,13 @@ impl StatsService {
     async fn load_showdowns(
         &self,
         user_id: u64,
+        viewer_user_id: Option<u64>,
         club_id: Option<u64>,
         variant: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ShowdownSampleRecord>, StatsServiceError> {
         if let Some(pg) = &self.pg_stats {
-            pg.list_showdowns(user_id, club_id, variant, limit)
+            pg.list_showdowns_for_viewer(user_id, viewer_user_id, club_id, variant, limit)
                 .await
                 .map_err(StatsServiceError::Internal)
         } else {
@@ -1511,12 +1548,21 @@ impl StatsService {
                 .memory
                 .read()
                 .map_err(|_| StatsServiceError::Internal("stats lock poisoned".to_owned()))?;
+            let filter_witness = viewer_user_id.filter(|&v| v != user_id);
             let mut items: Vec<ShowdownSampleRecord> = store
                 .showdowns
                 .iter()
                 .filter(|((uid, cid), _)| *uid == user_id && club_id.is_none_or(|c| *cid == Some(c)))
                 .flat_map(|(_, list)| list.iter())
                 .filter(|s| variant.is_none_or(|v| v == s.variant))
+                .filter(|s| {
+                    filter_witness.is_none_or(|viewer| {
+                        store
+                            .hand_participants
+                            .get(&s.hand_id)
+                            .is_some_and(|set| set.contains(&viewer))
+                    })
+                })
                 .cloned()
                 .collect();
             items.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms).then(b.hand_id.cmp(&a.hand_id)));

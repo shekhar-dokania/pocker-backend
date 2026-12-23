@@ -660,7 +660,7 @@ impl ServerHandle {
     pub fn refresh_all_table_snapshots(&self) {
         if let Ok(guard) = self.registry.read() {
             for handle in guard.tables.values() {
-                let _ = handle.tx.send(ActorInput::RefreshSnapshots);
+                let _ = handle.tx.try_send(ActorInput::RefreshSnapshots);
             }
         }
     }
@@ -669,7 +669,7 @@ impl ServerHandle {
     pub fn update_player_display_name(&self, user_id: UserId, display_name: String) {
         if let Ok(guard) = self.registry.read() {
             for handle in guard.tables.values() {
-                let _ = handle.tx.send(ActorInput::UpdatePlayerDisplayName {
+                let _ = handle.tx.try_send(ActorInput::UpdatePlayerDisplayName {
                     user_id,
                     display_name: display_name.clone(),
                 });
@@ -1204,7 +1204,7 @@ impl ServerHandle {
             guard.tables.remove(&table_id)
         };
         if let Some(actor) = removed_actor {
-            let _ = actor.tx.send(ActorInput::Shutdown);
+            let _ = actor.tx.try_send(ActorInput::Shutdown);
         }
         if let Some(pg) = &self.pg_tables {
             let _ = pg.mark_table_terminated(table_id, now_ms()).await;
@@ -1579,7 +1579,7 @@ impl ServerHandle {
             (removed_meta, removed_actor, remaining)
         };
         if let Some(actor) = &removed_actor {
-            let _ = actor.tx.send(ActorInput::Shutdown);
+            let _ = actor.tx.try_send(ActorInput::Shutdown);
         }
         let existed = removed_meta.is_some() || removed_actor.is_some();
         if existed {
@@ -1629,7 +1629,7 @@ impl ServerHandle {
             (matching_ids, removed_actors, remaining)
         };
         for actor in removed_actors {
-            let _ = actor.tx.send(ActorInput::Shutdown);
+            let _ = actor.tx.try_send(ActorInput::Shutdown);
         }
         if !matching_ids.is_empty() {
             crate::telemetry::record_tables_active(remaining);
@@ -2174,7 +2174,7 @@ where
                                 }
                             }
                         } else if let Some((ref actor, uid)) = bound_table {
-                            let _ = actor.tx.send(ActorInput::ClientEnvelope {
+                            let _ = actor.tx.try_send(ActorInput::ClientEnvelope {
                                 conn_id,
                                 user_id: uid,
                                 env,
@@ -2188,7 +2188,7 @@ where
     }
 
     if let Some((actor, uid)) = bound_table {
-        let _ = actor.tx.send(ActorInput::ClientDisconnected {
+        let _ = actor.tx.try_send(ActorInput::ClientDisconnected {
             conn_id,
             user_id: uid,
         });
@@ -2238,6 +2238,52 @@ async fn authenticate_and_join(
             }
             Err(e) => return Err(ServerError::Club(format!("{e:?}"))),
         }
+    } else if actor.metadata.is_quick_seat {
+        // SEC-18: Quick Seat bot tables are private to their owner and matched participants.
+        let is_owner = actor.metadata.owner_id.0 == claims.sub.0;
+        let is_seated = if is_owner {
+            true
+        } else {
+            actor
+                .project_view_async(Some(UserId(claims.sub.0)))
+                .await
+                .is_ok_and(|v| {
+                    v.seats
+                        .iter()
+                        .flatten()
+                        .any(|s| s.player_id.0 == claims.sub.0)
+                })
+        };
+        if !is_owner && !is_seated {
+            return Err(ServerError::Unauthorized(
+                "not authorized for this quick seat table".to_owned(),
+            ));
+        }
+    } else {
+        // SEC-18: Standalone private tables require room_code possession, owner, or active participant status.
+        let is_owner = actor.metadata.owner_id.0 == claims.sub.0;
+        let has_room_code = actor.metadata.room_code.as_deref().is_some_and(|rc| {
+            !rc.is_empty() && rc.eq_ignore_ascii_case(join.table_id.trim())
+        });
+        let is_participant = if is_owner || has_room_code {
+            true
+        } else {
+            actor
+                .project_view_async(Some(UserId(claims.sub.0)))
+                .await
+                .is_ok_and(|v| {
+                    v.seats
+                        .iter()
+                        .flatten()
+                        .any(|s| s.player_id.0 == claims.sub.0)
+                        || v.waitlist.iter().any(|w| w.0 == claims.sub.0)
+                })
+        };
+        if !is_owner && !has_room_code && !is_participant {
+            return Err(ServerError::Unauthorized(
+                "room_code required to access standalone table".to_owned(),
+            ));
+        }
     }
 
     let _prior_conn = handle
@@ -2249,7 +2295,7 @@ async fn authenticate_and_join(
 
     let uid = UserId(claims.sub.0);
     if let Some(real_name) = handle.services.auth.get_display_name(claims.sub).await {
-        let _ = actor.tx.send(ActorInput::UpdatePlayerDisplayName {
+        let _ = actor.tx.try_send(ActorInput::UpdatePlayerDisplayName {
             user_id: uid,
             display_name: real_name,
         });
@@ -2257,7 +2303,7 @@ async fn authenticate_and_join(
     let (reply_tx, reply_rx) = oneshot::channel();
     actor
         .tx
-        .send(ActorInput::ClientJoin {
+        .try_send(ActorInput::ClientJoin {
             conn_id,
             user_id: uid,
             join,
@@ -2497,18 +2543,20 @@ async fn resolve_ended_table_alerts(
     }
 }
 
-fn generate_room_code(table_id: u64) -> String {
+fn generate_room_code(_table_id: u64) -> String {
+    // SEC-17: OS CSPRNG room code with 8 chars over a 32-symbol alphabet (40 bits uniform entropy).
     const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    let mut x = table_id
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(0xBF58_476D_1CE4_E5B9);
-    let mut code = String::with_capacity(6);
-    for _ in 0..6 {
-        x ^= x >> 30;
-        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let idx = (x & 31) as usize;
-        code.push(ALPHABET[idx] as char);
-        x >>= 5;
+    let mut bytes = [0u8; 8];
+    fill_os_random_bytes(&mut bytes);
+    let mut code = String::with_capacity(8);
+    for b in bytes {
+        code.push(ALPHABET[(b & 31) as usize] as char);
     }
     code
+}
+
+pub(crate) fn fill_os_random_bytes(buf: &mut [u8]) {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open("/dev/urandom").expect("failed to open OS CSPRNG");
+    f.read_exact(buf).expect("failed to read OS CSPRNG");
 }

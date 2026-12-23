@@ -151,6 +151,8 @@ pub enum StatsRepoError {
         /// Required centi-credits.
         required_centi: u64,
     },
+    /// Caller's Hosting Credit wallet is delinquent (e.g., pending chargeback/reversal).
+    WalletDelinquent,
     /// Database or serialization failure.
     Database(String),
 }
@@ -165,6 +167,9 @@ impl fmt::Display for StatsRepoError {
                 f,
                 "insufficient hosting credits: available {available_centi}, required {required_centi}"
             ),
+            Self::WalletDelinquent => {
+                write!(f, "hosting credit wallet is delinquent")
+            }
             Self::Database(msg) => write!(f, "{msg}"),
         }
     }
@@ -1014,22 +1019,46 @@ impl PgStatsRepo {
         variant: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ShowdownSampleRecord>, String> {
+        self.list_showdowns_for_viewer(user_id, None, club_id, variant, limit)
+            .await
+    }
+
+    /// Lists showdown samples for `user_id`, optionally restricting opponent samples to hands
+    /// witnessed by `viewer_user_id` (present in `hand_participants`).
+    pub async fn list_showdowns_for_viewer(
+        &self,
+        user_id: u64,
+        viewer_user_id: Option<u64>,
+        club_id: Option<u64>,
+        variant: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ShowdownSampleRecord>, String> {
         let lim = limit.clamp(1, MAX_SHOWDOWN_SAMPLES_PER_USER_CLUB);
+        let filter_witness = viewer_user_id.filter(|&v| v != user_id);
         let rows = sqlx::query(
-            "SELECT hand_id, table_id, club_id, user_id, variant,
-                    hole_cards_json, board_cards_json, hand_category,
-                    net_delta, pot_size, timestamp_ms
-             FROM player_showdown_samples
-             WHERE user_id = $1
-               AND ($2::BIGINT IS NULL OR club_id = $2)
-               AND ($3::TEXT IS NULL OR variant = $3)
-             ORDER BY timestamp_ms DESC, sample_id DESC
+            "SELECT s.hand_id, s.table_id, s.club_id, s.user_id, s.variant,
+                    s.hole_cards_json, s.board_cards_json, s.hand_category,
+                    s.net_delta, s.pot_size, s.timestamp_ms
+             FROM player_showdown_samples s
+             WHERE s.user_id = $1
+               AND ($2::BIGINT IS NULL OR s.club_id = $2)
+               AND ($3::TEXT IS NULL OR s.variant = $3)
+               AND (
+                   $5::BIGINT IS NULL
+                   OR EXISTS (
+                       SELECT 1 FROM hand_participants hp
+                       WHERE hp.hand_id = s.hand_id
+                         AND hp.user_id = $5
+                   )
+               )
+             ORDER BY s.timestamp_ms DESC, s.sample_id DESC
              LIMIT $4",
         )
         .bind(user_id as i64)
         .bind(club_id.map(|c| c as i64))
         .bind(variant)
         .bind(lim)
+        .bind(filter_witness.map(|v| v as i64))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| format!("list_showdowns: {e}"))?;
@@ -1345,13 +1374,19 @@ impl PgStatsRepo {
         .await
         .map_err(|e| StatsRepoError::Database(format!("redeem_pass ensure wallet: {e}")))?;
 
-        let bal_i64: i64 = sqlx::query_scalar(
-            "SELECT balance_centi FROM credit_wallets WHERE owner_id = $1 FOR UPDATE",
+        let wallet_row = sqlx::query(
+            "SELECT balance_centi, delinquent FROM credit_wallets WHERE owner_id = $1 FOR UPDATE",
         )
         .bind(&owner_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| StatsRepoError::Database(format!("redeem_pass lock wallet: {e}")))?;
+        let bal_i64: i64 = wallet_row
+            .try_get("balance_centi")
+            .map_err(|e| StatsRepoError::Database(format!("redeem_pass bal col: {e}")))?;
+        let delinquent: bool = wallet_row
+            .try_get("delinquent")
+            .map_err(|e| StatsRepoError::Database(format!("redeem_pass del col: {e}")))?;
 
         let existing_ledger: Option<i64> = sqlx::query_scalar(
             "SELECT balance_after_centi FROM credit_ledger_entries WHERE idempotency_key = $1",
@@ -1385,6 +1420,10 @@ impl PgStatsRepo {
                 charged_centi: 0,
                 idempotent_replay: true,
             });
+        }
+
+        if delinquent {
+            return Err(StatsRepoError::WalletDelinquent);
         }
 
         if bal_i64 < cost_i64 {
@@ -1446,9 +1485,14 @@ impl PgStatsRepo {
         .await
         .map_err(|e| StatsRepoError::Database(format!("redeem_pass lock ent: {e}")))?;
         let cur = decode_entitlement_row(&cur_row);
+        let active_sub_exp = if cur.sub_status.as_deref() == Some("active") {
+            cur.sub_expires_at_secs.unwrap_or(0)
+        } else {
+            0
+        };
         let base_exp = now_secs
             .max(cur.pass_expires_at_secs.unwrap_or(0))
-            .max(cur.sub_expires_at_secs.unwrap_or(0));
+            .max(active_sub_exp);
         let next_exp = base_exp.saturating_add(duration_secs);
 
         let upd_row = sqlx::query(

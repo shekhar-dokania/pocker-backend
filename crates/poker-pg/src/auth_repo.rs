@@ -1268,9 +1268,115 @@ impl PgAuthRepo {
                 AuthError::InvalidComplianceInput(format!("pg delete notif prefs: {e}"))
             })?;
 
+        // SEC-25: Complete GDPR/CCPA & store-compliance PII erasure across related tables.
+        sqlx::query(
+            "UPDATE club_memberships
+             SET club_nickname = 'Deleted User',
+                 admin_alias_note = NULL
+             WHERE user_id = $1",
+        )
+        .bind(uid_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg scrub club memberships: {e}")))?;
+
+        sqlx::query(
+            "DELETE FROM player_notes WHERE owner_user_id = $1 OR target_user_id = $1",
+        )
+        .bind(uid_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg delete player notes: {e}")))?;
+
+        sqlx::query("DELETE FROM player_stat_buckets WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg delete player stat buckets: {e}"))
+            })?;
+
+        sqlx::query("DELETE FROM h2h_stat_buckets WHERE hero_user_id = $1 OR villain_user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg delete h2h stat buckets: {e}"))
+            })?;
+
+        sqlx::query("DELETE FROM player_showdown_samples WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg delete showdown samples: {e}"))
+            })?;
+
+        sqlx::query("DELETE FROM stats_entitlements WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg delete stats entitlements: {e}"))
+            })?;
+
+        sqlx::query("DELETE FROM hand_bookmarks WHERE user_id = $1")
+            .bind(uid_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg delete hand bookmarks: {e}"))
+            })?;
+
+        sqlx::query(
+            "UPDATE grievance_tickets
+             SET subject = 'Deleted User Request',
+                 description = '[deleted]'
+             WHERE user_id = $1",
+        )
+        .bind(uid_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg scrub grievance tickets: {e}"))
+        })?;
+
+        sqlx::query(
+            "UPDATE abuse_reports
+             SET details = '[deleted]'
+             WHERE reporter_user_id = $1 OR target_user_id = $1",
+        )
+        .bind(uid_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg scrub abuse reports: {e}")))?;
+
+        sqlx::query(
+            "UPDATE table_ledger_sessions
+             SET display_name = 'Deleted User'
+             WHERE user_id = $1",
+        )
+        .bind(uid_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg scrub ledger names: {e}")))?;
+
+        sqlx::query(
+            "UPDATE tournament_entries
+             SET display_name = 'Deleted User'
+             WHERE user_id = $1",
+        )
+        .bind(uid_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg scrub tournament entry names: {e}"))
+        })?;
+
         sqlx::query(
             "UPDATE users
-             SET avatar_id = NULL,
+             SET display_name = 'Deleted User',
+                 avatar_id = NULL,
                  globally_suspended = TRUE,
                  identity_tombstoned = TRUE
              WHERE user_id = $1",

@@ -1952,6 +1952,7 @@ name = "poker-tournaments"
 version = "0.1.0"
 dependencies = [
  "poker-core",
+ "poker-eval",
  "proptest",
  "serde",
  "serde_json",

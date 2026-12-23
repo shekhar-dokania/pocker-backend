@@ -117,8 +117,10 @@ pub struct ServerConfig {
     pub google_verify_url: Option<String>,
     /// Allow deferred Web Checkout stub verification (`POKER_ALLOW_STUB_WEB_CHECKOUT`, default `false`).
     pub allow_stub_web_checkout: bool,
-    /// Optional admin secret authorizing `POST /v1/billing/promo-codes` (`POKER_PROMO_ADMIN_SECRET`).
+    /// Optional admin secret authorizing `POST /v1/billing/promo-codes` and `PUT /v1/admin/config` (`POKER_PROMO_ADMIN_SECRET`).
     pub promo_admin_secret: Option<String>,
+    /// Optional bearer token protecting `GET /metrics` (`POKER_METRICS_TOKEN`).
+    pub metrics_token: Option<String>,
     /// Per-owner/IP rate limit per minute on `POST /v1/billing/redeem` (`POKER_REDEEM_RATE_LIMIT_RPM`, default `10`).
     pub redeem_rate_limit_rpm: u32,
     /// Expected Apple App Store bundle ID (`POKER_APPLE_BUNDLE_ID`).
@@ -245,6 +247,10 @@ impl fmt::Debug for ServerConfig {
                 "promo_admin_secret",
                 &self.promo_admin_secret.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "metrics_token",
+                &self.metrics_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("redeem_rate_limit_rpm", &self.redeem_rate_limit_rpm)
             .field("apple_bundle_id", &self.apple_bundle_id)
             .field("apple_issuer_id", &self.apple_issuer_id)
@@ -357,6 +363,7 @@ impl ServerConfig {
             google_verify_url: None,
             allow_stub_web_checkout: false,
             promo_admin_secret: None,
+            metrics_token: None,
             redeem_rate_limit_rpm: 10,
             apple_bundle_id: None,
             apple_issuer_id: None,
@@ -507,6 +514,7 @@ impl ServerConfig {
             false,
         )?;
         let promo_admin_secret = non_empty("POKER_PROMO_ADMIN_SECRET");
+        let metrics_token = non_empty("POKER_METRICS_TOKEN");
         let redeem_rate_limit_rpm = parse_u32_env(
             non_empty("POKER_REDEEM_RATE_LIMIT_RPM"),
             "POKER_REDEEM_RATE_LIMIT_RPM",
@@ -612,6 +620,7 @@ impl ServerConfig {
             google_verify_url,
             allow_stub_web_checkout,
             promo_admin_secret,
+            metrics_token,
             redeem_rate_limit_rpm,
             apple_bundle_id,
             apple_issuer_id,
@@ -696,6 +705,14 @@ impl ServerConfig {
                 key: "POKER_JWT_REFRESH_TTL_SECS",
                 reason: "must be >= 1".to_owned(),
             });
+        }
+        if !self.allow_unverified_iap
+            && self.google_package_name.is_some()
+            && self.google_pubsub_service_account_email.is_none()
+        {
+            tracing::warn!(
+                "POKER_GOOGLE_PUBSUB_SERVICE_ACCOUNT_EMAIL is unset while Google Play is configured; set it in production to pin Pub/Sub webhook sender identity"
+            );
         }
         if let Some(hex) = &self.wal_master_key_hex {
             if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {

@@ -16,9 +16,9 @@ pub mod redis_coord;
 
 pub use nats_wal::{EnvMasterKeyProvider, NatsWalConfig, NatsWalStore};
 pub use providers::{
-    GoogleRtdnEvent, JwksOidcVerifier, OidcVerifierConfig, ProductionReceiptVerifier,
-    ReceiptVerifierConfig, StubIndiaDltSmsProvider, VerifiedAppleNotification, VerifiedGoogleRtdn,
-    WebhookVerifyError,
+    expected_android_obfuscated_account_id, expected_ios_app_account_token, GoogleRtdnEvent,
+    JwksOidcVerifier, OidcVerifierConfig, ProductionReceiptVerifier, ReceiptVerifierConfig,
+    StubIndiaDltSmsProvider, VerifiedAppleNotification, VerifiedGoogleRtdn, WebhookVerifyError,
 };
 pub use pubsub::{ClusterEvent, NatsClusterBus};
 pub use push::{
