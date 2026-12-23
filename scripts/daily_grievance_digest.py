@@ -27,7 +27,7 @@ SENTRY_TOKEN = os.environ.get("SENTRY_AUTH_TOKEN", "").strip()
 PROD_DATABASE_URL = os.environ.get("PROD_DATABASE_URL", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-DIGEST_TO_EMAIL = os.environ.get("DIGEST_TO_EMAIL", "shekhar.pesit@gmail.com").strip()
+DIGEST_TO_EMAIL = os.environ.get("DIGEST_TO_EMAIL", "").strip()
 GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", "").strip()
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
@@ -496,9 +496,16 @@ def _discover_gemini_models() -> list[str]:
     if GEMINI_MODEL:
         return [GEMINI_MODEL]
     fallback = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]
-    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(GEMINI_API_KEY)}"
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "x-goog-api-key": GEMINI_API_KEY,
+            "Accept": "application/json",
+        },
+    )
     try:
-        with urllib.request.urlopen(url, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         models = data.get("models") or []
     except Exception as exc:
@@ -599,9 +606,17 @@ def maybe_generate_rca_with_gemini(
     for model_id in _discover_gemini_models():
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{urllib.parse.quote(model_id)}:generateContent?key={urllib.parse.quote(GEMINI_API_KEY)}"
+            f"{urllib.parse.quote(model_id)}:generateContent"
         )
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": GEMINI_API_KEY,
+            },
+            method="POST",
+        )
         try:
             with urllib.request.urlopen(req, timeout=35) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -629,6 +644,13 @@ def maybe_generate_rca_with_gemini(
 
 
 def send_email(subject: str, body_md: str, body_html: str) -> str:
+    if not DIGEST_TO_EMAIL:
+        print(
+            "Warning: DIGEST_TO_EMAIL is not configured; skipping email delivery.",
+            file=sys.stderr,
+        )
+        return "Email delivery skipped (DIGEST_TO_EMAIL not configured)"
+
     if RESEND_API_KEY:
         payload = json.dumps(
             {

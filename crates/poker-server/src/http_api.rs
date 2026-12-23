@@ -1177,6 +1177,10 @@ pub fn build_router(
         .route("/v1/stats/entitlement", get(get_stats_entitlement_handler))
         .route("/v1/stats/trial", post(activate_stats_trial_handler))
         .route("/v1/stats/redeem-pass", post(redeem_stats_pass_handler))
+        .route(
+            "/v1/stats/subscription/verify",
+            post(verify_stats_subscription_handler),
+        )
         .route("/v1/stats/me", get(get_self_stats_handler))
         .route(
             "/v1/stats/table/{table_id}/hud",
@@ -1234,11 +1238,12 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
             header::IF_NONE_MATCH,
             HeaderName::from_static("x-admin-secret"),
             HeaderName::from_static("x-platform"),
+            HeaderName::from_static("x-app-platform"),
             HeaderName::from_static("x-app-version"),
             HeaderName::from_static("x-app-build"),
         ]);
 
-    if origins.is_empty() || origins.iter().any(|o| o == "*") {
+    if origins.iter().any(|o| o == "*") {
         base.allow_origin(Any)
     } else {
         let parsed: Vec<HeaderValue> = origins
@@ -1658,7 +1663,7 @@ async fn readyz_handler(State(state): State<ApiState>) -> Response {
 }
 
 async fn metrics_handler(headers: HeaderMap, State(state): State<ApiState>) -> Response {
-    // SEC-24: Gate `/metrics` behind optional bearer `POKER_METRICS_TOKEN`.
+    // SEC-24: Gate `/metrics` behind bearer `POKER_METRICS_TOKEN`; fail closed in non-dev.
     if let Some(expected) = state.config.metrics_token.as_deref() {
         let provided = headers
             .get(header::AUTHORIZATION)
@@ -1676,6 +1681,13 @@ async fn metrics_handler(headers: HeaderMap, State(state): State<ApiState>) -> R
             )
             .into_response();
         }
+    } else if !state.config.allow_dev_login && !state.config.allow_insecure_plaintext {
+        return ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "metrics endpoint disabled until POKER_METRICS_TOKEN is configured",
+        )
+        .into_response();
     }
     telemetry::record_tables_active(state.handle.active_table_count());
     telemetry::record_quick_seat_tables_active(state.handle.quick_seat_table_count());
@@ -1699,7 +1711,6 @@ async fn metrics_handler(headers: HeaderMap, State(state): State<ApiState>) -> R
 struct WsQuery {
     table_id: Option<String>,
     tournament_id: Option<u64>,
-    token: Option<String>,
     invite_code: Option<String>,
 }
 
@@ -1728,7 +1739,6 @@ async fn ws_upgrade_handler(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
             .map(str::trim)
-            .or_else(|| q.token.as_deref().map(str::trim))
             .ok_or_else(|| {
                 ApiError::new(
                     StatusCode::UNAUTHORIZED,
@@ -5865,21 +5875,25 @@ async fn submit_diagnostic_report_handler(
     Json(body): Json<DiagnosticReportPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    let summary: String = body.summary.trim().chars().take(500).collect();
-    if summary.is_empty() {
+    let raw_summary: String = body.summary.trim().chars().take(500).collect();
+    if raw_summary.is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_report",
             "Diagnostic summary cannot be empty.",
         ));
     }
+    let summary = crate::sentry_scrub::scrub_sentry_text(&raw_summary);
     let platform: String = body.platform.trim().chars().take(32).collect();
     let app_version: String = body.app_version.trim().chars().take(32).collect();
     let events: Vec<String> = body
         .recent_events
         .into_iter()
         .take(100)
-        .map(|s| s.chars().take(256).collect())
+        .map(|s| {
+            let truncated: String = s.chars().take(256).collect();
+            crate::sentry_scrub::scrub_sentry_text(&truncated)
+        })
         .collect();
     let report_id = format!("diag_{}_{}", claims.sub.0, now_ms());
 
@@ -9691,6 +9705,24 @@ fn revoke_outcome_response(outcome: RevokeReceiptOutcome, fallback_tx_id: &str) 
     }
 }
 
+fn revoke_outcome_response_with_subscription(
+    outcome: RevokeReceiptOutcome,
+    fallback_tx_id: &str,
+    subscription_revoked: bool,
+) -> Response {
+    match outcome {
+        RevokeReceiptOutcome::NotFound if subscription_revoked => Json(serde_json::json!({
+            "status": "revoked",
+            "revoked": true,
+            "already_processed": false,
+            "subscription_updated": true,
+            "external_tx_id": fallback_tx_id,
+        }))
+        .into_response(),
+        other => revoke_outcome_response(other, fallback_tx_id),
+    }
+}
+
 async fn apple_webhook_handler(
     State(state): State<ApiState>,
     raw_body: Bytes,
@@ -9716,6 +9748,22 @@ async fn apple_webhook_handler(
         .verify_apple_notification_v2(signed_payload)
         .map_err(map_webhook_verify_error)?;
 
+    let mut tx_ids = Vec::with_capacity(2);
+    if let Some(orig) = notif
+        .original_transaction_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tx_ids.push(orig.to_owned());
+    }
+    if !notif.transaction_id.trim().is_empty()
+        && !tx_ids.iter().any(|id| id == notif.transaction_id.trim())
+    {
+        tx_ids.push(notif.transaction_id.trim().to_owned());
+    }
+
+    let now = now_secs();
     match notif.notification_type.as_str() {
         "REFUND" | "REVOKE" => {
             let outcome = state
@@ -9727,10 +9775,95 @@ async fn apple_webhook_handler(
                     external_tx_id: Some(notif.transaction_id.clone()),
                     token_hash: None,
                     reason: format!("Apple {} ({})", notif.notification_type, notif.product_id),
-                    revoked_at_secs: now_secs(),
+                    revoked_at_secs: now,
                 })
                 .await?;
-            Ok(revoke_outcome_response(outcome, &notif.transaction_id))
+            let sub_revoked = state
+                .stats
+                .apply_subscription_webhook_status(
+                    "apple_sub",
+                    &tx_ids,
+                    "revoked",
+                    notif.revocation_date_secs,
+                    now,
+                )
+                .await?;
+            Ok(revoke_outcome_response_with_subscription(
+                outcome,
+                &notif.transaction_id,
+                sub_revoked,
+            ))
+        }
+        "EXPIRED" | "GRACE_PERIOD_EXPIRED" => {
+            let updated = state
+                .stats
+                .apply_subscription_webhook_status(
+                    "apple_sub",
+                    &tx_ids,
+                    "expired",
+                    notif.expires_date_secs,
+                    now,
+                )
+                .await?;
+            Ok(Json(serde_json::json!({
+                "status": "processed",
+                "revoked": false,
+                "already_processed": false,
+                "subscription_status": "expired",
+                "subscription_updated": updated,
+                "notification_type": notif.notification_type,
+                "notification_uuid": notif.notification_uuid,
+            }))
+            .into_response())
+        }
+        "DID_FAIL_TO_RENEW" => {
+            let sub_status = if notif.subtype.as_deref() == Some("GRACE_PERIOD") {
+                "grace"
+            } else {
+                "expired"
+            };
+            let updated = state
+                .stats
+                .apply_subscription_webhook_status(
+                    "apple_sub",
+                    &tx_ids,
+                    sub_status,
+                    notif.expires_date_secs,
+                    now,
+                )
+                .await?;
+            Ok(Json(serde_json::json!({
+                "status": "processed",
+                "revoked": false,
+                "already_processed": false,
+                "subscription_status": sub_status,
+                "subscription_updated": updated,
+                "notification_type": notif.notification_type,
+                "notification_uuid": notif.notification_uuid,
+            }))
+            .into_response())
+        }
+        "DID_RENEW" | "SUBSCRIBED" => {
+            let updated = state
+                .stats
+                .apply_subscription_webhook_status(
+                    "apple_sub",
+                    &tx_ids,
+                    "active",
+                    notif.expires_date_secs,
+                    now,
+                )
+                .await?;
+            Ok(Json(serde_json::json!({
+                "status": "processed",
+                "revoked": false,
+                "already_processed": false,
+                "subscription_status": "active",
+                "subscription_updated": updated,
+                "notification_type": notif.notification_type,
+                "notification_uuid": notif.notification_uuid,
+            }))
+            .into_response())
         }
         other => Ok(Json(serde_json::json!({
             "status": "ignored",
@@ -9757,6 +9890,7 @@ async fn google_webhook_handler(
         .await
         .map_err(map_webhook_verify_error)?;
 
+    let now = now_secs();
     match rtdn.event {
         GoogleRtdnEvent::OneTimeProduct {
             notification_type,
@@ -9778,7 +9912,7 @@ async fn google_webhook_handler(
                     external_tx_id: None,
                     token_hash: Some(token_hash),
                     reason,
-                    revoked_at_secs: now_secs(),
+                    revoked_at_secs: now,
                 })
                 .await?;
             Ok(revoke_outcome_response(outcome, ""))
@@ -9790,6 +9924,14 @@ async fn google_webhook_handler(
             let token_hash =
                 poker_auth::crypto::hex_encode(&poker_auth::sha256(purchase_token.as_bytes()));
             let fallback = order_id.clone().unwrap_or_default();
+            let mut tx_ids = vec![purchase_token, token_hash.clone()];
+            if let Some(oid) = order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tx_ids.push(oid.to_owned());
+            }
             let outcome = state
                 .handle
                 .services()
@@ -9799,10 +9941,61 @@ async fn google_webhook_handler(
                     external_tx_id: order_id,
                     token_hash: Some(token_hash),
                     reason: "Google Play RTDN revocation".to_owned(),
-                    revoked_at_secs: now_secs(),
+                    revoked_at_secs: now,
                 })
                 .await?;
-            Ok(revoke_outcome_response(outcome, &fallback))
+            let sub_revoked = state
+                .stats
+                .apply_subscription_webhook_status("google_sub", &tx_ids, "revoked", None, now)
+                .await?;
+            Ok(revoke_outcome_response_with_subscription(
+                outcome,
+                &fallback,
+                sub_revoked,
+            ))
+        }
+        GoogleRtdnEvent::Subscription {
+            notification_type,
+            purchase_token,
+            subscription_id,
+        } => {
+            let mapped_status = match notification_type {
+                12 => Some("revoked"),
+                13 | 5 | 10 => Some("expired"),
+                6 => Some("grace"),
+                1 | 2 | 7 => Some("active"),
+                _ => None,
+            };
+            let Some(sub_status) = mapped_status else {
+                return Ok(Json(serde_json::json!({
+                    "status": "ignored",
+                    "revoked": false,
+                    "already_processed": false,
+                    "notification_type": notification_type,
+                    "subscription_id": subscription_id,
+                    "package_name": rtdn.package_name,
+                }))
+                .into_response());
+            };
+            let token_hash =
+                poker_auth::crypto::hex_encode(&poker_auth::sha256(purchase_token.as_bytes()));
+            let tx_ids = vec![purchase_token, token_hash];
+            let updated = state
+                .stats
+                .apply_subscription_webhook_status("google_sub", &tx_ids, sub_status, None, now)
+                .await?;
+            let is_revoked = sub_status == "revoked" && updated;
+            Ok(Json(serde_json::json!({
+                "status": if is_revoked { "revoked" } else { "processed" },
+                "revoked": is_revoked,
+                "already_processed": false,
+                "subscription_status": sub_status,
+                "subscription_updated": updated,
+                "notification_type": notification_type,
+                "subscription_id": subscription_id,
+                "package_name": rtdn.package_name,
+            }))
+            .into_response())
         }
         _ => Ok(Json(serde_json::json!({
             "status": "ignored",
@@ -11813,6 +12006,115 @@ async fn redeem_stats_pass_handler(
             body.idempotency_key,
             &cfg,
             now_secs(),
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+#[derive(Deserialize)]
+struct VerifyStatsSubscriptionPayload {
+    provider: String,
+    product_sku: String,
+    payload_token: String,
+    #[serde(default)]
+    external_tx_id: Option<String>,
+    #[serde(default)]
+    expires_at_secs: Option<u64>,
+}
+
+async fn verify_stats_subscription_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<VerifyStatsSubscriptionPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let cfg = require_stats_enabled(&state).await?;
+
+    let (receipt_provider, stats_provider) = match body.provider.trim().to_ascii_lowercase().as_str()
+    {
+        "apple" | "apple_iap" | "apple_sub" => (ReceiptProvider::AppleIap, "apple_sub"),
+        "google" | "google_play" | "google_sub" => (ReceiptProvider::GooglePlay, "google_sub"),
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_provider",
+                "provider must be 'apple_iap'/'apple_sub' or 'google_play'/'google_sub'",
+            ));
+        }
+    };
+
+    let product_sku = body.product_sku.trim().to_owned();
+    let payload_token = body.payload_token.trim().to_owned();
+    let external_tx_id = body
+        .external_tx_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    if product_sku.is_empty() || payload_token.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_receipt",
+            "product_sku and payload_token must be non-empty",
+        ));
+    }
+
+    let monthly = cfg.pro_monthly_sku.trim();
+    let annual = cfg.pro_annual_sku.trim();
+    let sku_allowed = (!monthly.is_empty() && product_sku == monthly)
+        || (!annual.is_empty() && product_sku == annual);
+    if !sku_allowed {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_sku",
+            "product_sku must match configured pro_monthly_sku or pro_annual_sku",
+        ));
+    }
+
+    let now = now_secs();
+    let raw = RawReceipt {
+        provider: receipt_provider,
+        external_tx_id,
+        owner_id: BillingUserId::from(claims.sub.0.to_string()),
+        product_sku: product_sku.clone(),
+        payload_token,
+        issued_at_secs: now,
+    };
+    let verified = state
+        .receipt_verifier
+        .verify_subscription_receipt(raw)
+        .await
+        .map_err(ApiError::from)?;
+
+    let expires_at_secs = verified
+        .expires_at_secs
+        .or(body.expires_at_secs)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_receipt",
+                "subscription expiration timestamp missing from verified receipt",
+            )
+        })?;
+    if expires_at_secs <= now {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "subscription_expired",
+            "subscription receipt is already expired",
+        ));
+    }
+
+    let resp = state
+        .stats
+        .grant_subscription_entitlement(
+            claims.sub.0,
+            stats_provider,
+            &product_sku,
+            &verified.original_tx_id,
+            expires_at_secs,
+            "active",
+            &cfg,
+            now,
         )
         .await?;
     Ok((StatusCode::OK, Json(resp)))

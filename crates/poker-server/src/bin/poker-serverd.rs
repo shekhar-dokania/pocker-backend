@@ -70,6 +70,8 @@ fn init_sentry() -> sentry::ClientInitGuard {
         release: sentry::release_name!(),
         traces_sample_rate: 0.0,
         send_default_pii: false,
+        before_send: Some(Arc::new(poker_server::scrub_sentry_event)),
+        before_breadcrumb: Some(Arc::new(poker_server::scrub_sentry_breadcrumb)),
         ..Default::default()
     })
 }
@@ -94,6 +96,14 @@ async fn async_main() {
         tls = config.tls_enabled(),
         "starting poker-serverd"
     );
+    if !config.allow_dev_login
+        && !config.allow_insecure_plaintext
+        && config.metrics_token.is_none()
+    {
+        tracing::warn!(
+            "POKER_METRICS_TOKEN is unset in non-dev mode; GET /metrics will fail closed (401) until configured"
+        );
+    }
 
     let (services, mut extras) = match build_production_services(&config).await {
         Ok(pair) => pair,
@@ -258,13 +268,8 @@ async fn build_production_services(
         );
         Some(Arc::new(ChaCha20HmacCipher::new(kms)) as Arc<dyn WalCipher>)
     } else {
-        if !config.allow_dev_login {
-            tracing::error!(
-                "WAL encryption disabled in non-dev mode (set POKER_WAL_KEYRING_HEX or POKER_WAL_MASTER_KEY_HEX)"
-            );
-        } else {
-            tracing::warn!("WAL encryption disabled (POKER_WAL_MASTER_KEY_HEX not set)");
-        }
+        config.require_wal_key_in_non_dev()?;
+        tracing::warn!("WAL encryption disabled (POKER_WAL_MASTER_KEY_HEX not set)");
         None
     };
 

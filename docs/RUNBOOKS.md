@@ -19,8 +19,30 @@ curl -sS -i https://acekicker.app/.well-known/assetlinks.json
 ```
 
 Notes:
-- `ci.yml` includes a `deploy-fly` job that stays skipped unless `FLY_API_TOKEN` is set in GitHub Secrets. Deploys are manual by design.
+- `ci.yml` defines `deploy-staging` (pushes to `main`/`master` or `workflow_dispatch` with `target=staging`) and `deploy-prod` (tags `v*` or `workflow_dispatch` with `target=prod`, gated on GitHub `production` environment protection and `supply-chain-security`). Both skip cleanly if `FLY_API_TOKEN` is unset.
+- `fly.toml` currently keeps `min_machines_running = 0` (`auto_stop_machines = "suspend"`, `256mb` RAM + `256 MB` swap) for cost savings during testing; bump to `min_machines_running = 1` before public scale to avoid cold-start latency and live WebSocket / tournament-clock suspension.
 - For infrastructure metrics (CPU, RAM, HTTP, WS), use `https://fly-metrics.net`.
+
+### Fly.io Release Rollback (`flyctl releases rollback`)
+
+If a production release exhibits elevated 5xx errors, WAL recovery anomalies, or fails `synthetic_probe.py --env prod --readonly`:
+
+```bash
+cd ~/workspace/poker-backend
+# 1. Inspect recent releases and identify the last known-good version (e.g., v42)
+flyctl releases --app club-poker-backend
+
+# 2. Roll back immediately to the previous known-good image
+flyctl releases rollback <PREVIOUS_IMAGE_OR_VERSION> --app club-poker-backend
+
+# 3. Verify health, WAL recovery logs, and read-only synthetic probe
+flyctl logs --app club-poker-backend --no-tail | tail -n 80
+curl -sS -i https://acekicker.app/healthz
+curl -sS -i https://acekicker.app/readyz
+python3 scripts/synthetic_probe.py --env prod --readonly
+```
+
+Note: Because Postgres migrations follow expand-and-contract rules, rolling back the application image is safe against additive schema changes; never run destructive `DROP` migrations in the same release as code changes.
 
 ---
 
@@ -30,17 +52,19 @@ Notes:
 - **Migrations:** live under `poker-backend/migrations/` and run automatically on server boot (`POKER_RUN_MIGRATIONS = "true"` in `fly.toml`).
   - Migration `0032_security_p0_hardening.sql` deactivates the legacy seeded promo codes (`HOMEGAME10`, `BETA20`, `FRIENDS50`), creates `deleted_identity_tombstones`, and adds `users.identity_tombstoned BOOLEAN NOT NULL DEFAULT FALSE`.
 - **Security & WAL Environment Variables (Wave 1 P0 Hardening):**
-  - `POKER_WAL_KEYRING_HEX`: comma-separated `<key_id>:<64-hex>,...` entries (first entry is active sealing key; trailing entries remain readable for decryption during rotation). Takes precedence over `POKER_WAL_MASTER_KEY_HEX` + `POKER_WAL_KEY_ID`. Key bytes are zeroized on drop.
-  - `POKER_WAL_ALLOW_PLAINTEXT_FALLBACK`: default `false` (fail-closed). Set to `true` **only** during a one-time migration from legacy plaintext `PWS6` snapshots or WAL entries while a WAL cipher is enabled; unset immediately after snapshots rotate to `PWE1`.
+  - `POKER_WAL_KEYRING_HEX`: comma-separated `<key_id>:<64-hex>,...` entries (first entry is active sealing key; trailing entries remain readable for decryption during rotation). Takes precedence over `POKER_WAL_MASTER_KEY_HEX` + `POKER_WAL_KEY_ID`. Key bytes are zeroized on drop. **Startup fails closed in non-dev mode (`!allow_dev_login && !allow_insecure_plaintext`) when neither `POKER_WAL_KEYRING_HEX` nor `POKER_WAL_MASTER_KEY_HEX` is set.**
+  - `POKER_WAL_ALLOW_PLAINTEXT_FALLBACK`: default `false` (fail-closed). Set to `true` **only** during a one-time migration from legacy plaintext `PWS6` snapshots or WAL entries while a WAL cipher is enabled; unset immediately after snapshots rotate to `PWE1` (`flyctl secrets unset --app club-poker-backend POKER_WAL_ALLOW_PLAINTEXT_FALLBACK`).
   - `POKER_TOMBSTONE_HMAC_KEY`: optional dedicated secret/64-char hex key for computing irreversible `HMAC-SHA256` digests stored in `deleted_identity_tombstones` on `DELETE /v1/users/me`. If unset, a domain-separated subkey is derived from `POKER_JWT_SECRET`.
 - **Availability & Resource Envelopes (`256 MB` Fly VM):**
-  - `fly.toml` `[http_service.concurrency]` is capped at `hard_limit = 1500`, `soft_limit = 1000`.
+  - `fly.toml` currently keeps `min_machines_running = 0` (`auto_stop_machines = "suspend"`; `min_machines_running = 1` recommended before public scale to prevent cold-start and live WS/tournament-clock suspension) and caps `[http_service.concurrency]` at `hard_limit = 1500`, `soft_limit = 1000`.
   - `/ws` enforces `1000` global and `10` per-IP (IPv6 normalized to `/64`) concurrent upgrades (`429 ws_connection_limit_exceeded` before upgrade, released on socket drop), a per-socket inbound limiter (`20 msg/s`, burst `40`), bounded `TableActor` mailboxes (`1024`), and tournament lobby observer caps (`<= 2/user`, `<= 500/tournament`).
   - Behind Fly Proxy (`TlsMode::Proxy`), client IP extraction trusts strictly `Fly-Client-IP`.
   - Rate limiters: `POKER_REDEEM_RATE_LIMIT_RPM` (default `10 rpm/IP`) also covers `/tourney/{code}` and `/v1/tournaments/invite/{code}`; `/v1/stats/players/*` is limited to `15 req/min` per user; admin routes (`POST /v1/billing/promo-codes`, `PUT /v1/admin/config`) are limited to `5 req/min` per IP.
   - Club ledger PNG exports are zlib-compressed (`flate2`), capped at `200` member rows (`4600px` max height), and guarded by a `Semaphore(2)` (`503 export_busy` after `2s`).
-- **Wave 2 Edge, Metrics & Admin Env Vars:**
-  - `POKER_METRICS_TOKEN`: optional bearer token gating `GET /metrics` (always rate-limited; health probes `/health`, `/healthz`, `/readyz` stay public and exempt).
+- **Wave 2 Edge, Metrics, CORS, IAP & Admin Env Vars:**
+  - `POKER_METRICS_TOKEN`: bearer token gating `GET /metrics` (fails closed `401` in non-dev mode when unset, with a startup `WARN`; always rate-limited; health probes `/health`, `/healthz`, `/readyz` stay public and exempt).
+  - `POKER_CORS_ORIGINS`: comma-separated browser origin allowlist. In non-dev mode, when unset, defaults to `https://acekicker.app,https://www.acekicker.app,https://staging.acekicker.app` (plus `POKER_PUBLIC_BASE_URL` if distinct) and never falls back to `*`.
+  - `POKER_STRICT_IAP_ACCOUNT_BINDING`: default `false` (for `N-1` client compatibility while still rejecting any mismatched `appAccountToken` / `obfuscatedExternalAccountId`). Set to `true` once older clients age out to reject Apple/Google receipts missing account-binding tokens.
   - `POKER_PROMO_ADMIN_SECRET`: strictly required for `POST /v1/billing/promo-codes` and `PUT /v1/admin/config` (unauthenticated `POKER_ALLOW_DEV_LOGIN` fallback removed; compared via SHA-256 constant-time digest).
   - `POKER_GOOGLE_PUBSUB_SERVICE_ACCOUNT_EMAIL`: expected Pub/Sub OIDC sender email claim (warns loudly in non-dev mode if unset).
   - Security headers (`Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy` on HTML pages) are emitted globally.
@@ -60,6 +84,21 @@ Notes:
     SELECT * FROM users;              -- MUST fail with permission denied
     RESET ROLE;
     ```
+
+### Neon PITR Backup, RPO/RTO & Restore Drill
+
+- **Backup Mechanism:** Neon serverless Postgres continuously archives WAL segments for Point-in-Time Recovery (PITR) on `club-poker-prod` (`production` branch).
+- **Targets:**
+  - **RPO:** `< 5 minutes` (continuous WAL archiving across the Neon retention window).
+  - **RTO:** `< 10 minutes` (branch creation + `DATABASE_URL` cutover via `flyctl secrets set`).
+- **Non-Destructive Restore Drill (`scripts/neon_pitr_drill.sh`):**
+  Run monthly and before major launches. The script creates an ephemeral read-only branch at `now - 15m`, verifies table schema, `_sqlx_migrations`, and core row counts under `default_transaction_read_only = on`, prints a Markdown evidence table with wall-clock RTO, and automatically deletes the temporary branch on exit without ever touching `production`:
+
+  ```bash
+  export NEON_PROJECT_ID="<club-poker-prod-project-id>"
+  export NEON_API_KEY="<neon-api-key>" # or pre-authenticated via `neonctl auth`
+  ./scripts/neon_pitr_drill.sh
+  ```
 
 ---
 
@@ -85,7 +124,7 @@ Notes:
 
 - Workflow: `.github/workflows/daily_grievance_digest.yml`
 - Script: `scripts/daily_grievance_digest.py` (renders styled HTML email + auto-discovers active Gemini Flash model for RCA).
-- Required GitHub Repository Secrets: `PROD_DATABASE_URL`, `SENTRY_AUTH_TOKEN`, `GEMINI_API_KEY`, and `RESEND_API_KEY` (or `GMAIL_ADDRESS` + `GMAIL_APP_PASSWORD`).
+- Required GitHub Repository Secrets: `PROD_DATABASE_URL`, `SENTRY_AUTH_TOKEN`, `GEMINI_API_KEY` (passed via `x-goog-api-key` header, never URL query), `DIGEST_TO_EMAIL`, and `RESEND_API_KEY` (or `GMAIL_ADDRESS` + `GMAIL_APP_PASSWORD`). If `DIGEST_TO_EMAIL` is unset, the script logs a warning and skips email delivery without failing.
 - Because `pocker-backend` uses Git SHA-256 object format, workflows must stay on **`actions/checkout@v6`** and **`actions/setup-python@v6`** (older versions fail checkout).
 
 ---

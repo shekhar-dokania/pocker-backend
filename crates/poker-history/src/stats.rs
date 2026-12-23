@@ -1031,8 +1031,10 @@ pub fn extract_hand_stats(record: &CompletedHandRecord, format: &str) -> HandSta
         .participants
         .iter()
         .map(|p| {
-            let mut c = PlayerStatCounters::default();
-            c.hands_dealt = 1;
+            let c = PlayerStatCounters {
+                hands_dealt: 1,
+                ..PlayerStatCounters::default()
+            };
             (p.seat, c)
         })
         .collect();
@@ -1315,10 +1317,8 @@ pub fn extract_hand_stats(record: &CompletedHandRecord, format: &str) -> HandSta
                         &mut h2h_cbet_folded,
                     );
                 }
-                BetAction::Check => {
-                    if current_street == Street::Flop {
-                        flop_checked_seats.insert(*seat);
-                    }
+                BetAction::Check if current_street == Street::Flop => {
+                    flop_checked_seats.insert(*seat);
                 }
                 _ => {}
             },

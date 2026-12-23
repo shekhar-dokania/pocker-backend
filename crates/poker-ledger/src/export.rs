@@ -339,9 +339,7 @@ fn render_summary_card_png(
         .unwrap_or(20)
         .max(28);
     let width = (pad_x * 2 + max_chars * char_advance).max(520);
-    let height = (pad_y * 2 + (lines.len() as u32) * line_height)
-        .max(160)
-        .min(MAX_PNG_HEIGHT);
+    let height = (pad_y * 2 + (lines.len() as u32) * line_height).clamp(160, MAX_PNG_HEIGHT);
 
     let mut pixels = vec![0u8; (width * height * 3) as usize];
     fill_background(&mut pixels, width, height);

@@ -1248,7 +1248,7 @@ impl<A: AuthPort> ClubPort for InMemoryClubService<A> {
             guard
                 .clubs
                 .get(&club_id)
-                .map_or(true, |c| c.guardrails.allow_opponent_hud)
+                .is_none_or(|c| c.guardrails.allow_opponent_hud)
         })
     }
 
@@ -1260,7 +1260,7 @@ impl<A: AuthPort> ClubPort for InMemoryClubService<A> {
             guard
                 .clubs
                 .get(&club_id)
-                .map_or(false, |c| c.guardrails.show_ledger_to_all)
+                .is_some_and(|c| c.guardrails.show_ledger_to_all)
         })
     }
 }

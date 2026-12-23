@@ -1396,6 +1396,9 @@ pub struct ReceiptVerifierConfig {
     pub apple_root_ca_pem: Option<String>,
     /// Allowed Apple environments (`["Production"]` by default; add `"Sandbox"` for testing/TestFlight).
     pub apple_allowed_environments: Vec<String>,
+    /// When `true`, reject Apple/Google IAP receipts that omit `appAccountToken` /
+    /// `obfuscatedExternalAccountId` (default `false` for `N-1` client compatibility).
+    pub strict_iap_account_binding: bool,
 }
 
 impl fmt::Debug for ReceiptVerifierConfig {
@@ -1442,6 +1445,10 @@ impl fmt::Debug for ReceiptVerifierConfig {
                 "apple_allowed_environments",
                 &self.apple_allowed_environments,
             )
+            .field(
+                "strict_iap_account_binding",
+                &self.strict_iap_account_binding,
+            )
             .finish()
     }
 }
@@ -1469,6 +1476,7 @@ impl Default for ReceiptVerifierConfig {
             apple_api_base_url: "https://api.storekit.itunes.apple.com".to_owned(),
             apple_root_ca_pem: None,
             apple_allowed_environments: vec!["Production".to_owned()],
+            strict_iap_account_binding: false,
         }
     }
 }
@@ -1476,8 +1484,10 @@ impl Default for ReceiptVerifierConfig {
 /// Verified Apple App Store Server Notifications V2 payload and inner transaction details.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedAppleNotification {
-    /// Apple `notificationType` (e.g. `"REFUND"`, `"REVOKE"`, `"CONSUMPTION_REQUEST"`).
+    /// Apple `notificationType` (e.g. `"REFUND"`, `"REVOKE"`, `"EXPIRED"`, `"DID_FAIL_TO_RENEW"`, `"DID_RENEW"`).
     pub notification_type: String,
+    /// Apple `subtype` (e.g. `"GRACE_PERIOD"`, `"VOLUNTARY"`, `"BILLING_RETRY"`), if present.
+    pub subtype: Option<String>,
     /// Apple `notificationUUID`, if present.
     pub notification_uuid: String,
     /// Verified `bundleId`.
@@ -1490,6 +1500,23 @@ pub struct VerifiedAppleNotification {
     pub original_transaction_id: Option<String>,
     /// Verified inner `productId`.
     pub product_id: String,
+    /// Verified inner `expiresDate` converted to epoch seconds, if present.
+    pub expires_date_secs: Option<u64>,
+    /// Verified inner `revocationDate` converted to epoch seconds, if present.
+    pub revocation_date_secs: Option<u64>,
+    /// Verified inner `appAccountToken` UUID, if present.
+    pub app_account_token: Option<String>,
+}
+
+/// Result of cryptographically verifying an Apple App Store or Google Play subscription receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSubscriptionReceipt {
+    /// Store provider (`ReceiptProvider::AppleIap` or `ReceiptProvider::GooglePlay`).
+    pub provider: ReceiptProvider,
+    /// Canonical original transaction identifier or purchase token.
+    pub original_tx_id: String,
+    /// Store-verified subscription expiration timestamp (epoch seconds), if returned.
+    pub expires_at_secs: Option<u64>,
 }
 
 /// Parsed Google Play Real-time Developer Notification (RTDN) event payload.
@@ -1511,7 +1538,17 @@ pub enum GoogleRtdnEvent {
         /// Google Play order ID, if present.
         order_id: Option<String>,
     },
-    /// Any other valid signed RTDN notification (e.g. `testNotification`, `subscriptionNotification`).
+    /// `subscriptionNotification` (`1` RECOVERED, `2` RENEWED, `5` ON_HOLD, `6` IN_GRACE_PERIOD,
+    /// `7` RESTARTED, `10` PAUSED, `12` REVOKED, `13` EXPIRED, etc.).
+    Subscription {
+        /// Notification type code.
+        notification_type: i32,
+        /// Purchase token identifying the subscription.
+        purchase_token: String,
+        /// Subscription product SKU (`subscriptionId`), if present.
+        subscription_id: Option<String>,
+    },
+    /// Any other valid signed RTDN notification (e.g. `testNotification`).
     Other {
         /// Top-level notification kind key.
         kind: String,
@@ -1879,6 +1916,12 @@ impl ProductionReceiptVerifier {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        let subtype = outer
+            .get("subtype")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         let data = outer
             .get("data")
@@ -1932,12 +1975,16 @@ impl ProductionReceiptVerifier {
             if notification_type == "TEST" {
                 return Ok(VerifiedAppleNotification {
                     notification_type,
+                    subtype,
                     notification_uuid,
                     bundle_id,
                     environment,
                     transaction_id: String::new(),
                     original_transaction_id: None,
                     product_id: String::new(),
+                    expires_date_secs: None,
+                    revocation_date_secs: None,
+                    app_account_token: None,
                 });
             }
             return Err(WebhookVerifyError::Unauthorized(
@@ -1974,21 +2021,13 @@ impl ProductionReceiptVerifier {
             )));
         }
 
-        let transaction_id = tx_claims["transactionId"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
+        let transaction_id =
+            parse_apple_id_claim(&tx_claims["transactionId"]).ok_or_else(|| {
                 WebhookVerifyError::Unauthorized(
                     "missing transactionId in Apple signedTransactionInfo".to_owned(),
                 )
-            })?
-            .to_owned();
-        let original_transaction_id = tx_claims["originalTransactionId"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            })?;
+        let original_transaction_id = parse_apple_id_claim(&tx_claims["originalTransactionId"]);
         let product_id = tx_claims["productId"]
             .as_str()
             .map(str::trim)
@@ -1999,15 +2038,27 @@ impl ProductionReceiptVerifier {
                 )
             })?
             .to_owned();
+        let expires_date_secs = parse_epoch_millis_to_secs(&tx_claims["expiresDate"]);
+        let revocation_date_secs = parse_epoch_millis_to_secs(&tx_claims["revocationDate"]);
+        let app_account_token = tx_claims
+            .get("appAccountToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         Ok(VerifiedAppleNotification {
             notification_type,
+            subtype,
             notification_uuid,
             bundle_id,
             environment,
             transaction_id,
             original_transaction_id,
             product_id,
+            expires_date_secs,
+            revocation_date_secs,
+            app_account_token,
         })
     }
 
@@ -2251,13 +2302,44 @@ impl ProductionReceiptVerifier {
                 purchase_token,
                 order_id,
             }
+        } else if let Some(sub) = dev_notif
+            .get("subscriptionNotification")
+            .and_then(|v| v.as_object())
+        {
+            let notification_type = sub
+                .get("notificationType")
+                .and_then(|v| v.as_i64())
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    WebhookVerifyError::BadRequest(
+                        "subscriptionNotification missing notificationType".to_owned(),
+                    )
+                })?;
+            let purchase_token = sub
+                .get("purchaseToken")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WebhookVerifyError::BadRequest(
+                        "subscriptionNotification missing purchaseToken".to_owned(),
+                    )
+                })?
+                .to_owned();
+            let subscription_id = sub
+                .get("subscriptionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            GoogleRtdnEvent::Subscription {
+                notification_type,
+                purchase_token,
+                subscription_id,
+            }
         } else if dev_notif.get("testNotification").is_some() {
             GoogleRtdnEvent::Other {
                 kind: "testNotification".to_owned(),
-            }
-        } else if dev_notif.get("subscriptionNotification").is_some() {
-            GoogleRtdnEvent::Other {
-                kind: "subscriptionNotification".to_owned(),
             }
         } else {
             GoogleRtdnEvent::Other {
@@ -2346,24 +2428,7 @@ impl ProductionReceiptVerifier {
                 }
             }
 
-            if let Some(obfuscated) = json
-                .get("obfuscatedExternalAccountId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let expected = expected_android_obfuscated_account_id(raw.owner_id.as_str());
-                if !constant_time_str_eq(
-                    &obfuscated.to_ascii_lowercase(),
-                    &expected,
-                ) {
-                    return Err(BillingError::InvalidReceipt {
-                        provider: raw.provider,
-                        reason: "google play obfuscatedExternalAccountId does not match authenticated user"
-                            .to_owned(),
-                    });
-                }
-            }
+            self.validate_google_account_binding(&json, raw)?;
 
             let order_id = json["orderId"]
                 .as_str()
@@ -2678,8 +2743,365 @@ impl ProductionReceiptVerifier {
                     reason: "apple appAccountToken does not match authenticated user".to_owned(),
                 });
             }
+        } else if self.cfg.strict_iap_account_binding {
+            return Err(BillingError::InvalidReceipt {
+                provider: raw.provider,
+                reason: "apple transaction missing required appAccountToken".to_owned(),
+            });
         }
         Ok(())
+    }
+
+    fn validate_google_account_binding(
+        &self,
+        json: &serde_json::Value,
+        raw: &RawReceipt,
+    ) -> Result<(), BillingError> {
+        if let Some(obfuscated) = json
+            .get("obfuscatedExternalAccountId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expected = expected_android_obfuscated_account_id(raw.owner_id.as_str());
+            if !constant_time_str_eq(&obfuscated.to_ascii_lowercase(), &expected) {
+                return Err(BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason:
+                        "google play obfuscatedExternalAccountId does not match authenticated user"
+                            .to_owned(),
+                });
+            }
+        } else if self.cfg.strict_iap_account_binding {
+            return Err(BillingError::InvalidReceipt {
+                provider: raw.provider,
+                reason: "google play receipt missing required obfuscatedExternalAccountId"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Cryptographically verifies an Apple App Store or Google Play subscription receipt,
+    /// enforcing store signatures, bundle/package IDs, SKU matching, and `appAccountToken` /
+    /// `obfuscatedExternalAccountId` account binding (including `strict_iap_account_binding`).
+    pub async fn verify_subscription_receipt(
+        &self,
+        raw: RawReceipt,
+    ) -> Result<VerifiedSubscriptionReceipt, BillingError> {
+        if raw.payload_token.trim().is_empty() {
+            return Err(BillingError::InvalidReceipt {
+                provider: raw.provider,
+                reason: "missing payload_token".to_owned(),
+            });
+        }
+
+        match raw.provider {
+            ReceiptProvider::AppleIap => self.verify_apple_subscription_receipt(&raw).await,
+            ReceiptProvider::GooglePlay => self.verify_google_subscription_receipt(&raw).await,
+            other => Err(BillingError::InvalidReceipt {
+                provider: other,
+                reason: "subscription verification supports only AppleIap or GooglePlay".to_owned(),
+            }),
+        }
+    }
+
+    async fn verify_apple_subscription_receipt(
+        &self,
+        raw: &RawReceipt,
+    ) -> Result<VerifiedSubscriptionReceipt, BillingError> {
+        let bundle_id = non_empty_opt(self.cfg.apple_bundle_id.as_deref());
+        let issuer_id = non_empty_opt(self.cfg.apple_issuer_id.as_deref());
+        let key_id = non_empty_opt(self.cfg.apple_key_id.as_deref());
+        let priv_pem = non_empty_opt(self.cfg.apple_private_key_pem.as_deref());
+        let now = Self::now_secs();
+
+        if let (Some(bid), Some(iss), Some(kid), Some(pem)) =
+            (bundle_id, issuer_id, key_id, priv_pem)
+        {
+            if raw.external_tx_id.trim().is_empty() {
+                return Err(BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason: "missing external_tx_id for Apple Store Server API lookup".to_owned(),
+                });
+            }
+            let anchors =
+                self.trust_anchors_der()
+                    .map_err(|reason| BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason,
+                    })?;
+            let jwt =
+                Self::mint_apple_server_api_jwt(iss, kid, bid, pem, now).map_err(|reason| {
+                    BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason,
+                    }
+                })?;
+
+            let encoded_tx = url_encode_segment(&raw.external_tx_id);
+            let resp = if let Some(override_url) =
+                non_empty_opt(self.cfg.apple_verify_url.as_deref())
+            {
+                let url = format!(
+                    "{}/inApps/v1/transactions/{encoded_tx}",
+                    override_url.trim_end_matches('/')
+                );
+                self.http
+                    .get(&url)
+                    .bearer_auth(&jwt)
+                    .send()
+                    .await
+                    .map_err(|e| BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason: format!("apple store api error: {e}"),
+                    })?
+            } else {
+                let payload_claims_sandbox = peek_jws_environment(&raw.payload_token)
+                    .is_some_and(|env| env.eq_ignore_ascii_case("Sandbox"))
+                    && self.is_apple_env_allowed("Sandbox");
+                let primary_base = if payload_claims_sandbox {
+                    APPLE_SANDBOX_API_BASE_URL
+                } else {
+                    self.cfg.apple_api_base_url.trim_end_matches('/')
+                };
+                let primary_url = format!("{primary_base}/inApps/v1/transactions/{encoded_tx}");
+                let mut res = self
+                    .http
+                    .get(&primary_url)
+                    .bearer_auth(&jwt)
+                    .send()
+                    .await
+                    .map_err(|e| BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason: format!("apple store api error: {e}"),
+                    })?;
+
+                if !payload_claims_sandbox
+                    && matches!(
+                        res.status(),
+                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNAUTHORIZED
+                    )
+                    && self.is_apple_env_allowed("Sandbox")
+                {
+                    let sandbox_url =
+                        format!("{APPLE_SANDBOX_API_BASE_URL}/inApps/v1/transactions/{encoded_tx}");
+                    res = self
+                        .http
+                        .get(&sandbox_url)
+                        .bearer_auth(&jwt)
+                        .send()
+                        .await
+                        .map_err(|e| BillingError::InvalidReceipt {
+                            provider: raw.provider,
+                            reason: format!("apple sandbox api error: {e}"),
+                        })?;
+                }
+                res
+            };
+
+            if !resp.status().is_success() {
+                return Err(BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason: format!(
+                        "apple store api rejected transaction (HTTP {})",
+                        resp.status()
+                    ),
+                });
+            }
+
+            let body: serde_json::Value =
+                resp.json()
+                    .await
+                    .map_err(|e| BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason: format!("apple store api json error: {e}"),
+                    })?;
+            let signed_tx_info = body["signedTransactionInfo"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason: "apple response missing signedTransactionInfo".to_owned(),
+                })?;
+
+            let claims = verify_apple_jws(signed_tx_info, &anchors, now).map_err(|reason| {
+                BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason,
+                }
+            })?;
+            self.validate_apple_tx_claims(&claims, bid, raw)?;
+
+            if is_three_part_jws(&raw.payload_token) {
+                let payload_claims =
+                    verify_apple_jws(&raw.payload_token, &anchors, now).map_err(|reason| {
+                        BillingError::InvalidReceipt {
+                            provider: raw.provider,
+                            reason: format!("invalid payload_token JWS: {reason}"),
+                        }
+                    })?;
+                self.validate_apple_tx_claims(&payload_claims, bid, raw)?;
+            }
+
+            let original_tx_id = parse_apple_id_claim(&claims["originalTransactionId"])
+                .unwrap_or_else(|| raw.external_tx_id.clone());
+            let expires_at_secs = parse_epoch_millis_to_secs(&claims["expiresDate"]);
+            return Ok(VerifiedSubscriptionReceipt {
+                provider: raw.provider,
+                original_tx_id,
+                expires_at_secs,
+            });
+        }
+
+        if let Some(bid) = bundle_id {
+            if is_three_part_jws(&raw.payload_token) {
+                let anchors =
+                    self.trust_anchors_der()
+                        .map_err(|reason| BillingError::InvalidReceipt {
+                            provider: raw.provider,
+                            reason,
+                        })?;
+                let claims =
+                    verify_apple_jws(&raw.payload_token, &anchors, now).map_err(|reason| {
+                        BillingError::InvalidReceipt {
+                            provider: raw.provider,
+                            reason,
+                        }
+                    })?;
+                let mut check_raw = raw.clone();
+                if check_raw.external_tx_id.trim().is_empty() {
+                    if let Some(tx_id) = parse_apple_id_claim(&claims["transactionId"]) {
+                        check_raw.external_tx_id = tx_id;
+                    }
+                }
+                self.validate_apple_tx_claims(&claims, bid, &check_raw)?;
+                let original_tx_id = parse_apple_id_claim(&claims["originalTransactionId"])
+                    .or_else(|| parse_apple_id_claim(&claims["transactionId"]))
+                    .unwrap_or_else(|| check_raw.external_tx_id.clone());
+                let expires_at_secs = parse_epoch_millis_to_secs(&claims["expiresDate"]);
+                return Ok(VerifiedSubscriptionReceipt {
+                    provider: raw.provider,
+                    original_tx_id,
+                    expires_at_secs,
+                });
+            }
+        }
+
+        if self.cfg.allow_unverified_iap {
+            let tx_id = if raw.external_tx_id.trim().is_empty() {
+                raw.payload_token.trim().to_owned()
+            } else {
+                raw.external_tx_id.trim().to_owned()
+            };
+            return Ok(VerifiedSubscriptionReceipt {
+                provider: raw.provider,
+                original_tx_id: tx_id,
+                expires_at_secs: None,
+            });
+        }
+
+        Err(BillingError::InvalidReceipt {
+            provider: raw.provider,
+            reason: "store verification endpoint not configured".to_owned(),
+        })
+    }
+
+    async fn verify_google_subscription_receipt(
+        &self,
+        raw: &RawReceipt,
+    ) -> Result<VerifiedSubscriptionReceipt, BillingError> {
+        let pkg = non_empty_opt(self.cfg.google_package_name.as_deref());
+        let sa_email = non_empty_opt(self.cfg.google_service_account_email.as_deref());
+        let sa_pem = non_empty_opt(self.cfg.google_service_account_private_key_pem.as_deref());
+
+        if let (Some(package_name), Some(_email), Some(_pem)) = (pkg, sa_email, sa_pem) {
+            let access_token = self.get_google_oauth_token().await.map_err(|reason| {
+                BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason,
+                }
+            })?;
+
+            let base_url = self
+                .cfg
+                .google_verify_url
+                .as_deref()
+                .unwrap_or(&self.cfg.google_play_api_base_url)
+                .trim_end_matches('/');
+            let url = format!(
+                "{base_url}/androidpublisher/v3/applications/{}/purchases/subscriptions/{}/tokens/{}",
+                url_encode_segment(package_name),
+                url_encode_segment(&raw.product_sku),
+                url_encode_segment(&raw.payload_token),
+            );
+
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(&access_token)
+                .send()
+                .await
+                .map_err(|e| BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason: format!("google play subscription api error: {e}"),
+                })?;
+
+            if !resp.status().is_success() {
+                return Err(BillingError::InvalidReceipt {
+                    provider: raw.provider,
+                    reason: format!(
+                        "google play subscription api rejected token (HTTP {})",
+                        resp.status()
+                    ),
+                });
+            }
+
+            let json: serde_json::Value =
+                resp.json()
+                    .await
+                    .map_err(|e| BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason: format!("google play subscription json error: {e}"),
+                    })?;
+
+            if let Some(state) = json.get("purchaseState").and_then(|v| v.as_i64()) {
+                if state != 0 {
+                    return Err(BillingError::InvalidReceipt {
+                        provider: raw.provider,
+                        reason: "google play subscription purchaseState is not purchased (0)"
+                            .to_owned(),
+                    });
+                }
+            }
+
+            self.validate_google_account_binding(&json, raw)?;
+
+            let expires_at_secs = parse_epoch_millis_to_secs(&json["expiryTimeMillis"]);
+            // Use sha256-hex of purchaseToken so Google RTDN `Subscription` and `VoidedPurchase`
+            // webhooks always correlate without storing raw purchase tokens in DB.
+            let token_hash = hex_encode(&sha256(raw.payload_token.trim().as_bytes()));
+            return Ok(VerifiedSubscriptionReceipt {
+                provider: raw.provider,
+                original_tx_id: token_hash,
+                expires_at_secs,
+            });
+        }
+
+        if self.cfg.allow_unverified_iap {
+            let token_hash = hex_encode(&sha256(raw.payload_token.trim().as_bytes()));
+            return Ok(VerifiedSubscriptionReceipt {
+                provider: raw.provider,
+                original_tx_id: token_hash,
+                expires_at_secs: None,
+            });
+        }
+
+        Err(BillingError::InvalidReceipt {
+            provider: raw.provider,
+            reason: "store verification endpoint not configured".to_owned(),
+        })
     }
 }
 
@@ -2751,6 +3173,29 @@ impl ReceiptVerifier for ProductionReceiptVerifier {
 
 fn non_empty_opt(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_apple_id_claim(val: &serde_json::Value) -> Option<String> {
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| val.as_u64().map(|n| n.to_string()))
+}
+
+fn parse_epoch_millis_to_secs(val: &serde_json::Value) -> Option<u64> {
+    let raw = val
+        .as_u64()
+        .or_else(|| val.as_i64().and_then(|v| u64::try_from(v).ok()))
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    if raw == 0 {
+        return None;
+    }
+    if raw > 10_000_000_000 {
+        Some(raw / 1000)
+    } else {
+        Some(raw)
+    }
 }
 
 fn is_three_part_jws(s: &str) -> bool {

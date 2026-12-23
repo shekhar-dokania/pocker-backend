@@ -18,7 +18,8 @@ pub use nats_wal::{EnvMasterKeyProvider, NatsWalConfig, NatsWalStore};
 pub use providers::{
     expected_android_obfuscated_account_id, expected_ios_app_account_token, GoogleRtdnEvent,
     JwksOidcVerifier, OidcVerifierConfig, ProductionReceiptVerifier, ReceiptVerifierConfig,
-    StubIndiaDltSmsProvider, VerifiedAppleNotification, VerifiedGoogleRtdn, WebhookVerifyError,
+    StubIndiaDltSmsProvider, VerifiedAppleNotification, VerifiedGoogleRtdn,
+    VerifiedSubscriptionReceipt, WebhookVerifyError,
 };
 pub use pubsub::{ClusterEvent, NatsClusterBus};
 pub use push::{

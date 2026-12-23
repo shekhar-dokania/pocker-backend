@@ -56,7 +56,7 @@ impl Rng {
 
     fn seed32(&mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for chunk in out.chunks_exact_mut(8) {
+        for chunk in out.as_chunks_mut::<8>().0 {
             chunk.copy_from_slice(&self.next_u64().to_le_bytes());
         }
         out
@@ -418,7 +418,7 @@ fn record_scenario(s: &Scenario) -> RecordedRun {
     }
 
     // Exercise non-command WAL metadata payloads on selected scenarios.
-    if s.table_id.0 % 3 == 0 {
+    if s.table_id.0.is_multiple_of(3) {
         let proof = HandSeedProof {
             server_seed: "11".repeat(32),
             server_commit: "22".repeat(32),

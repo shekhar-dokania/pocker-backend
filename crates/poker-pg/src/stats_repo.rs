@@ -243,6 +243,7 @@ impl PgStatsRepo {
 
         let extracted = extract_hand_stats(record, format);
 
+        #[allow(clippy::type_complexity)]
         let mut player_map: BTreeMap<
             (&str, i64, u64, &str, &str, &str, &str),
             PlayerStatCounters,
@@ -1667,6 +1668,122 @@ impl PgStatsRepo {
             .await
             .map_err(|e| format!("grant_subscription commit: {e}"))?;
         Ok((decode_entitlement_row(&upd_row), true))
+    }
+
+    /// Applies an authoritative store webhook lifecycle transition (`"active"`, `"grace"`,
+    /// `"expired"`, or `"revoked"`) to the `stats_entitlements` row matching `provider` and
+    /// any identifier in `tx_identifiers` (supporting both raw transaction IDs / purchase tokens
+    /// and SHA-256 token hashes).
+    ///
+    /// Returns `Ok(false)` cleanly when no matching subscription exists (e.g., a one-time
+    /// Hosting Credit pack webhook). Uses `pg_advisory_xact_lock` + `FOR UPDATE` row locking.
+    pub async fn apply_subscription_webhook_status(
+        &self,
+        provider: &str,
+        tx_identifiers: &[String],
+        status: &str,
+        expires_at_secs: Option<u64>,
+        now_secs: u64,
+    ) -> Result<bool, String> {
+        if !matches!(provider, "apple_sub" | "google_sub") {
+            return Err("provider must be 'apple_sub' or 'google_sub'".to_owned());
+        }
+        if !matches!(status, "active" | "grace" | "expired" | "revoked") {
+            return Err("status must be 'active', 'grace', 'expired', or 'revoked'".to_owned());
+        }
+        let mut ids: Vec<String> = tx_identifiers
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("apply_subscription_webhook begin: {e}"))?;
+
+        for id in &ids {
+            let lock_key = format!("stats_sub:{provider}:{id}");
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(&lock_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("apply_subscription_webhook advisory lock: {e}"))?;
+        }
+
+        let row = sqlx::query(
+            "SELECT user_id, tier, trial_started_at_secs, trial_used, pass_expires_at_secs,
+                    sub_provider, sub_product_id, sub_original_tx_id, sub_expires_at_secs,
+                    sub_status, updated_at_secs
+             FROM stats_entitlements
+             WHERE sub_provider = $1 AND sub_original_tx_id = ANY($2)
+             ORDER BY user_id ASC
+             LIMIT 1
+             FOR UPDATE",
+        )
+        .bind(provider)
+        .bind(&ids)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("apply_subscription_webhook lookup: {e}"))?;
+
+        let Some(row) = row else {
+            tx.commit()
+                .await
+                .map_err(|e| format!("apply_subscription_webhook noop commit: {e}"))?;
+            return Ok(false);
+        };
+
+        let current = decode_entitlement_row(&row);
+        let next_expires_at_secs = match status {
+            "active" | "grace" => match (current.sub_expires_at_secs, expires_at_secs) {
+                (Some(cur), Some(new_exp)) => Some(cur.max(new_exp)),
+                (Some(cur), None) => Some(cur),
+                (None, new_exp) => new_exp,
+            },
+            "revoked" | "expired" => expires_at_secs.or(current.sub_expires_at_secs),
+            _ => current.sub_expires_at_secs,
+        };
+
+        let next_tier = if matches!(status, "active" | "grace") {
+            provider
+        } else if current.pass_expires_at_secs.is_some_and(|exp| exp > now_secs) {
+            if current.tier == "trial" {
+                "trial"
+            } else {
+                "credit_pass"
+            }
+        } else {
+            "free"
+        };
+
+        sqlx::query(
+            "UPDATE stats_entitlements
+             SET tier = $2,
+                 sub_status = $3,
+                 sub_expires_at_secs = $4,
+                 updated_at_secs = $5
+             WHERE user_id = $1",
+        )
+        .bind(current.user_id as i64)
+        .bind(next_tier)
+        .bind(status)
+        .bind(next_expires_at_secs.map(|v| v as i64))
+        .bind(now_secs as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("apply_subscription_webhook update: {e}"))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| format!("apply_subscription_webhook commit: {e}"))?;
+        Ok(true)
     }
 }
 

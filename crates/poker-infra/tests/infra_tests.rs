@@ -1126,3 +1126,209 @@ fn nats_wal_config_defaults_enforce_bounded_free_tier_retention() {
     assert!(cfg.max_messages_per_subject > 0 && cfg.max_messages_per_subject <= 5_000);
     assert!(cfg.max_age >= std::time::Duration::from_secs(3600));
 }
+
+#[test]
+fn sec22_strict_account_binding_and_subscription_webhook_parsing() {
+    block_on(async {
+        let chain = create_test_apple_chain();
+        let owner_token = poker_infra::expected_ios_app_account_token("42");
+
+        // 1. Apple receipt without appAccountToken: accepted when strict=false, rejected when strict=true.
+        let apple_no_binding_jws = sign_apple_jws(
+            &serde_json::json!({
+                "transactionId": "200000077771",
+                "originalTransactionId": "200000077771",
+                "bundleId": "com.example.clubpoker",
+                "productId": "pack_starter_10",
+                "environment": "Production",
+            }),
+            &chain.leaf_pkcs8,
+            &chain.x5c,
+        );
+        let apple_with_binding_jws = sign_apple_jws(
+            &serde_json::json!({
+                "transactionId": "200000077772",
+                "originalTransactionId": "200000077772",
+                "bundleId": "com.example.clubpoker",
+                "productId": "pack_starter_10",
+                "environment": "Production",
+                "appAccountToken": owner_token,
+            }),
+            &chain.leaf_pkcs8,
+            &chain.x5c,
+        );
+
+        let compat_verifier = ProductionReceiptVerifier::new(ReceiptVerifierConfig {
+            apple_bundle_id: Some("com.example.clubpoker".to_owned()),
+            apple_root_ca_pem: Some(chain.root_pem.clone()),
+            apple_allowed_environments: vec!["Production".to_owned()],
+            strict_iap_account_binding: false,
+            ..ReceiptVerifierConfig::default()
+        });
+        assert!(compat_verifier
+            .verify_receipt(RawReceipt {
+                provider: ReceiptProvider::AppleIap,
+                external_tx_id: "200000077771".to_owned(),
+                owner_id: BillingUserId::new("42"),
+                product_sku: "pack_starter_10".to_owned(),
+                payload_token: apple_no_binding_jws.clone(),
+                issued_at_secs: 1_700_000_010,
+            })
+            .await
+            .is_ok());
+
+        let strict_verifier = ProductionReceiptVerifier::new(ReceiptVerifierConfig {
+            apple_bundle_id: Some("com.example.clubpoker".to_owned()),
+            apple_root_ca_pem: Some(chain.root_pem.clone()),
+            apple_allowed_environments: vec!["Production".to_owned()],
+            strict_iap_account_binding: true,
+            ..ReceiptVerifierConfig::default()
+        });
+        let missing_err = strict_verifier
+            .verify_receipt(RawReceipt {
+                provider: ReceiptProvider::AppleIap,
+                external_tx_id: "200000077771".to_owned(),
+                owner_id: BillingUserId::new("42"),
+                product_sku: "pack_starter_10".to_owned(),
+                payload_token: apple_no_binding_jws,
+                issued_at_secs: 1_700_000_010,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{missing_err}").contains("missing required appAccountToken"),
+            "unexpected error: {missing_err}"
+        );
+        assert!(strict_verifier
+            .verify_receipt(RawReceipt {
+                provider: ReceiptProvider::AppleIap,
+                external_tx_id: "200000077772".to_owned(),
+                owner_id: BillingUserId::new("42"),
+                product_sku: "pack_starter_10".to_owned(),
+                payload_token: apple_with_binding_jws,
+                issued_at_secs: 1_700_000_010,
+            })
+            .await
+            .is_ok());
+
+        // 2. Apple V2 notification extracts subtype, expiresDate, revocationDate, appAccountToken.
+        let sub_tx_jws = sign_apple_jws(
+            &serde_json::json!({
+                "transactionId": "300000000002",
+                "originalTransactionId": "300000000001",
+                "bundleId": "com.example.clubpoker",
+                "productId": "com.acekicker.stats.pro.monthly",
+                "environment": "Production",
+                "expiresDate": 1_800_000_000_000u64,
+                "revocationDate": 1_799_000_000_000u64,
+                "appAccountToken": owner_token,
+            }),
+            &chain.leaf_pkcs8,
+            &chain.x5c,
+        );
+        let sub_notif_jws = sign_apple_jws(
+            &serde_json::json!({
+                "notificationType": "DID_FAIL_TO_RENEW",
+                "subtype": "GRACE_PERIOD",
+                "notificationUUID": "uuid-sub-grace",
+                "data": {
+                    "bundleId": "com.example.clubpoker",
+                    "environment": "Production",
+                    "signedTransactionInfo": sub_tx_jws,
+                }
+            }),
+            &chain.leaf_pkcs8,
+            &chain.x5c,
+        );
+        let parsed = strict_verifier
+            .verify_apple_notification_v2(&sub_notif_jws)
+            .expect("valid Apple subscription notification");
+        assert_eq!(parsed.notification_type, "DID_FAIL_TO_RENEW");
+        assert_eq!(parsed.subtype.as_deref(), Some("GRACE_PERIOD"));
+        assert_eq!(
+            parsed.original_transaction_id.as_deref(),
+            Some("300000000001")
+        );
+        assert_eq!(parsed.expires_date_secs, Some(1_800_000_000));
+        assert_eq!(parsed.revocation_date_secs, Some(1_799_000_000));
+        assert_eq!(
+            parsed.app_account_token.as_deref(),
+            Some(owner_token.as_str())
+        );
+
+        // 3. Google RTDN subscriptionNotification parses into GoogleRtdnEvent::Subscription.
+        let jwks_url = spawn_mock_http_server(move |method, path, _headers, _body| {
+            if method == "GET" && path == "/jwks" {
+                MockHttpResponse {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::json!({
+                        "keys": [{
+                            "kty": "RSA",
+                            "alg": "RS256",
+                            "use": "sig",
+                            "kid": "pubsub-key-sub",
+                            "n": TEST_RSA_N_B64,
+                            "e": TEST_RSA_E_B64,
+                        }]
+                    })
+                    .to_string(),
+                }
+            } else {
+                MockHttpResponse {
+                    status: 404,
+                    content_type: "text/plain",
+                    body: "not found".to_owned(),
+                }
+            }
+        })
+        .await;
+
+        let gp_verifier = ProductionReceiptVerifier::new(ReceiptVerifierConfig {
+            google_package_name: Some("com.example.clubpoker".to_owned()),
+            google_pubsub_jwks_url: format!("{jwks_url}/jwks"),
+            google_pubsub_audience: Some("https://api.example.com/v1/webhooks/google".to_owned()),
+            google_pubsub_service_account_email: Some(
+                "pubsub-push@clubpoker-test.iam.gserviceaccount.com".to_owned(),
+            ),
+            ..ReceiptVerifierConfig::default()
+        });
+        let oidc_jwt = sign_rsa_jwt(
+            &serde_json::json!({ "alg": "RS256", "kid": "pubsub-key-sub", "typ": "JWT" }),
+            &serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": "https://api.example.com/v1/webhooks/google",
+                "email": "pubsub-push@clubpoker-test.iam.gserviceaccount.com",
+                "email_verified": true,
+                "exp": now_secs() + 600,
+            }),
+        );
+        let sub_data = B64_STANDARD.encode(
+            serde_json::json!({
+                "packageName": "com.example.clubpoker",
+                "subscriptionNotification": {
+                    "notificationType": 12,
+                    "purchaseToken": "gp-sub-tok-99",
+                    "subscriptionId": "com.acekicker.stats.pro.monthly",
+                }
+            })
+            .to_string(),
+        );
+        let sub_body = serde_json::json!({
+            "message": { "data": sub_data, "messageId": "msg-sub-1" }
+        })
+        .to_string();
+        let parsed_gp = gp_verifier
+            .verify_google_pubsub_rtdn(Some(&format!("Bearer {oidc_jwt}")), sub_body.as_bytes())
+            .await
+            .expect("valid Google subscription RTDN");
+        assert_eq!(
+            parsed_gp.event,
+            GoogleRtdnEvent::Subscription {
+                notification_type: 12,
+                purchase_token: "gp-sub-tok-99".to_owned(),
+                subscription_id: Some("com.acekicker.stats.pro.monthly".to_owned()),
+            }
+        );
+    });
+}

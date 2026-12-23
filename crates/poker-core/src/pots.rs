@@ -68,7 +68,7 @@ pub fn return_uncalled_bet(seats: &mut [Option<SeatState>]) -> Option<EngineEven
     if let Some(s) = seats[seat_idx as usize].as_mut() {
         if !s.folded {
             s.total_committed = s.total_committed.saturating_sub(excess);
-            s.stack = s.stack.checked_add(excess).unwrap_or(u64::MAX);
+            s.stack = s.stack.saturating_add(excess);
             // If they had been marked all-in on an uncalled push, they now have chips again.
             if s.stack > 0 {
                 s.all_in = false;
@@ -287,7 +287,7 @@ pub fn settle_uncontested(
             continue;
         }
         if let Some(s) = seats[winner_seat as usize].as_mut() {
-            s.stack = s.stack.checked_add(pot.amount).unwrap_or(u64::MAX);
+            s.stack = s.stack.saturating_add(pot.amount);
         }
         pot_winners.push((pot.eligible_seats.clone(), vec![winner_id]));
         awards.push(PotAwardDetail {
@@ -401,7 +401,7 @@ pub fn settle_showdown(
                     distribute_amount_clockwise(half_amt, &winners, hand.dealer_seat, max_seats);
                 for (seat, amt) in payouts {
                     if let Some(s) = seats[seat as usize].as_mut() {
-                        s.stack = s.stack.checked_add(amt).unwrap_or(u64::MAX);
+                        s.stack = s.stack.saturating_add(amt);
                         let player_id = s.player_id;
                         winners_for_pot.push(player_id);
                         if !won_any_pot_seats.contains(&seat) {
@@ -433,7 +433,7 @@ pub fn settle_showdown(
                 distribute_amount_clockwise(pot.amount, &winners, hand.dealer_seat, max_seats);
             for (seat, amt) in payouts {
                 if let Some(s) = seats[seat as usize].as_mut() {
-                    s.stack = s.stack.checked_add(amt).unwrap_or(u64::MAX);
+                    s.stack = s.stack.saturating_add(amt);
                     let player_id = s.player_id;
                     winners_for_pot.push(player_id);
                     if !won_any_pot_seats.contains(&seat) {

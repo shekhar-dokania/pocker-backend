@@ -485,8 +485,10 @@ fn sec15_sec17_sec18_club_pool_ledger_standalone_idor_and_csprng_codes() {
     assert_eq!(st_lb_denied, 403);
 
     // Enable show_ledger_to_all so member can view ledger, then verify Club Pool aggregates are stripped.
-    let mut gr = poker_clubs::ClubGuardrails::default();
-    gr.show_ledger_to_all = true;
+    let gr = poker_clubs::ClubGuardrails {
+        show_ledger_to_all: true,
+        ..poker_clubs::ClubGuardrails::default()
+    };
     env.clubs
         .update_guardrails(club.club_id, owner_id, gr)
         .unwrap();
@@ -647,8 +649,10 @@ fn sec16_stats_scraping_shared_hand_witness_filter_and_rate_limit() {
 fn sec21_revoked_sub_cannot_launder_credit_pass() {
     let svc = poker_server::stats::StatsService::new(None);
     let billing = InMemoryBillingService::new();
-    let mut cfg = poker_server::remote_config::RemoteStatsConfig::default();
-    cfg.pro_annual_sku = "pro_annual".to_owned();
+    let cfg = poker_server::remote_config::RemoteStatsConfig {
+        pro_annual_sku: "pro_annual".to_owned(),
+        ..poker_server::remote_config::RemoteStatsConfig::default()
+    };
     let now_secs = 1_700_000_000u64;
     let uid = 999u64;
     block_on(billing.grant_starter_credits(poker_billing::UserId::from(uid.to_string()), now_secs))
@@ -863,4 +867,70 @@ fn sec26_ipv6_prefix_rate_limit_proxy_header_and_actor_bounds() {
         BoundedWsOutbound::new()
     )));
     let _ = now_ms();
+}
+
+#[test]
+fn sec24_non_dev_metrics_fails_closed_and_cors_rejects_untrusted_origin() {
+    let env = TestEnv::new(|cfg| {
+        cfg.tls_mode = poker_server::config::TlsMode::Proxy;
+        cfg.allow_dev_login = false;
+        cfg.allow_insecure_plaintext = false;
+        cfg.metrics_token = None;
+        cfg.cors_allowed_origins = vec![
+            "https://acekicker.app".to_owned(),
+            "https://www.acekicker.app".to_owned(),
+            "https://staging.acekicker.app".to_owned(),
+        ];
+    });
+
+    // Non-dev `/metrics` without `POKER_METRICS_TOKEN` must fail closed with 401.
+    let (st_metrics, _, body_metrics) = env.raw_http("GET", "/metrics", None, &[], None);
+    assert_eq!(st_metrics, 401, "expected fail-closed 401: {body_metrics}");
+    assert!(body_metrics.contains("POKER_METRICS_TOKEN"));
+
+    // Untrusted origin does NOT receive wildcard or echoed Access-Control-Allow-Origin.
+    let (st_evil, evil_hdrs, _) = env.raw_http(
+        "OPTIONS",
+        "/v1/config",
+        None,
+        &[
+            ("Origin", "https://evil.example"),
+            ("Access-Control-Request-Method", "GET"),
+        ],
+        None,
+    );
+    assert!(st_evil == 200 || st_evil == 204);
+    assert!(
+        !evil_hdrs
+            .iter()
+            .any(|(k, _)| k == "access-control-allow-origin"),
+        "untrusted origin must not receive ACAO header: {evil_hdrs:?}"
+    );
+
+    // Allowed origin receives exact origin echo and supports `x-app-platform`.
+    let (st_ok, ok_hdrs, _) = env.raw_http(
+        "OPTIONS",
+        "/v1/config",
+        None,
+        &[
+            ("Origin", "https://acekicker.app"),
+            ("Access-Control-Request-Method", "GET"),
+            ("Access-Control-Request-Headers", "authorization, x-app-platform"),
+        ],
+        None,
+    );
+    assert!(st_ok == 200 || st_ok == 204);
+    assert!(
+        ok_hdrs
+            .iter()
+            .any(|(k, v)| k == "access-control-allow-origin" && v == "https://acekicker.app"),
+        "trusted origin must receive exact ACAO: {ok_hdrs:?}"
+    );
+    assert!(
+        ok_hdrs
+            .iter()
+            .any(|(k, v)| k == "access-control-allow-headers"
+                && v.to_ascii_lowercase().contains("x-app-platform")),
+        "CORS must allow x-app-platform header: {ok_hdrs:?}"
+    );
 }

@@ -92,8 +92,9 @@ fn connect_tournament_ws(addr: SocketAddr, tournament_id: i64, jwt: &str) -> Tcp
         .expect("ws timeout");
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
     let req = format!(
-        "GET /ws?tournament_id={tournament_id}&token={jwt} HTTP/1.1\r\n\
+        "GET /ws?tournament_id={tournament_id} HTTP/1.1\r\n\
          Host: localhost\r\n\
+         Authorization: Bearer {jwt}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {key}\r\n\
@@ -2002,4 +2003,73 @@ fn active_tables_lists_running_tournament_table_only_for_seated_participants_inc
             .all(|t| t["tournament_id"].is_null()),
         "club cash tables must exclude tournament child tables: {club_tables}"
     );
+}
+
+#[test]
+fn sec23_tournament_ws_rejects_query_token_without_authorization_header() {
+    let env = TestEnv::start();
+    let (owner_id, owner_tok) = env.login("+919900090001", "WS Owner", "127.0.0.1");
+    env.fund_host(owner_id);
+    let (club_id, _) = env.create_club(owner_id, "WS Auth Club");
+    env.enable_tournaments();
+
+    let (st, created) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "WS Header Auth Cup",
+            "config": {
+                "variant": "Nlh",
+                "table_size": 6,
+                "min_players": 2,
+                "max_players": 6,
+                "starting_stack": 5000,
+                "buyin_chips": 500,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Turbo",
+                "late_reg_levels": 0,
+                "payout_scheme": "WinnerTakeAll",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": false,
+                "club_pool_entry_bps": 0,
+                "allow_guest_link": false
+            }
+        })),
+    );
+    assert_eq!(st, 201, "create tournament failed: {created}");
+    let tid = created["id"].as_i64().unwrap();
+
+    // 1. Passing JWT via `?token=...` WITHOUT `Authorization: Bearer` header MUST return 401.
+    let mut stream = TcpStream::connect(env.addr).expect("ws connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let req = format!(
+        "GET /ws?tournament_id={tid}&token={owner_tok} HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let resp_head = String::from_utf8_lossy(&raw);
+    assert!(
+        resp_head.starts_with("HTTP/1.1 401"),
+        "expected 401 when only ?token= is supplied without Authorization header, got: {resp_head}"
+    );
+
+    // 2. Passing JWT via `Authorization: Bearer` header succeeds with 101 Switching Protocols.
+    let _ws = connect_tournament_ws(env.addr, tid, &owner_tok);
 }

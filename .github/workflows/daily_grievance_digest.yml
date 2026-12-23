@@ -31,7 +31,7 @@ jobs:
           SENTRY_ORG: ${{ vars.SENTRY_ORG || 'ace-kicker' }}
           PROD_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          DIGEST_TO_EMAIL: ${{ secrets.DIGEST_TO_EMAIL || 'shekhar.pesit@gmail.com' }}
+          DIGEST_TO_EMAIL: ${{ secrets.DIGEST_TO_EMAIL }}
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}

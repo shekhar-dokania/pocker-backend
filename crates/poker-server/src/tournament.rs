@@ -3556,6 +3556,7 @@ impl TournamentManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_player_eliminated(
         &self,
         tournament_id: i64,
@@ -4151,6 +4152,7 @@ impl TournamentManager {
             // Collect eligible finishers: survivor(s) first, then eliminated in descending elimination_seq.
             // Engine emits simultaneous busts in ascending starting_stack order, so larger starting_stack
             // receives a higher elimination_seq and better rank per TDA rules (SEC-10).
+            #[allow(clippy::type_complexity)]
             let mut ordered: Vec<(u64, bool, u64, Option<(u64, u64, u64)>)> = rec
                 .entries
                 .values()
@@ -5371,6 +5373,7 @@ fn generate_tournament_invite_code(_seed: u64) -> String {
 ///
 /// Exact simultaneous-bust ties share the summed prize slots evenly, with remainder chips
 /// distributed `+1` deterministically to preserve exact prize-pool conservation.
+#[allow(clippy::type_complexity)]
 fn resolve_tda_rankings_and_payouts(
     ordered: &[(u64, bool, u64, Option<(u64, u64, u64)>)],
     payouts: &[u64],

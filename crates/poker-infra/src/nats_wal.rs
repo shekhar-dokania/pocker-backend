@@ -558,7 +558,9 @@ mod sec09_keyring_tests {
         let k2 = "22".repeat(32);
         let old_provider = EnvMasterKeyProvider::from_hex(KeyId(1), &k1).unwrap();
         let old_cipher = ChaCha20HmacCipher::new(old_provider);
-        let old_sealed = old_cipher.seal(b"aad", [0x01; 12], b"legacy-frame").unwrap();
+        let old_sealed = old_cipher
+            .seal(b"aad", [0x01; 12], b"legacy-frame")
+            .unwrap();
 
         let ring = EnvMasterKeyProvider::from_keyring_str(&format!("2:{k2}, 1:{k1}")).unwrap();
         assert_eq!(ring.active_key().unwrap().0, KeyId(2));

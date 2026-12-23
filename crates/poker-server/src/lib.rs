@@ -15,6 +15,7 @@ pub mod quick_seat_bots;
 pub mod quick_seat_llm;
 pub mod remote_config;
 pub mod routing;
+pub mod sentry_scrub;
 pub mod server;
 pub mod stats;
 pub mod telemetry;
@@ -41,6 +42,7 @@ pub use routing::{
     DEFAULT_LEASE_TTL_MS, REGION_FRANKFURT, REGION_HYDERABAD, REGION_MUMBAI, REGION_SINGAPORE,
     REGION_US_EAST,
 };
+pub use sentry_scrub::{scrub_sentry_breadcrumb, scrub_sentry_event, scrub_sentry_text};
 pub use server::{
     LaunchClubTableRequest, LaunchQuickSeatRequest, LaunchStandaloneTableRequest, PokerServer,
     ProductionServerRunner, ServerError, ServerHandle, ServerServices,

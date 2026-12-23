@@ -948,6 +948,89 @@ impl StatsService {
         })
     }
 
+    /// Applies an authoritative store webhook lifecycle transition (`"active"`, `"grace"`,
+    /// `"expired"`, or `"revoked"`) to a matching subscription in `stats_entitlements`.
+    ///
+    /// Accepts multiple candidate identifiers (`tx_identifiers`) such as Apple
+    /// `(originalTransactionId, transactionId)` or Google `(purchaseToken, sha256(purchaseToken), orderId)`.
+    /// Returns `Ok(false)` cleanly when no matching subscription exists.
+    pub async fn apply_subscription_webhook_status(
+        &self,
+        provider: &str,
+        tx_identifiers: &[String],
+        status: &str,
+        expires_at_secs: Option<u64>,
+        now_secs: u64,
+    ) -> Result<bool, StatsServiceError> {
+        let provider = provider.trim();
+        if !matches!(provider, "apple_sub" | "google_sub") {
+            return Err(StatsServiceError::BadRequest(
+                "provider must be 'apple_sub' or 'google_sub'".to_owned(),
+            ));
+        }
+        let status = status.trim();
+        if !matches!(status, "active" | "grace" | "expired" | "revoked") {
+            return Err(StatsServiceError::BadRequest(
+                "status must be 'active', 'grace', 'expired', or 'revoked'".to_owned(),
+            ));
+        }
+        let mut ids: Vec<String> = tx_identifiers
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+
+        if let Some(pg) = &self.pg_stats {
+            return pg
+                .apply_subscription_webhook_status(provider, &ids, status, expires_at_secs, now_secs)
+                .await
+                .map_err(StatsServiceError::Internal);
+        }
+
+        let mut store = self
+            .memory
+            .write()
+            .map_err(|_| StatsServiceError::Internal("stats lock poisoned".to_owned()))?;
+        let Some(entry) = store.entitlements.values_mut().find(|rec| {
+            rec.sub_provider.as_deref() == Some(provider)
+                && rec
+                    .sub_original_tx_id
+                    .as_deref()
+                    .is_some_and(|tx_id| ids.iter().any(|candidate| candidate == tx_id))
+        }) else {
+            return Ok(false);
+        };
+
+        entry.sub_expires_at_secs = match status {
+            "active" | "grace" => match (entry.sub_expires_at_secs, expires_at_secs) {
+                (Some(cur), Some(new_exp)) => Some(cur.max(new_exp)),
+                (Some(cur), None) => Some(cur),
+                (None, new_exp) => new_exp,
+            },
+            "revoked" | "expired" => expires_at_secs.or(entry.sub_expires_at_secs),
+            _ => entry.sub_expires_at_secs,
+        };
+        entry.sub_status = Some(status.to_owned());
+        entry.tier = if matches!(status, "active" | "grace") {
+            provider.to_owned()
+        } else if entry.pass_expires_at_secs.is_some_and(|exp| exp > now_secs) {
+            if entry.tier == "trial" {
+                "trial".to_owned()
+            } else {
+                "credit_pass".to_owned()
+            }
+        } else {
+            "free".to_owned()
+        };
+        entry.updated_at_secs = now_secs;
+        Ok(true)
+    }
+
     /// Builds `GET /v1/stats/me` with strict server-side Pro redaction.
     pub async fn get_self_stats(
         &self,
@@ -1058,7 +1141,7 @@ impl StatsService {
         };
 
         // Always load caller's own stats even if opponent HUD is disabled or table is non-club.
-        if !counters_by_uid.contains_key(&viewer_id) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = counters_by_uid.entry(viewer_id) {
             let (scope_kind, scope_id) = match club_id {
                 Some(cid) => ("club", cid as i64),
                 None => ("global_self", 0),
@@ -1068,7 +1151,7 @@ impl StatsService {
                 .await
             {
                 let (overall, _, _) = aggregate_buckets(&self_rows);
-                counters_by_uid.insert(viewer_id, overall);
+                entry.insert(overall);
             }
         }
 

@@ -111,6 +111,8 @@ pub struct ServerConfig {
     pub allow_beta_purchase: bool,
     /// Allow Apple/Google IAP receipts without configured store verification URL (`POKER_ALLOW_UNVERIFIED_IAP`, default `false`).
     pub allow_unverified_iap: bool,
+    /// Require `appAccountToken` / `obfuscatedExternalAccountId` on Apple/Google IAP receipts (`POKER_STRICT_IAP_ACCOUNT_BINDING`, default `false`).
+    pub strict_iap_account_binding: bool,
     /// Optional Apple App Store receipt verification endpoint (`POKER_APPLE_VERIFY_URL`).
     pub apple_verify_url: Option<String>,
     /// Optional Google Play receipt verification endpoint (`POKER_GOOGLE_VERIFY_URL`).
@@ -240,6 +242,10 @@ impl fmt::Debug for ServerConfig {
             .field("allow_dev_login", &self.allow_dev_login)
             .field("allow_beta_purchase", &self.allow_beta_purchase)
             .field("allow_unverified_iap", &self.allow_unverified_iap)
+            .field(
+                "strict_iap_account_binding",
+                &self.strict_iap_account_binding,
+            )
             .field("apple_verify_url", &self.apple_verify_url)
             .field("google_verify_url", &self.google_verify_url)
             .field("allow_stub_web_checkout", &self.allow_stub_web_checkout)
@@ -359,6 +365,7 @@ impl ServerConfig {
             allow_dev_login: false,
             allow_beta_purchase: false,
             allow_unverified_iap: false,
+            strict_iap_account_binding: false,
             apple_verify_url: None,
             google_verify_url: None,
             allow_stub_web_checkout: false,
@@ -466,14 +473,12 @@ impl ServerConfig {
         let wal_key_id = parse_u32_env(non_empty("POKER_WAL_KEY_ID"), "POKER_WAL_KEY_ID", 1)?;
         let tombstone_hmac_key = non_empty("POKER_TOMBSTONE_HMAC_KEY");
 
-        let cors_allowed_origins = non_empty("POKER_CORS_ORIGINS")
-            .map(|raw| {
-                raw.split(',')
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let explicit_cors_origins = non_empty("POKER_CORS_ORIGINS").map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        });
 
         let rate_limit_rpm = parse_u32_env(
             non_empty("POKER_RATE_LIMIT_RPM"),
@@ -504,6 +509,11 @@ impl ServerConfig {
         let allow_unverified_iap = parse_bool_env(
             non_empty("POKER_ALLOW_UNVERIFIED_IAP"),
             "POKER_ALLOW_UNVERIFIED_IAP",
+            false,
+        )?;
+        let strict_iap_account_binding = parse_bool_env(
+            non_empty("POKER_STRICT_IAP_ACCOUNT_BINDING"),
+            "POKER_STRICT_IAP_ACCOUNT_BINDING",
             false,
         )?;
         let apple_verify_url = non_empty("POKER_APPLE_VERIFY_URL");
@@ -550,6 +560,23 @@ impl ServerConfig {
             non_empty("POKER_GOOGLE_PUBSUB_SERVICE_ACCOUNT_EMAIL");
         let public_base_url =
             non_empty("POKER_PUBLIC_BASE_URL").map(|s| s.trim_end_matches('/').to_owned());
+        let cors_allowed_origins = match explicit_cors_origins {
+            Some(origins) => origins,
+            None if !allow_dev_login && !allow_insecure_plaintext => {
+                let mut defaults = vec![
+                    "https://acekicker.app".to_owned(),
+                    "https://www.acekicker.app".to_owned(),
+                    "https://staging.acekicker.app".to_owned(),
+                ];
+                if let Some(base) = public_base_url.as_deref() {
+                    if !base.is_empty() && !defaults.iter().any(|o| o == base) {
+                        defaults.push(base.to_owned());
+                    }
+                }
+                defaults
+            }
+            None => vec!["*".to_owned()],
+        };
         let jwt_access_ttl_secs = parse_u64_env(
             non_empty("POKER_JWT_ACCESS_TTL_SECS"),
             "POKER_JWT_ACCESS_TTL_SECS",
@@ -616,6 +643,7 @@ impl ServerConfig {
             allow_dev_login,
             allow_beta_purchase,
             allow_unverified_iap,
+            strict_iap_account_binding,
             apple_verify_url,
             google_verify_url,
             allow_stub_web_checkout,
@@ -756,6 +784,24 @@ impl ServerConfig {
         Ok(())
     }
 
+    /// Validates that WAL encryption is configured in non-dev production deployments.
+    ///
+    /// Fails closed when `!allow_dev_login && !allow_insecure_plaintext` and neither
+    /// `POKER_WAL_KEYRING_HEX` nor `POKER_WAL_MASTER_KEY_HEX` is set.
+    pub fn require_wal_key_in_non_dev(&self) -> Result<(), String> {
+        if !self.allow_dev_login
+            && !self.allow_insecure_plaintext
+            && self.wal_keyring_hex.is_none()
+            && self.wal_master_key_hex.is_none()
+        {
+            return Err(
+                "WAL encryption key is required in non-dev mode (set POKER_WAL_KEYRING_HEX or POKER_WAL_MASTER_KEY_HEX)"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Whether native in-process TLS termination is active on this node.
     #[must_use]
     pub fn tls_enabled(&self) -> bool {
@@ -788,6 +834,7 @@ impl ServerConfig {
             apple_private_key_pem: self.apple_private_key_pem.clone(),
             apple_root_ca_pem: self.apple_root_ca_pem.clone(),
             apple_allowed_environments: self.apple_allowed_environments.clone(),
+            strict_iap_account_binding: self.strict_iap_account_binding,
             ..ReceiptVerifierConfig::default()
         }
     }
@@ -983,5 +1030,99 @@ fn parse_u64_env(val: Option<String>, key: &'static str, default: u64) -> Result
             key,
             reason: e.to_string(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn load_from_map(pairs: &[(&str, &str)]) -> ServerConfig {
+        let map: HashMap<&str, String> = pairs
+            .iter()
+            .map(|(k, v)| (*k, (*v).to_owned()))
+            .collect();
+        ServerConfig::from_lookup(|k| map.get(k).cloned()).expect("valid ServerConfig")
+    }
+
+    #[test]
+    fn wal_key_required_in_non_dev_and_allowed_in_dev() {
+        let prod_missing = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "prod-jwt-secret"),
+        ]);
+        assert!(prod_missing.require_wal_key_in_non_dev().is_err());
+
+        let prod_with_master = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "prod-jwt-secret"),
+            ("POKER_WAL_MASTER_KEY_HEX", &"ab".repeat(32)),
+        ]);
+        assert!(prod_with_master.require_wal_key_in_non_dev().is_ok());
+
+        let prod_with_keyring = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "prod-jwt-secret"),
+            ("POKER_WAL_KEYRING_HEX", &format!("2:{}", "cd".repeat(32))),
+        ]);
+        assert!(prod_with_keyring.require_wal_key_in_non_dev().is_ok());
+
+        let dev_cfg = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "dev-jwt-secret"),
+            ("POKER_ALLOW_DEV_LOGIN", "true"),
+        ]);
+        assert!(dev_cfg.require_wal_key_in_non_dev().is_ok());
+
+        let local = ServerConfig::local_dev("127.0.0.1:0");
+        assert!(local.require_wal_key_in_non_dev().is_ok());
+    }
+
+    #[test]
+    fn non_dev_cors_defaults_replace_wildcard_and_include_public_base_url() {
+        let prod_cfg = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "prod-jwt-secret"),
+            ("POKER_PUBLIC_BASE_URL", "https://play.acekicker.app/"),
+        ]);
+        assert!(
+            !prod_cfg.cors_allowed_origins.iter().any(|o| o == "*"),
+            "non-dev CORS default must never be wildcard"
+        );
+        assert_eq!(
+            prod_cfg.cors_allowed_origins,
+            vec![
+                "https://acekicker.app".to_owned(),
+                "https://www.acekicker.app".to_owned(),
+                "https://staging.acekicker.app".to_owned(),
+                "https://play.acekicker.app".to_owned(),
+            ]
+        );
+
+        let dev_cfg = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "dev-jwt-secret"),
+            ("POKER_ALLOW_DEV_LOGIN", "true"),
+        ]);
+        assert_eq!(dev_cfg.cors_allowed_origins, vec!["*".to_owned()]);
+    }
+
+    #[test]
+    fn strict_iap_account_binding_defaults_false_and_wires_to_verifier() {
+        let default_cfg = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "prod-jwt-secret"),
+        ]);
+        assert!(!default_cfg.strict_iap_account_binding);
+        assert!(!default_cfg.receipt_verifier_config().strict_iap_account_binding);
+
+        let strict_cfg = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "prod-jwt-secret"),
+            ("POKER_STRICT_IAP_ACCOUNT_BINDING", "true"),
+        ]);
+        assert!(strict_cfg.strict_iap_account_binding);
+        assert!(strict_cfg.receipt_verifier_config().strict_iap_account_binding);
     }
 }

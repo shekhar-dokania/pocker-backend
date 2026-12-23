@@ -479,6 +479,10 @@ async fn spawn_mock_google_server(state: MockGoogleState) -> String {
             "/androidpublisher/v3/applications/{pkg}/purchases/products/{sku}/tokens/{token}",
             get(mock_google_purchases_get),
         )
+        .route(
+            "/androidpublisher/v3/applications/{pkg}/purchases/subscriptions/{sku}/tokens/{token}",
+            get(mock_google_purchases_get),
+        )
         .route("/jwks", get(mock_google_jwks))
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1656,6 +1660,454 @@ fn e2e_redeem_rate_limit_promo_admin_guard_and_safe_defaults() {
     );
     assert_eq!(st, 429, "rate_ip={rate_ip}");
     assert_eq!(rate_ip["error"], "rate_limited");
+
+    handle.shutdown();
+}
+
+#[test]
+fn sec22_subscription_verify_and_apple_google_webhooks_e2e() {
+    let chain = TestAppleChain::new();
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig {
+            jwt: JwtConfig {
+                secret: b"sub-webhook-test-secret".to_vec(),
+                ..JwtConfig::default()
+            },
+            ..AuthServiceConfig::default()
+        },
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+
+    let (u1_id, tok1) = create_verified_user(&auth, &sms, "+14155551901");
+    let (u2_id, tok2) = create_verified_user(&auth, &sms, "+14155551902");
+    let u1_apple_token = poker_infra::expected_ios_app_account_token(&u1_id.to_string());
+    let u2_google_obf = poker_infra::expected_android_obfuscated_account_id(&u2_id.to_string());
+
+    let now = now_secs();
+    let exp1_ms = (now + 30 * 86_400) * 1000;
+    let exp2_ms = (now + 60 * 86_400) * 1000;
+    let stale_exp_ms = (now + 10 * 86_400) * 1000;
+
+    // Apple JWS receipts: one bound to u1, one missing appAccountToken (rejected in strict mode).
+    let apple_sub_jws_ok = chain.sign_jws(&serde_json::json!({
+        "transactionId": "500000010001",
+        "originalTransactionId": "500000010000",
+        "bundleId": "com.example.clubpoker",
+        "productId": "com.acekicker.stats.pro.monthly",
+        "environment": "Production",
+        "expiresDate": exp1_ms,
+        "appAccountToken": u1_apple_token,
+    }));
+    let apple_sub_jws_missing_binding = chain.sign_jws(&serde_json::json!({
+        "transactionId": "500000010099",
+        "originalTransactionId": "500000010099",
+        "bundleId": "com.example.clubpoker",
+        "productId": "com.acekicker.stats.pro.monthly",
+        "environment": "Production",
+        "expiresDate": exp1_ms,
+    }));
+
+    let apple_txs = Arc::new(Mutex::new(HashMap::new()));
+    {
+        let mut m = apple_txs.lock().unwrap();
+        m.insert("500000010001".to_owned(), apple_sub_jws_ok.clone());
+        m.insert(
+            "500000010099".to_owned(),
+            apple_sub_jws_missing_binding.clone(),
+        );
+    }
+    let apple_base_url = block_on(spawn_mock_apple_server(MockAppleState { txs: apple_txs }));
+
+    // Google mock responses: one bound to u2, one missing obfuscatedExternalAccountId.
+    let gp_purchases = Arc::new(Mutex::new(HashMap::new()));
+    {
+        let mut m = gp_purchases.lock().unwrap();
+        m.insert(
+            "gp-sub-tok-ok".to_owned(),
+            serde_json::json!({
+                "purchaseState": 0,
+                "expiryTimeMillis": exp1_ms.to_string(),
+                "obfuscatedExternalAccountId": u2_google_obf,
+                "orderId": "GPA.SUB-2001",
+            }),
+        );
+        m.insert(
+            "gp-sub-tok-unbound".to_owned(),
+            serde_json::json!({
+                "purchaseState": 0,
+                "expiryTimeMillis": exp1_ms.to_string(),
+                "orderId": "GPA.SUB-2099",
+            }),
+        );
+    }
+    let google_base_url = block_on(spawn_mock_google_server(MockGoogleState {
+        token_hits: Arc::new(AtomicUsize::new(0)),
+        products: gp_purchases,
+    }));
+
+    let verifier = Arc::new(ProductionReceiptVerifier::new(ReceiptVerifierConfig {
+        apple_bundle_id: Some("com.example.clubpoker".to_owned()),
+        apple_issuer_id: Some("issuer-sub-1".to_owned()),
+        apple_key_id: Some("APPLEKEY1".to_owned()),
+        apple_private_key_pem: Some(TEST_APPLE_API_KEY_PEM.to_owned()),
+        apple_verify_url: Some(apple_base_url),
+        apple_root_ca_pem: Some(chain.root_pem.clone()),
+        apple_allowed_environments: vec!["Production".to_owned()],
+        google_package_name: Some("com.example.clubpoker".to_owned()),
+        google_service_account_email: Some("sa@clubpoker-e2e.iam.gserviceaccount.com".to_owned()),
+        google_service_account_private_key_pem: Some(TEST_RSA_PKCS8_PEM.to_owned()),
+        google_oauth_token_url: format!("{google_base_url}/oauth/token"),
+        google_verify_url: Some(google_base_url.clone()),
+        google_pubsub_jwks_url: format!("{google_base_url}/jwks"),
+        google_pubsub_audience: Some("https://api.example.com/v1/webhooks/google".to_owned()),
+        google_pubsub_service_account_email: Some(
+            "pubsub-push@clubpoker-test.iam.gserviceaccount.com".to_owned(),
+        ),
+        strict_iap_account_binding: true,
+        ..ReceiptVerifierConfig::default()
+    }));
+    let billing = Arc::new(InMemoryBillingService::with_verifier(
+        Arc::clone(&verifier) as Arc<dyn ReceiptVerifier>
+    ));
+    let stats = Arc::new(poker_server::StatsService::new(None));
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        clubs as Arc<dyn ClubPort>,
+        Arc::new(InMemoryClubLedger::default()),
+        billing as Arc<dyn BillingPort>,
+        Arc::new(InMemoryWalStore::new()) as Arc<dyn WalStore>,
+        Arc::new(InMemoryHistoryStore::default()),
+    );
+
+    let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
+    cfg.rate_limit_rpm = 500;
+    cfg.promo_admin_secret = Some("sub-admin-sec".to_owned());
+    let extras = ProductionExtras {
+        receipt_verifier: Some(verifier),
+        stats_service: Some(Arc::clone(&stats)),
+        ..ProductionExtras::default()
+    };
+    let handle = PokerServer::start_production(cfg, services, extras).unwrap();
+    let addr = handle.local_addr();
+
+    // Configure Stats Pro subscription SKUs via admin remote config.
+    let (st_rc, rc_resp) = send_http(
+        addr,
+        "PUT",
+        "/v1/admin/config",
+        None,
+        Some(
+            &serde_json::json!({
+                "stats": {
+                    "enabled": true,
+                    "pro_monthly_sku": "com.acekicker.stats.pro.monthly",
+                    "pro_annual_sku": "com.acekicker.stats.pro.annual",
+                }
+            })
+            .to_string(),
+        ),
+        &[("X-Admin-Secret", "sub-admin-sec")],
+    );
+    assert_eq!(st_rc, 200, "rc_resp={rc_resp}");
+
+    // 1. Strict binding rejects Apple & Google subscription receipts missing account binding.
+    let (st, miss_apple) = send_http(
+        addr,
+        "POST",
+        "/v1/stats/subscription/verify",
+        Some(&tok1),
+        Some(
+            &serde_json::json!({
+                "provider": "apple_sub",
+                "product_sku": "com.acekicker.stats.pro.monthly",
+                "external_tx_id": "500000010099",
+                "payload_token": apple_sub_jws_missing_binding,
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(st, 400, "miss_apple={miss_apple}");
+
+    let (st, miss_google) = send_http(
+        addr,
+        "POST",
+        "/v1/stats/subscription/verify",
+        Some(&tok2),
+        Some(
+            &serde_json::json!({
+                "provider": "google_sub",
+                "product_sku": "com.acekicker.stats.pro.monthly",
+                "payload_token": "gp-sub-tok-unbound",
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(st, 400, "miss_google={miss_google}");
+
+    // 2. Bound Apple subscription receipt succeeds and activates Pro for u1.
+    let (st, sub_u1) = send_http(
+        addr,
+        "POST",
+        "/v1/stats/subscription/verify",
+        Some(&tok1),
+        Some(
+            &serde_json::json!({
+                "provider": "apple_sub",
+                "product_sku": "com.acekicker.stats.pro.monthly",
+                "external_tx_id": "500000010001",
+                "payload_token": apple_sub_jws_ok,
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(st, 200, "sub_u1={sub_u1}");
+    assert_eq!(sub_u1["applied"], true);
+    assert_eq!(sub_u1["is_pro"], true);
+    assert_eq!(sub_u1["source"], "apple_sub");
+    assert_eq!(sub_u1["sub_status"], "active");
+
+    // 3. Apple webhook: DID_FAIL_TO_RENEW (GRACE_PERIOD) -> grace (still Pro).
+    let apple_grace_jws = chain.sign_jws(&serde_json::json!({
+        "notificationType": "DID_FAIL_TO_RENEW",
+        "subtype": "GRACE_PERIOD",
+        "notificationUUID": "notif-grace-1",
+        "data": {
+            "bundleId": "com.example.clubpoker",
+            "environment": "Production",
+            "signedTransactionInfo": apple_sub_jws_ok,
+        }
+    }));
+    let (st, w_grace) = send_http(
+        addr,
+        "POST",
+        "/v1/webhooks/apple",
+        None,
+        Some(&serde_json::json!({ "signedPayload": apple_grace_jws }).to_string()),
+        &[],
+    );
+    assert_eq!(st, 200, "w_grace={w_grace}");
+    assert_eq!(w_grace["subscription_status"], "grace");
+    assert_eq!(w_grace["subscription_updated"], true);
+    let (_, ent) = send_http(addr, "GET", "/v1/stats/entitlement", Some(&tok1), None, &[]);
+    assert_eq!(ent["is_pro"], true);
+    assert_eq!(ent["sub_status"], "grace");
+
+    // 4. Apple webhook: DID_RENEW extends expiry; out-of-order stale DID_RENEW never shortens it.
+    let renew_tx_jws = chain.sign_jws(&serde_json::json!({
+        "transactionId": "500000010002",
+        "originalTransactionId": "500000010000",
+        "bundleId": "com.example.clubpoker",
+        "productId": "com.acekicker.stats.pro.monthly",
+        "environment": "Production",
+        "expiresDate": exp2_ms,
+    }));
+    let apple_renew_jws = chain.sign_jws(&serde_json::json!({
+        "notificationType": "DID_RENEW",
+        "notificationUUID": "notif-renew-1",
+        "data": {
+            "bundleId": "com.example.clubpoker",
+            "environment": "Production",
+            "signedTransactionInfo": renew_tx_jws,
+        }
+    }));
+    let (st, w_renew) = send_http(
+        addr,
+        "POST",
+        "/v1/webhooks/apple",
+        None,
+        Some(&serde_json::json!({ "signedPayload": apple_renew_jws }).to_string()),
+        &[],
+    );
+    assert_eq!(st, 200, "w_renew={w_renew}");
+    assert_eq!(w_renew["subscription_status"], "active");
+
+    let stale_tx_jws = chain.sign_jws(&serde_json::json!({
+        "transactionId": "500000010000",
+        "originalTransactionId": "500000010000",
+        "bundleId": "com.example.clubpoker",
+        "productId": "com.acekicker.stats.pro.monthly",
+        "environment": "Production",
+        "expiresDate": stale_exp_ms,
+    }));
+    let apple_stale_jws = chain.sign_jws(&serde_json::json!({
+        "notificationType": "DID_RENEW",
+        "notificationUUID": "notif-renew-stale",
+        "data": {
+            "bundleId": "com.example.clubpoker",
+            "environment": "Production",
+            "signedTransactionInfo": stale_tx_jws,
+        }
+    }));
+    let (st, _) = send_http(
+        addr,
+        "POST",
+        "/v1/webhooks/apple",
+        None,
+        Some(&serde_json::json!({ "signedPayload": apple_stale_jws }).to_string()),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let (_, ent) = send_http(addr, "GET", "/v1/stats/entitlement", Some(&tok1), None, &[]);
+    assert_eq!(ent["sub_expires_at_secs"], exp2_ms / 1000);
+
+    // 5. Apple webhook: REVOKE revokes u1 subscription and returns revoked=true.
+    let revoke_tx_jws = chain.sign_jws(&serde_json::json!({
+        "transactionId": "500000010002",
+        "originalTransactionId": "500000010000",
+        "bundleId": "com.example.clubpoker",
+        "productId": "com.acekicker.stats.pro.monthly",
+        "environment": "Production",
+        "revocationDate": now * 1000,
+    }));
+    let apple_revoke_jws = chain.sign_jws(&serde_json::json!({
+        "notificationType": "REVOKE",
+        "notificationUUID": "notif-revoke-1",
+        "data": {
+            "bundleId": "com.example.clubpoker",
+            "environment": "Production",
+            "signedTransactionInfo": revoke_tx_jws,
+        }
+    }));
+    let (st, w_revoke) = send_http(
+        addr,
+        "POST",
+        "/v1/webhooks/apple",
+        None,
+        Some(&serde_json::json!({ "signedPayload": apple_revoke_jws }).to_string()),
+        &[],
+    );
+    assert_eq!(st, 200, "w_revoke={w_revoke}");
+    assert_eq!(w_revoke["revoked"], true);
+    let (_, ent) = send_http(addr, "GET", "/v1/stats/entitlement", Some(&tok1), None, &[]);
+    assert_eq!(ent["is_pro"], false);
+    assert_eq!(ent["tier"], "free");
+    assert_eq!(ent["sub_status"], "revoked");
+
+    // 6. Bound Google subscription receipt activates Pro for u2.
+    let (st, sub_u2) = send_http(
+        addr,
+        "POST",
+        "/v1/stats/subscription/verify",
+        Some(&tok2),
+        Some(
+            &serde_json::json!({
+                "provider": "google_sub",
+                "product_sku": "com.acekicker.stats.pro.monthly",
+                "payload_token": "gp-sub-tok-ok",
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(st, 200, "sub_u2={sub_u2}");
+    assert_eq!(sub_u2["is_pro"], true);
+    assert_eq!(sub_u2["source"], "google_sub");
+
+    let pubsub_jwt = sign_rsa_jwt(
+        &serde_json::json!({ "alg": "RS256", "kid": "pubsub-e2e-1", "typ": "JWT" }),
+        &serde_json::json!({
+            "iss": "https://accounts.google.com",
+            "aud": "https://api.example.com/v1/webhooks/google",
+            "email": "pubsub-push@clubpoker-test.iam.gserviceaccount.com",
+            "email_verified": true,
+            "exp": now + 600,
+        }),
+    );
+    let send_google_sub_rtdn = |notif_type: i32| {
+        let data = base64_encode(
+            serde_json::json!({
+                "packageName": "com.example.clubpoker",
+                "subscriptionNotification": {
+                    "notificationType": notif_type,
+                    "purchaseToken": "gp-sub-tok-ok",
+                    "subscriptionId": "com.acekicker.stats.pro.monthly",
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        send_http(
+            addr,
+            "POST",
+            "/v1/webhooks/google",
+            Some(&pubsub_jwt),
+            Some(&serde_json::json!({ "message": { "data": data } }).to_string()),
+            &[],
+        )
+    };
+
+    // 7. Google RTDN CANCELED (3) is ignored without cutting paid period short.
+    let (st, g_cancel) = send_google_sub_rtdn(3);
+    assert_eq!(st, 200, "g_cancel={g_cancel}");
+    assert_eq!(g_cancel["status"], "ignored");
+    let (_, ent2) = send_http(addr, "GET", "/v1/stats/entitlement", Some(&tok2), None, &[]);
+    assert_eq!(ent2["is_pro"], true);
+    assert_eq!(ent2["sub_status"], "active");
+
+    // 8. Google RTDN IN_GRACE_PERIOD (6) -> grace; EXPIRED (13) -> expired; RECOVERED (1) -> active; REVOKED (12) -> revoked.
+    let (st, g_grace) = send_google_sub_rtdn(6);
+    assert_eq!(st, 200, "g_grace={g_grace}");
+    assert_eq!(g_grace["subscription_status"], "grace");
+
+    let (st, g_exp) = send_google_sub_rtdn(13);
+    assert_eq!(st, 200, "g_exp={g_exp}");
+    assert_eq!(g_exp["subscription_status"], "expired");
+    let (_, ent2) = send_http(addr, "GET", "/v1/stats/entitlement", Some(&tok2), None, &[]);
+    assert_eq!(ent2["is_pro"], false);
+    assert_eq!(ent2["tier"], "free");
+
+    let (st, g_rec) = send_google_sub_rtdn(1);
+    assert_eq!(st, 200, "g_rec={g_rec}");
+    assert_eq!(g_rec["subscription_status"], "active");
+    let (_, ent2) = send_http(addr, "GET", "/v1/stats/entitlement", Some(&tok2), None, &[]);
+    assert_eq!(ent2["is_pro"], true);
+
+    let (st, g_rev) = send_google_sub_rtdn(12);
+    assert_eq!(st, 200, "g_rev={g_rev}");
+    assert_eq!(g_rev["revoked"], true);
+    assert_eq!(g_rev["subscription_status"], "revoked");
+    let (_, ent2) = send_http(addr, "GET", "/v1/stats/entitlement", Some(&tok2), None, &[]);
+    assert_eq!(ent2["is_pro"], false);
+    assert_eq!(ent2["sub_status"], "revoked");
+
+    // 9. Google RTDN VoidedPurchase also revokes a matching subscription when billing has no pack receipt.
+    let (st, _) = send_google_sub_rtdn(2); // reactivate first
+    assert_eq!(st, 200);
+    let voided_data = base64_encode(
+        serde_json::json!({
+            "packageName": "com.example.clubpoker",
+            "voidedPurchaseNotification": {
+                "purchaseToken": "gp-sub-tok-ok",
+                "orderId": "GPA.SUB-2001",
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let (st, g_void) = send_http(
+        addr,
+        "POST",
+        "/v1/webhooks/google",
+        Some(&pubsub_jwt),
+        Some(&serde_json::json!({ "message": { "data": voided_data } }).to_string()),
+        &[],
+    );
+    assert_eq!(st, 200, "g_void={g_void}");
+    assert_eq!(g_void["revoked"], true);
+    let (_, ent2) = send_http(addr, "GET", "/v1/stats/entitlement", Some(&tok2), None, &[]);
+    assert_eq!(ent2["is_pro"], false);
+    assert_eq!(ent2["sub_status"], "revoked");
 
     handle.shutdown();
 }

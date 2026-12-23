@@ -36,6 +36,7 @@ pub trait NotificationStore: Send + Sync {
     >;
 
     /// Return `(unread_count, action_required_count)` for `user_id`.
+    #[allow(clippy::type_complexity)]
     fn badge_counts<'a>(
         &'a self,
         user_id: u64,

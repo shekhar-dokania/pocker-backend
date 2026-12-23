@@ -495,7 +495,7 @@ pub fn build_base_remote_config_json(
         "platforms": {
             "ios": {
                 "min_supported_build": 1,
-                "recommended_build": 46,
+                "recommended_build": 48,
                 "min_supported_version": "1.0",
                 "latest_version": "1.0",
                 "force_update_title": "Update Required",
@@ -505,9 +505,9 @@ pub fn build_base_remote_config_json(
             },
             "android": {
                 "min_supported_build": 1,
-                "recommended_build": 38,
+                "recommended_build": 40,
                 "min_supported_version": "1.0.37",
-                "latest_version": "1.0.37",
+                "latest_version": "1.0.39",
                 "force_update_title": "Update Required",
                 "force_update_message": "Please update Ace Kicker from Google Play to continue playing.",
                 "soft_update_message": "A newer version of Ace Kicker is available.",
