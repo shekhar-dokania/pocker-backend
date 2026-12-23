@@ -1082,6 +1082,7 @@ fn waitlist_preactions_grants_and_idempotency() {
             player_id: UserId(4),
             amount: 500,
             grant_id: GrantId(777),
+            source: poker_core::StackGrantSource::External,
             now_ms: 51_100,
         },
     )
@@ -1096,6 +1097,7 @@ fn waitlist_preactions_grants_and_idempotency() {
             player_id: UserId(4),
             amount: 500,
             grant_id: GrantId(777),
+            source: poker_core::StackGrantSource::External,
             now_ms: 51_200,
         },
     )
@@ -1263,6 +1265,7 @@ fn randomized_property_100k_hands_conservation_and_redaction() {
                             player_id: pid,
                             amount: 1_000,
                             grant_id,
+                            source: poker_core::StackGrantSource::External,
                             now_ms,
                         },
                     )

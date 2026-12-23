@@ -80,6 +80,16 @@ impl From<u64> for GrantId {
     }
 }
 
+/// Provenance tag distinguishing external cash top-ups from internal tournament grants.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum StackGrantSource {
+    /// External cash top-up or approved club buy-in reload. Rejected in `tournament_mode`.
+    #[default]
+    External,
+    /// Internal tournament rebuy / add-on issued exclusively by `TournamentManager`.
+    TournamentInternal,
+}
+
 /// Supported poker variants.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Variant {
@@ -421,6 +431,8 @@ pub enum EngineCommand {
         amount: u64,
         /// Idempotency key for this grant.
         grant_id: GrantId,
+        /// Source provenance (external grants are forbidden in `tournament_mode`).
+        source: StackGrantSource,
         /// Command timestamp in milliseconds.
         now_ms: u64,
     },

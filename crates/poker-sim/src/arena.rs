@@ -283,6 +283,7 @@ pub fn run_bench_arena(config: BenchConfig) -> Result<BenchReport, String> {
                                 player_id: UserId(bot.user_id),
                                 amount: 10_000,
                                 grant_id: poker_core::GrantId((h as u64) * 100 + s as u64 + 1),
+                                source: poker_core::StackGrantSource::External,
                                 now_ms,
                             },
                         );
@@ -515,6 +516,7 @@ pub fn run_local_chaos_suite(config: ChaosRunConfig) -> Result<ChaosRunReport, S
                             player_id: UserId(bot.user_id),
                             amount: 10_000,
                             grant_id: poker_core::GrantId(tx_id),
+                            source: poker_core::StackGrantSource::External,
                             now_ms,
                         },
                         now_ms,

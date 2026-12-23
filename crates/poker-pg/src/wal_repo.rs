@@ -1,12 +1,14 @@
 //! PostgreSQL-backed implementation of [`poker_wal::WalStore`] for durable
 //! mid-hand crash and restart recovery without requiring a separate NATS cluster.
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use poker_core::TableId;
 use poker_wal::{
-    decode_wal_frames, encode_wal_frame, scrub_entry, BoxFuture, RecoveryBundle, WalEntry,
-    WalError, WalSnapshotRecord, WalStore,
+    decode_wal_frames, encode_wal_frame, open_wal_frame, plaintext_fallback_allowed, scrub_entry,
+    seal_wal_frame, BoxFuture, RecoveryBundle, WalCipher, WalEntry, WalError, WalSnapshotRecord,
+    WalStore,
 };
 use sqlx::{PgPool, Row};
 
@@ -14,12 +16,19 @@ use sqlx::{PgPool, Row};
 #[derive(Clone)]
 pub struct PgWalStore {
     pool: PgPool,
+    cipher: Option<Arc<dyn WalCipher>>,
 }
 
 impl PgWalStore {
     /// Construct a new [`PgWalStore`] backed by `pool`.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, cipher: None }
+    }
+
+    /// Attach an optional [`WalCipher`] to seal/authenticate all `wal_entries` frames (SEC-09).
+    pub fn with_cipher_opt(mut self, cipher: Option<Arc<dyn WalCipher>>) -> Self {
+        self.cipher = cipher;
+        self
     }
 }
 
@@ -36,7 +45,11 @@ impl WalStore for PgWalStore {
             let tid = entry.table_id.0 as i64;
             let seq = entry.wal_seq as i64;
             let ts = entry.timestamp_ms as i64;
-            let frame = encode_wal_frame(&entry);
+            let raw_frame = encode_wal_frame(&entry);
+            let frame = match &self.cipher {
+                Some(c) => seal_wal_frame(entry.table_id, entry.wal_seq, &raw_frame, c.as_ref())?,
+                None => raw_frame,
+            };
 
             let row = sqlx::query(
                 "WITH last AS (
@@ -144,7 +157,7 @@ impl WalStore for PgWalStore {
 
             let after_seq = snapshot.as_ref().map_or(0i64, |s| s.wal_seq as i64);
             let entry_rows = sqlx::query(
-                "SELECT frame_bytes FROM wal_entries
+                "SELECT wal_seq, frame_bytes FROM wal_entries
                  WHERE table_id = $1 AND wal_seq > $2
                  ORDER BY wal_seq ASC",
             )
@@ -156,9 +169,22 @@ impl WalStore for PgWalStore {
 
             let mut entries = Vec::with_capacity(entry_rows.len());
             for row in entry_rows {
-                let frame: Vec<u8> = row
+                let row_seq: i64 = row
+                    .try_get("wal_seq")
+                    .map_err(|e| WalError::CorruptedPayload(format!("pg wal entry seq: {e}")))?;
+                let stored: Vec<u8> = row
                     .try_get("frame_bytes")
                     .map_err(|e| WalError::CorruptedPayload(format!("pg wal entry bytes: {e}")))?;
+                let frame = match &self.cipher {
+                    Some(c) => open_wal_frame(
+                        table_id,
+                        row_seq.max(0) as u64,
+                        &stored,
+                        c.as_ref(),
+                        plaintext_fallback_allowed(),
+                    )?,
+                    None => stored,
+                };
                 let mut decoded = decode_wal_frames(&frame, true)?;
                 entries.append(&mut decoded);
             }
@@ -208,13 +234,35 @@ impl WalStore for PgWalStore {
                 let wal_seq: i64 = row
                     .try_get("wal_seq")
                     .map_err(|e| WalError::CorruptedPayload(format!("pg wal scrub seq: {e}")))?;
-                let frame: Vec<u8> = row
+                let stored: Vec<u8> = row
                     .try_get("frame_bytes")
                     .map_err(|e| WalError::CorruptedPayload(format!("pg wal scrub bytes: {e}")))?;
+                let frame = match &self.cipher {
+                    Some(c) => match open_wal_frame(
+                        table_id,
+                        wal_seq.max(0) as u64,
+                        &stored,
+                        c.as_ref(),
+                        plaintext_fallback_allowed(),
+                    ) {
+                        Ok(f) => f,
+                        Err(_) => continue,
+                    },
+                    None => stored,
+                };
                 if let Ok(mut decoded) = decode_wal_frames(&frame, true) {
                     if let Some(entry) = decoded.first_mut() {
                         if scrub_entry(entry) {
-                            let new_frame = encode_wal_frame(entry);
+                            let plain_frame = encode_wal_frame(entry);
+                            let new_frame = match &self.cipher {
+                                Some(c) => seal_wal_frame(
+                                    table_id,
+                                    wal_seq.max(0) as u64,
+                                    &plain_frame,
+                                    c.as_ref(),
+                                )?,
+                                None => plain_frame,
+                            };
                             sqlx::query(
                                 "UPDATE wal_entries SET frame_bytes = $3
                                  WHERE table_id = $1 AND wal_seq = $2",

@@ -60,6 +60,8 @@ This guide documents the exact environment variables, OAuth client IDs, redirect
 | `POKER_FACEBOOK_JWKS_URL` | No | `https://www.facebook.com/.well-known/oauth/openid/jwks/` | Facebook Limited Login OIDC JWKS endpoint. |
 | `POKER_FACEBOOK_GRAPH_URL` | No | `https://graph.facebook.com/v20.0` | Facebook Graph API base URL. |
 
+> **Security invariant (SEC-06):** Facebook identities (both Limited Login OIDC and Graph `/me`) always persist `email_verified = false` and never auto-link onto existing Google or Apple accounts by email match. Only Google and Apple cryptographically attested non-relay verified emails are eligible for automatic cross-provider account linking.
+
 ---
 
 ## 2. Provider Console Setup & Exact Redirect URIs

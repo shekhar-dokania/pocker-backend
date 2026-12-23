@@ -12,7 +12,8 @@ use crate::state::{
 use crate::types::{
     BetAction, BombPotRule, CompletedHandRecord, EngineCommand, EngineError, EngineEvent,
     HandId, HandParticipantRecord, HandTimelineEntry, PendingBlinds, PreAction, ShowMask,
-    StraddleKind, Street, TableConfig, TablePhase, TimelineEventKind, UserId, Variant,
+    StackGrantSource, StraddleKind, Street, TableConfig, TablePhase, TimelineEventKind, UserId,
+    Variant,
     CONSECUTIVE_TIMEOUTS_FOR_SITOUT, OFFLINE_HANDS_FOR_SITOUT,
 };
 
@@ -179,10 +180,16 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             player_id,
             amount,
             grant_id,
+            source,
             now_ms: _,
         } => {
             if amount == 0 {
                 return Err(EngineError::InvalidAmount("grant amount must be > 0"));
+            }
+            if state.config.tournament_mode && source != StackGrantSource::TournamentInternal {
+                return Err(EngineError::InvalidAction(
+                    "external stack grants are forbidden in tournament mode",
+                ));
             }
             if state.applied_grants.contains(&grant_id) {
                 return Ok(events);
@@ -192,6 +199,22 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             let seat = state.seats[seat_idx as usize]
                 .as_mut()
                 .ok_or(EngineError::SeatEmpty(seat_idx))?;
+
+            let current_total = seat
+                .stack
+                .checked_add(seat.pending_topup)
+                .ok_or(EngineError::InvalidAmount("stack overflow"))?;
+            let next_total = current_total
+                .checked_add(amount)
+                .ok_or(EngineError::InvalidAmount("stack overflow"))?;
+            if !state.config.tournament_mode
+                && state.config.max_buyin > 0
+                && next_total > state.config.max_buyin
+            {
+                return Err(EngineError::InvalidAmount(
+                    "top-up exceeds table max buy-in",
+                ));
+            }
 
             let pending = state.hand.is_some() && seat.in_hand;
             if pending {
@@ -1413,8 +1436,10 @@ fn flush_between_hands(state: &mut TableState, now_ms: u64, events: &mut Vec<Eng
             }
         } else if let Some(s) = state.seats[seat_idx].as_mut() {
             if s.pending_topup > 0 {
-                s.stack += s.pending_topup;
-                s.pending_topup = 0;
+                if let Some(new_stack) = s.stack.checked_add(s.pending_topup) {
+                    s.stack = new_stack;
+                    s.pending_topup = 0;
+                }
             }
         }
     }
@@ -2612,9 +2637,10 @@ fn emit_tournament_eliminations(
         return;
     }
 
-    // TDA tie-break ordering: descending starting_stack (larger starting stack finishes higher;
+    // TDA tie-break ordering: ascending starting_stack (smallest starting stack is eliminated
+    // first -> lower elim_seq; largest starting stack finishes higher -> higher elim_seq;
     // deterministic secondary tie-break by seat index ascending).
-    busted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    busted.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
     for (seat_idx, player_id, starting_stack) in busted {
         let mut eliminated_by: Vec<UserId> = Vec::new();
@@ -3418,6 +3444,7 @@ mod rathole_tests {
                 player_id: p1,
                 amount: 500,
                 grant_id: GrantId(1),
+                source: StackGrantSource::External,
                 now_ms: 2_100,
             },
         )
@@ -3942,13 +3969,28 @@ mod tournament_tests {
             Err(EngineError::InvalidAction(_))
         ));
 
-        // Explicit ApplyStackGrant and AdjustStack remain allowed (for rebuy/add-on/director ops).
+        // External ApplyStackGrant is rejected in tournament mode (SEC-01);
+        // only TournamentInternal grants (and director AdjustStack) remain allowed.
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::ApplyStackGrant {
+                    player_id: UserId(1),
+                    amount: 500,
+                    grant_id: GrantId(900),
+                    source: StackGrantSource::External,
+                    now_ms: 1_199,
+                },
+            ),
+            Err(EngineError::InvalidAction(_))
+        ));
         apply(
             &mut state,
             EngineCommand::ApplyStackGrant {
                 player_id: UserId(1),
                 amount: 500,
                 grant_id: GrantId(901),
+                source: StackGrantSource::TournamentInternal,
                 now_ms: 1_200,
             },
         )
@@ -4262,17 +4304,18 @@ mod tournament_tests {
                 .collect();
 
             if elims.len() == 2 {
-                // Descending starting_stack order: UserId(3) (600) before UserId(2) (300).
-                assert_eq!(elims[0].0, UserId(3));
-                assert_eq!(elims[0].1, 2);
+                // Ascending starting_stack order (TDA rules, SEC-10): smallest stack eliminated
+                // first -> UserId(2) (300) before UserId(3) (600).
+                assert_eq!(elims[0].0, UserId(2));
+                assert_eq!(elims[0].1, 1);
                 assert_eq!(elims[0].2, vec![UserId(1)]);
-                assert_eq!(elims[0].3, 600);
+                assert_eq!(elims[0].3, 300);
                 assert_eq!(elims[0].4, 1);
 
-                assert_eq!(elims[1].0, UserId(2));
-                assert_eq!(elims[1].1, 1);
+                assert_eq!(elims[1].0, UserId(3));
+                assert_eq!(elims[1].1, 2);
                 assert_eq!(elims[1].2, vec![UserId(1)]);
-                assert_eq!(elims[1].3, 300);
+                assert_eq!(elims[1].3, 600);
                 assert_eq!(elims[1].4, 1);
 
                 assert!(state.seats[1].is_none());
@@ -4284,5 +4327,107 @@ mod tournament_tests {
             }
         }
         assert!(observed, "expected at least one seed where big stack busts both short stacks");
+    }
+
+    #[test]
+    fn cash_apply_stack_grant_enforces_max_buyin_atomically_and_prevents_overflow() {
+        let mut cfg = tourney_config(Variant::Nlh);
+        cfg.tournament_mode = false;
+        cfg.max_buyin = 2_000;
+        let mut state = TableState::new(TableId(77), None, cfg).expect("state");
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(1),
+                display_name: "A".into(),
+                seat: 0,
+                buyin: 1_000,
+                now_ms: 1_000,
+            },
+        )
+        .expect("seat 1");
+        apply(
+            &mut state,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(2),
+                display_name: "B".into(),
+                seat: 1,
+                buyin: 1_000,
+                now_ms: 1_010,
+            },
+        )
+        .expect("seat 2");
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [9u8; 32],
+                force_bomb_pot: false,
+                now_ms: 1_020,
+            },
+        )
+        .expect("start hand");
+
+        // Grant up to remaining room (stack after blind + pending_topup <= max_buyin).
+        let stack_now = state.seats[0].as_ref().unwrap().stack;
+        let allowed = 2_000 - stack_now;
+        apply(
+            &mut state,
+            EngineCommand::ApplyStackGrant {
+                player_id: UserId(1),
+                amount: allowed,
+                grant_id: GrantId(5001),
+                source: StackGrantSource::External,
+                now_ms: 1_030,
+            },
+        )
+        .expect("grant within max_buyin");
+
+        // Second parallel grant exceeding max_buyin is atomically rejected.
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::ApplyStackGrant {
+                    player_id: UserId(1),
+                    amount: 1,
+                    grant_id: GrantId(5002),
+                    source: StackGrantSource::External,
+                    now_ms: 1_031,
+                },
+            ),
+            Err(EngineError::InvalidAmount(_))
+        ));
+
+        // Overflow grant is rejected without panic.
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::ApplyStackGrant {
+                    player_id: UserId(1),
+                    amount: u64::MAX,
+                    grant_id: GrantId(5003),
+                    source: StackGrantSource::External,
+                    now_ms: 1_032,
+                },
+            ),
+            Err(EngineError::InvalidAmount(_))
+        ));
+
+        // Fold to flush pending_topup using checked_add.
+        let actor = state.hand.as_ref().unwrap().acting_seat.unwrap();
+        let pid = state.seats[actor as usize].as_ref().unwrap().player_id;
+        let tok = state.hand.as_ref().unwrap().turn_token;
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 1_040,
+            },
+        )
+        .expect("fold");
+        assert_eq!(state.seats[0].as_ref().unwrap().pending_topup, 0);
+        assert!(state.seats[0].as_ref().unwrap().stack <= 2_000);
+        assert!(state.is_chip_conserved());
     }
 }

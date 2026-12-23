@@ -10,7 +10,9 @@ use crate::codec::{
     decode_sealed_snapshot, decode_snapshot, encode_sealed_snapshot, encode_snapshot,
     WalSnapshotData,
 };
-use crate::crypto::{is_sealed_envelope, WalCipher};
+use crate::crypto::{
+    fill_csprng_nonce, is_sealed_envelope, plaintext_fallback_allowed, WalCipher,
+};
 use crate::store::WalStore;
 use crate::types::{
     RecoveredTable, RecoveryBundle, SnapshotPolicy, TransferId, WalEntry, WalError, WalPayload,
@@ -23,7 +25,7 @@ use crate::types::{
 /// and shifts all active turn, disconnect-grace, RIT-offer, and waitlist-claim deadlines
 /// forward by `downtime_ms = now_ms.saturating_sub(last_wal_timestamp_ms)`.
 pub fn rehydrate(bundle: &RecoveryBundle, now_ms: u64) -> Result<RecoveredTable, WalError> {
-    rehydrate_inner(bundle, now_ms, None).map(|(recovered, _, _)| recovered)
+    rehydrate_inner(bundle, now_ms, None, false).map(|(recovered, _, _)| recovered)
 }
 
 /// Reconstructs an exact [`TableState`] from a [`RecoveryBundle`] whose snapshot was
@@ -33,13 +35,26 @@ pub fn rehydrate_encrypted(
     now_ms: u64,
     cipher: &dyn WalCipher,
 ) -> Result<RecoveredTable, WalError> {
-    rehydrate_inner(bundle, now_ms, Some(cipher)).map(|(recovered, _, _)| recovered)
+    rehydrate_encrypted_with_fallback(bundle, now_ms, cipher, plaintext_fallback_allowed())
+}
+
+/// Reconstructs an exact [`TableState`] from a [`RecoveryBundle`] with explicit plaintext
+/// fallback policy when `cipher` is enabled.
+pub fn rehydrate_encrypted_with_fallback(
+    bundle: &RecoveryBundle,
+    now_ms: u64,
+    cipher: &dyn WalCipher,
+    allow_plaintext_fallback: bool,
+) -> Result<RecoveredTable, WalError> {
+    rehydrate_inner(bundle, now_ms, Some(cipher), allow_plaintext_fallback)
+        .map(|(recovered, _, _)| recovered)
 }
 
 fn rehydrate_inner(
     bundle: &RecoveryBundle,
     now_ms: u64,
     cipher: Option<&dyn WalCipher>,
+    allow_plaintext_fallback: bool,
 ) -> Result<(RecoveredTable, TableState, Vec<EngineCommand>), WalError> {
     let mut state_opt: Option<TableState> = None;
     let mut pre_hand_state: Option<TableState> = None;
@@ -56,25 +71,22 @@ fn rehydrate_inner(
             Some(c) => {
                 if is_sealed_envelope(&snap.data) {
                     decode_sealed_snapshot(snap.table_id, snap.wal_seq, &snap.data, c)?
-                } else {
-                    match decode_snapshot(&snap.data) {
-                        Ok(data) => {
-                            static WARNED_PLAINTEXT_FALLBACK: std::sync::atomic::AtomicBool =
-                                std::sync::atomic::AtomicBool::new(false);
-                            if !WARNED_PLAINTEXT_FALLBACK
-                                .swap(true, std::sync::atomic::Ordering::Relaxed)
-                            {
-                                eprintln!(
-                                    "[poker-wal] WARN: recovering legacy plaintext snapshot (table_id={}, wal_seq={}) with WAL cipher enabled; subsequent snapshots will be sealed",
-                                    snap.table_id.0, snap.wal_seq
-                                );
-                            }
-                            data
-                        }
-                        Err(_) => {
-                            decode_sealed_snapshot(snap.table_id, snap.wal_seq, &snap.data, c)?
-                        }
+                } else if allow_plaintext_fallback {
+                    let data = decode_snapshot(&snap.data)?;
+                    static WARNED_PLAINTEXT_FALLBACK: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED_PLAINTEXT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!(
+                            "[poker-wal] WARN: recovering legacy plaintext snapshot (table_id={}, wal_seq={}) with POKER_WAL_ALLOW_PLAINTEXT_FALLBACK=true; subsequent snapshots will be sealed",
+                            snap.table_id.0, snap.wal_seq
+                        );
                     }
+                    data
+                } else {
+                    return Err(WalError::Encryption(format!(
+                        "plaintext snapshot rejected because WAL cipher is enabled (table_id={}, wal_seq={}; set POKER_WAL_ALLOW_PLAINTEXT_FALLBACK=true only for one-time migration)",
+                        snap.table_id.0, snap.wal_seq
+                    )));
                 }
             }
             None => decode_snapshot(&snap.data)?,
@@ -253,7 +265,7 @@ impl<S: WalStore> WalTableSession<S> {
         let snap_seq = bundle.snapshot.as_ref().map_or(0, |s| s.wal_seq);
         let snap_ts = bundle.snapshot.as_ref().map_or(0, |s| s.timestamp_ms);
         let (recovered, pre_hand_state, current_hand_commands) =
-            rehydrate_inner(&bundle, now_ms, cipher)?;
+            rehydrate_inner(&bundle, now_ms, cipher, plaintext_fallback_allowed())?;
         let downtime_ms = recovered.downtime_ms;
 
         let session = Self {
@@ -311,6 +323,11 @@ impl<S: WalStore> WalTableSession<S> {
         &self,
     ) -> &std::collections::BTreeMap<poker_core::HandId, poker_core::HandSeedProof> {
         &self.seed_proofs
+    }
+
+    /// Returns the `wal_seq` of the most recent durable snapshot saved in this session.
+    pub const fn last_snapshot_seq(&self) -> u64 {
+        self.last_snapshot_seq
     }
 
     /// Stores the server-computed SHA-256 runout commitment hash on the active hand state.
@@ -497,9 +514,7 @@ impl<S: WalStore> WalTableSession<S> {
         };
         let bytes = match cipher {
             Some(c) => {
-                let mut nonce = [0u8; 12];
-                nonce[..8].copy_from_slice(&self.wal_seq.to_le_bytes());
-                nonce[8..].copy_from_slice(&(self.state.table_id.0 as u32).to_le_bytes());
+                let nonce = fill_csprng_nonce()?;
                 encode_sealed_snapshot(&data, c, nonce)?
             }
             None => encode_snapshot(&data)?,

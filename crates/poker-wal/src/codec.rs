@@ -973,13 +973,23 @@ fn write_engine_command(buf: &mut Vec<u8>, cmd: &EngineCommand) {
             player_id,
             amount,
             grant_id,
+            source,
             now_ms,
         } => {
-            write_u8(buf, 7);
-            write_u64(buf, player_id.0);
-            write_u64(buf, *amount);
-            write_u64(buf, grant_id.0);
-            write_u64(buf, *now_ms);
+            if *source == poker_core::StackGrantSource::External {
+                write_u8(buf, 7);
+                write_u64(buf, player_id.0);
+                write_u64(buf, *amount);
+                write_u64(buf, grant_id.0);
+                write_u64(buf, *now_ms);
+            } else {
+                write_u8(buf, 25);
+                write_u64(buf, player_id.0);
+                write_u64(buf, *amount);
+                write_u64(buf, grant_id.0);
+                write_u8(buf, 1);
+                write_u64(buf, *now_ms);
+            }
         }
         EngineCommand::AdjustStack {
             seat,
@@ -1172,6 +1182,7 @@ fn read_engine_command(cur: &mut Cursor<'_>, version: u8) -> Result<EngineComman
             player_id: UserId(cur.read_u64()?),
             amount: cur.read_u64()?,
             grant_id: GrantId(cur.read_u64()?),
+            source: poker_core::StackGrantSource::External,
             now_ms: cur.read_u64()?,
         }),
         8 => Ok(EngineCommand::AdjustStack {
@@ -1254,6 +1265,28 @@ fn read_engine_command(cur: &mut Cursor<'_>, version: u8) -> Result<EngineComman
             paused: cur.read_bool()?,
             now_ms: cur.read_u64()?,
         }),
+        25 => {
+            let player_id = UserId(cur.read_u64()?);
+            let amount = cur.read_u64()?;
+            let grant_id = GrantId(cur.read_u64()?);
+            let source = match cur.read_u8()? {
+                0 => poker_core::StackGrantSource::External,
+                1 => poker_core::StackGrantSource::TournamentInternal,
+                other => {
+                    return Err(WalError::CorruptedPayload(format!(
+                        "invalid StackGrantSource tag {other}"
+                    )));
+                }
+            };
+            let now_ms = cur.read_u64()?;
+            Ok(EngineCommand::ApplyStackGrant {
+                player_id,
+                amount,
+                grant_id,
+                source,
+                now_ms,
+            })
+        }
         other => Err(WalError::CorruptedPayload(format!(
             "invalid EngineCommand tag {other}"
         ))),

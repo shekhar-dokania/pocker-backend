@@ -116,8 +116,16 @@ impl PgHistoryRepo {
         record: &CompletedHandRecord,
     ) -> Result<i64, HistoryError> {
         let dto = CompletedHandDto::from(record);
-        let record_val = serde_json::to_value(&dto)
+        let mut record_val = serde_json::to_value(&dto)
             .map_err(|e| map_history_storage_err("serialize CompletedHandDto", e))?;
+        // SEC-09: Never persist raw secret RNG seeds in hand_records.record_json.
+        if let Some(proof) = record_val
+            .get_mut("seed_proof")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            proof.insert("server_seed".to_owned(), serde_json::Value::String(String::new()));
+            proof.insert("final_seed".to_owned(), serde_json::Value::String(String::new()));
+        }
         let projected = project_hand(record, None);
         let total_pot = projected.total_pot as i64;
         let showdown = record

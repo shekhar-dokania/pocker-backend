@@ -1,10 +1,19 @@
 //! CSV and pure-Rust PNG summary card exporters for `poker-ledger`.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
+
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 
 use crate::compliance::assert_zero_fiat_copy;
 use crate::error::LedgerError;
 use crate::types::{Chips, ClubPeriodLedger, PeriodStatus, SessionChipRecord, SignedChips};
+
+/// Maximum number of member rows rendered into a club period PNG export (SEC-11).
+pub const MAX_PNG_MEMBER_ROWS: usize = 200;
+/// Hard ceiling on PNG image height in pixels (SEC-11).
+pub const MAX_PNG_HEIGHT: u32 = 4_600;
 
 /// Exported PNG summary card containing both the valid PNG binary and its canonical text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,7 +177,7 @@ pub fn export_club_period_png(ledger: &ClubPeriodLedger) -> Result<SummaryCardEx
     if ledger.member_summaries.is_empty() {
         lines.push(("No closed sessions in period".to_owned(), LineTone::Muted));
     } else {
-        for summary in &ledger.member_summaries {
+        for summary in ledger.member_summaries.iter().take(MAX_PNG_MEMBER_ROWS) {
             let tone = if summary.net_delta > 0 {
                 LineTone::Positive
             } else if summary.net_delta < 0 {
@@ -185,6 +194,13 @@ pub fn export_club_period_png(ledger: &ClubPeriodLedger) -> Result<SummaryCardEx
                     format_signed_chips_pretty(summary.net_delta),
                 ),
                 tone,
+            ));
+        }
+        if ledger.member_summaries.len() > MAX_PNG_MEMBER_ROWS {
+            let remaining = ledger.member_summaries.len() - MAX_PNG_MEMBER_ROWS;
+            lines.push((
+                format!("... and {remaining} more members (use CSV export for full ledger)"),
+                LineTone::Muted,
             ));
         }
     }
@@ -323,7 +339,9 @@ fn render_summary_card_png(
         .unwrap_or(20)
         .max(28);
     let width = (pad_x * 2 + max_chars * char_advance).max(520);
-    let height = (pad_y * 2 + (lines.len() as u32) * line_height).max(160);
+    let height = (pad_y * 2 + (lines.len() as u32) * line_height)
+        .max(160)
+        .min(MAX_PNG_HEIGHT);
 
     let mut pixels = vec![0u8; (width * height * 3) as usize];
     fill_background(&mut pixels, width, height);
@@ -341,7 +359,7 @@ fn render_summary_card_png(
         raw_scanlines.extend_from_slice(&pixels[start..start + row_bytes]);
     }
 
-    let zlib_payload = zlib_store(&raw_scanlines);
+    let zlib_payload = zlib_compress(&raw_scanlines)?;
 
     let mut png = Vec::with_capacity(zlib_payload.len() + 512);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
@@ -504,48 +522,63 @@ fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     !crc
 }
 
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    const MAX_BLOCK: usize = 65_535;
-    let block_count = if data.is_empty() {
-        1
-    } else {
-        data.len().div_ceil(MAX_BLOCK)
-    };
-    let mut out = Vec::with_capacity(2 + data.len() + block_count * 5 + 4);
-    out.push(0x78); // CM=8 (DEFLATE), CINFO=7 (32K window)
-    out.push(0x01); // FCHECK=1 -> (0x7801 % 31 == 0)
-
-    if data.is_empty() {
-        out.push(0x01); // BFINAL=1, BTYPE=00
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(!0u16).to_le_bytes());
-    } else {
-        let mut offset = 0;
-        while offset < data.len() {
-            let remaining = data.len() - offset;
-            let block_len = remaining.min(MAX_BLOCK);
-            let is_final = offset + block_len == data.len();
-            out.push(u8::from(is_final));
-            let len_u16 = block_len as u16;
-            out.extend_from_slice(&len_u16.to_le_bytes());
-            out.extend_from_slice(&(!len_u16).to_le_bytes());
-            out.extend_from_slice(&data[offset..offset + block_len]);
-            offset += block_len;
-        }
-    }
-
-    let adler = adler32(data);
-    out.extend_from_slice(&adler.to_be_bytes());
-    out
+fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, LedgerError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(data)
+        .map_err(|e| LedgerError::Storage(format!("png zlib write failed: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| LedgerError::Storage(format!("png zlib finish failed: {e}")))
 }
 
-fn adler32(data: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65_521;
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in data {
-        s1 = (s1 + u32::from(b)) % MOD_ADLER;
-        s2 = (s2 + s1) % MOD_ADLER;
+#[cfg(test)]
+mod sec11_tests {
+    use super::*;
+    use crate::types::{ClubId, LedgerPeriod, MemberPeriodSummary, PeriodId, UserId};
+
+    #[test]
+    fn club_period_png_caps_rows_and_compresses_zlib() {
+        let summaries = (1..=350u64)
+            .map(|uid| MemberPeriodSummary {
+                club_id: ClubId(1),
+                period_id: PeriodId::new(1),
+                user_id: UserId(uid),
+                sessions_attended: 1,
+                hands_played: 10,
+                total_chips_in: 1_000,
+                total_chips_out: 1_100,
+                manual_adjustment_delta: 0,
+                session_net_delta: 100,
+                net_delta: 100,
+            })
+            .collect();
+        let ledger = ClubPeriodLedger {
+            period: LedgerPeriod {
+                club_id: ClubId(1),
+                period_id: PeriodId::new(1),
+                status: PeriodStatus::Active,
+                opened_at: 1,
+                closed_at: None,
+                retain_until: None,
+            },
+            member_summaries: summaries,
+            sessions: Vec::new(),
+            manual_adjustments: Vec::new(),
+            stack_adjustments: Vec::new(),
+        };
+
+        let card = export_club_period_png(&ledger).expect("png export");
+        assert!(card.height <= MAX_PNG_HEIGHT);
+        assert!(card.card_text.contains("... and 150 more members"));
+        assert!(!card.card_text.contains("User 201 |"));
+
+        let raw_bytes = (card.width as usize) * (card.height as usize) * 3;
+        assert!(
+            card.png_bytes.len() < raw_bytes / 10,
+            "expected compressed PNG ({} B) to be << raw RGB ({} B)",
+            card.png_bytes.len(),
+            raw_bytes
+        );
     }
-    (s2 << 16) | s1
 }

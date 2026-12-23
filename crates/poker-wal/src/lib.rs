@@ -19,10 +19,14 @@ pub use codec::{
     decompress_bytes, encode_sealed_snapshot, encode_snapshot, encode_wal_frame, WalSnapshotData,
 };
 pub use crypto::{
-    is_sealed_envelope, is_sensitive_entry, scrub_entry, ChaCha20HmacCipher,
+    fill_csprng_nonce, is_sealed_envelope, is_sensitive_entry, open_wal_frame,
+    plaintext_fallback_allowed, scrub_entry, seal_wal_frame, wal_entry_aad, ChaCha20HmacCipher,
     InMemoryKmsKeyProvider, KeyId, KmsKeyProvider, WalCipher,
 };
-pub use recovery::{assert_recovered_conservation, rehydrate, rehydrate_encrypted, WalTableSession};
+pub use recovery::{
+    assert_recovered_conservation, rehydrate, rehydrate_encrypted,
+    rehydrate_encrypted_with_fallback, WalTableSession,
+};
 pub use store::{FaultInjectingWalStore, InMemoryWalStore, WalFault, WalStore};
 pub use types::{
     BoxFuture, RecoveredTable, RecoveryBundle, SnapshotPolicy, TransferId, WalEntry, WalError,
@@ -465,6 +469,7 @@ mod tests {
                 player_id: UserId(1),
                 amount: 1_000,
                 grant_id: GrantId(700),
+                source: poker_core::StackGrantSource::External,
                 now_ms: 1_600,
             },
             1_600,
@@ -1667,19 +1672,23 @@ mod tests {
         ));
 
         let pre_plain_state = session.state().clone();
-        let (rec_from_plain, dt_plain) = block_on(WalTableSession::recover(
+        // SEC-09: With cipher enabled and fallback disabled (default), plaintext snapshots fail closed.
+        let rejected = block_on(WalTableSession::recover(
             store.clone(),
             TableId(42),
             3_000,
             policy,
             Some(&cipher),
-        ))
-        .unwrap();
-        assert_eq!(dt_plain, 1_000);
+        ));
+        assert!(matches!(rejected, Err(WalError::Encryption(_))));
+
+        // Only explicit opt-in allows one-time legacy plaintext snapshot recovery.
+        let rec_from_plain =
+            rehydrate_encrypted_with_fallback(&plaintext_bundle, 3_000, &cipher, true).unwrap();
         let mut expected_plain = pre_plain_state;
         expected_plain.shift_deadlines(1_000);
-        assert_eq!(rec_from_plain.state(), &expected_plain);
-        assert_recovered_conservation(rec_from_plain.state()).unwrap();
+        assert_eq!(&rec_from_plain.state, &expected_plain);
+        assert_recovered_conservation(&rec_from_plain.state).unwrap();
 
         // 2. Advance WAL and save sealed snapshot (cipher: Some(&cipher)) -> recover with same key.
         block_on(session.apply_command_with_cipher(
@@ -1719,5 +1728,50 @@ mod tests {
             Some(&wrong_cipher),
         ));
         assert!(matches!(wrong_res, Err(WalError::Encryption(_))));
+    }
+
+    #[test]
+    fn wal_entry_seal_open_aad_and_csprng_nonces() {
+        let cipher = ChaCha20HmacCipher::new(InMemoryKmsKeyProvider::new(KeyId(1), [0x5A; 32]));
+        let n1 = fill_csprng_nonce().unwrap();
+        let n2 = fill_csprng_nonce().unwrap();
+        assert_ne!(n1, n2, "CSPRNG nonces must be unique");
+
+        let frame = b"secret-start-hand-seed-payload";
+        let sealed = seal_wal_frame(TableId(7), 3, frame, &cipher).unwrap();
+        assert!(is_sealed_envelope(&sealed));
+        assert_ne!(&sealed[..], frame);
+
+        // Correct AAD succeeds
+        let opened = open_wal_frame(TableId(7), 3, &sealed, &cipher, false).unwrap();
+        assert_eq!(opened.as_slice(), frame);
+
+        // Wrong table_id or wal_seq fails authentication
+        assert!(open_wal_frame(TableId(8), 3, &sealed, &cipher, false).is_err());
+        assert!(open_wal_frame(TableId(7), 4, &sealed, &cipher, false).is_err());
+
+        // Plaintext entry fails closed when fallback disabled, succeeds only on explicit opt-in
+        assert!(open_wal_frame(TableId(7), 3, frame, &cipher, false).is_err());
+        assert_eq!(
+            open_wal_frame(TableId(7), 3, frame, &cipher, true).unwrap().as_slice(),
+            frame
+        );
+
+        // TournamentInternal grant round-trips via codec tag 25
+        let internal_entry = WalEntry {
+            table_id: TableId(7),
+            wal_seq: 4,
+            timestamp_ms: 1_234,
+            payload: WalPayload::CommandWithSeed(EngineCommand::ApplyStackGrant {
+                player_id: UserId(1),
+                amount: 500,
+                grant_id: GrantId(999),
+                source: poker_core::StackGrantSource::TournamentInternal,
+                now_ms: 1_234,
+            }),
+        };
+        let enc = encode_wal_frame(&internal_entry);
+        let dec = decode_wal_frames(&enc, false).unwrap();
+        assert_eq!(dec, vec![internal_entry]);
     }
 }

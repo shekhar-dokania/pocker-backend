@@ -1265,6 +1265,21 @@ impl PgStatsRepo {
             return Ok((current, false));
         }
 
+        // SEC-08: Block 7-day Stats Pro trial grants for recreated tombstoned identities.
+        let tombstoned: bool =
+            sqlx::query_scalar("SELECT identity_tombstoned FROM users WHERE user_id = $1")
+                .bind(user_id as i64)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| format!("activate_trial tombstone check: {e}"))?
+                .unwrap_or(false);
+        if tombstoned {
+            tx.commit()
+                .await
+                .map_err(|e| format!("activate_trial commit tombstoned: {e}"))?;
+            return Ok((current, false));
+        }
+
         let trial_end = current
             .pass_expires_at_secs
             .unwrap_or(0)

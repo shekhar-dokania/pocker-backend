@@ -27,7 +27,9 @@ use poker_server::{
     ReadinessProbe, RegionDirectory, ServerConfig, ServerServices, TableNotificationEvent,
     TableNotificationHook,
 };
-use poker_wal::{ChaCha20HmacCipher, InMemoryWalStore, KeyId, WalCipher, WalStore};
+use poker_wal::{
+    ChaCha20HmacCipher, InMemoryWalStore, KeyId, KmsKeyProvider, WalCipher, WalStore,
+};
 
 fn main() {
     let _sentry_guard = init_sentry();
@@ -236,16 +238,33 @@ async fn build_production_services(
     let directory = Arc::new(RegionDirectory::default());
     directory.register_node(&config.node_id, &config.region, now_ms());
 
-    let wal_cipher: Option<Arc<dyn WalCipher>> = if let Some(hex) = &config.wal_master_key_hex {
+    let wal_cipher: Option<Arc<dyn WalCipher>> = if let Some(ring) = &config.wal_keyring_hex {
+        let kms = EnvMasterKeyProvider::from_keyring_str(ring)
+            .map_err(|e| format!("WAL keyring: {e}"))?;
+        let (active_id, _) = kms
+            .active_key()
+            .map_err(|e| format!("WAL keyring active key: {e}"))?;
+        tracing::info!(
+            active_key_id = active_id.0,
+            "WAL encryption enabled from keyring (ChaCha20-HMAC-SHA256)"
+        );
+        Some(Arc::new(ChaCha20HmacCipher::new(kms)) as Arc<dyn WalCipher>)
+    } else if let Some(hex) = &config.wal_master_key_hex {
         let kms = EnvMasterKeyProvider::from_hex(KeyId(config.wal_key_id), hex)
             .map_err(|e| format!("WAL master key: {e}"))?;
         tracing::info!(
             key_id = config.wal_key_id,
-            "WAL snapshot encryption enabled (ChaCha20-HMAC-SHA256)"
+            "WAL encryption enabled (ChaCha20-HMAC-SHA256)"
         );
         Some(Arc::new(ChaCha20HmacCipher::new(kms)) as Arc<dyn WalCipher>)
     } else {
-        tracing::warn!("WAL snapshot encryption disabled (POKER_WAL_MASTER_KEY_HEX not set)");
+        if !config.allow_dev_login {
+            tracing::error!(
+                "WAL encryption disabled in non-dev mode (set POKER_WAL_KEYRING_HEX or POKER_WAL_MASTER_KEY_HEX)"
+            );
+        } else {
+            tracing::warn!("WAL encryption disabled (POKER_WAL_MASTER_KEY_HEX not set)");
+        }
         None
     };
 
@@ -253,7 +272,8 @@ async fn build_production_services(
         Some(nats_url) => {
             let nats_wal = NatsWalStore::connect(nats_url, NatsWalConfig::default())
                 .await
-                .map_err(|e| format!("NATS JetStream WAL connect failed: {e:?}"))?;
+                .map_err(|e| format!("NATS JetStream WAL connect failed: {e:?}"))?
+                .with_cipher_opt(wal_cipher.clone());
             Some(Arc::new(nats_wal))
         }
         None => None,
@@ -285,12 +305,20 @@ async fn build_production_services(
             Some(w) => w,
             None => {
                 tracing::info!("using PostgreSQL-backed durable WAL store");
-                Arc::new(PgWalStore::new(pool.clone()))
+                Arc::new(PgWalStore::new(pool.clone()).with_cipher_opt(wal_cipher.clone()))
             }
         };
 
         let jwt_cfg = config.jwt_config();
-        let pg_auth = Arc::new(PgAuthRepo::new(pool.clone(), jwt_cfg));
+        let pg_auth = {
+            let repo = PgAuthRepo::new(pool.clone(), jwt_cfg);
+            let repo = if let Some(secret) = &config.tombstone_hmac_key {
+                repo.with_tombstone_hmac_key(PgAuthRepo::derive_tombstone_key(secret))
+            } else {
+                repo
+            };
+            Arc::new(repo)
+        };
         let pg_club = Arc::new(PgClubRepo::new(pool.clone(), pg_auth.clone()));
         let pg_tables = Arc::new(PgTableRepo::new(pool.clone()));
         let pg_ledger = Arc::new(PgLedgerRepo::new(pool.clone()));

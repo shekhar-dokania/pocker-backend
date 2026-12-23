@@ -455,7 +455,7 @@ sequenceDiagram
 ### Encrypted Binary WAL & Snapshot Format (`poker-wal`)
 - **Frames (`PWF1`/`PWF2`):** Each `WalEntry` (`TableCreated`, `CommandWithSeed`, `BillingTick`, `LedgerGrant`, `Scrubbed`, `SeedCeremonyInputs`) is binary-serialized, compressed, and protected with CRC32 ([codec.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-wal/src/codec.rs)).
 - **Snapshots (`PWS1`/`PWS2`/`PWS3`):** `WalSnapshotData` captures the pre-hand `base_state` (with `hand = None`), the current/last hand's command log (`hand_commands`) so the opaque `Deck` shuffle reconstructs deterministically via `apply`, idempotent checkpoint sets, and `seed_proofs` for active/recent hands. Snapshots trigger every `10` hands or `5` minutes.
-- **At-Rest Envelope Encryption (`PWE1`):** `ChaCha20HmacCipher` ([crypto.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-wal/src/crypto.rs)) seals frames and snapshots using 12-byte nonces, key-ID headers (`KmsKeyProvider` backed by `POKER_WAL_MASTER_KEY_HEX` via `EnvMasterKeyProvider` supporting key rotation), and HMAC-SHA256 Encrypt-then-MAC verification bound to table/sequence AAD.
+- **At-Rest Envelope Encryption (`PWE1`):** `ChaCha20HmacCipher` ([crypto.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-wal/src/crypto.rs)) seals both snapshots and `wal_entries.frame_bytes` (in `PgWalStore` and `NatsWalStore`) using fresh 96-bit OS `/dev/urandom` nonces, key-ID headers (`KmsKeyProvider` backed by `POKER_WAL_KEYRING_HEX` rotation or `POKER_WAL_MASTER_KEY_HEX` via `EnvMasterKeyProvider`, zeroized on drop), and HMAC-SHA256 Encrypt-then-MAC verification bound to `(table_id, wal_seq)` AAD. Recovery fails closed on plaintext snapshots/entries when a cipher is enabled unless `POKER_WAL_ALLOW_PLAINTEXT_FALLBACK=true` is explicitly set for one-time migration. `TableActor` calls `scrub_superseded_entries` after snapshot saves, and `PgHistoryRepo` strips raw `server_seed`/`final_seed` from persisted `hand_records.record_json`.
 
 ### Dual Durable Backends & Compaction
 1. **NATS JetStream (`NatsWalStore`, Primary when `NATS_URL` set):**
@@ -529,7 +529,7 @@ Built on Axum in [http_api.rs](file:///Users/shekhar/workspace/poker-backend/cra
 1. **`TraceLayer`:** Request/response structured logging spans.
 2. **`CompressionLayer::new()`:** Dynamic gzip encoding (`Accept-Encoding: gzip`) on eligible HTTP responses while bypassing WebSocket `101` upgrades and already-compressed binaries.
 3. **`CorsLayer`:** Configured via `POKER_CORS_ORIGINS` supporting `Authorization`, `Content-Type`, and `X-Admin-Secret`.
-4. **`rate_limit_middleware`:** Extracts real client IP (respecting `Fly-Client-IP` / `X-Forwarded-For` in `TlsMode::Proxy`), skips `/healthz`, `/health`, `/readyz`, `/metrics`, and enforces `IpRateLimiter` (`POKER_RATE_LIMIT_RPM`, `600` RPM in `fly.toml`).
+4. **`rate_limit_middleware` & Concurrency Guards:** Extracts real client IP (respecting `Fly-Client-IP` / `X-Forwarded-For` in `TlsMode::Proxy`), skips `/healthz`, `/health`, `/readyz`, `/metrics`, and enforces `IpRateLimiter` (`POKER_RATE_LIMIT_RPM`). `/ws` enforces `1000` global / `10` per-IP concurrent connection caps (`429 ws_connection_limit_exceeded` pre-upgrade); PNG ledger exports are zlib-compressed, row-capped (`200`), and guarded by `Semaphore(2)`.
 5. **Handler-Level Auth, Gate & Replay:** `authenticate_bearer` (HS256 JWT + `revoked_sessions` check), `require_gameplay_eligible` (18+ age verification + non-suspended), and `maybe_fly_replay` (cross-node instance replay protection via `fly-replay-src` guard).
 
 ### Complete HTTP Route Inventory
@@ -579,7 +579,7 @@ flowchart LR
 
 ### Multi-Provider Authentication & Account Linking
 - **Social OIDC (`JwksOidcVerifier`):** Validates Google (RS256 JWKS, multiple web/iOS/Android client IDs), Apple (RS256 JWKS + `is_private_relay` handling + server-to-server `/v1/auth/apple/revocation`), and Facebook OAuth tokens ([providers.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-infra/src/providers.rs)).
-- **Verified-Email Account Linking:** Migration `0014` (`idx_auth_bindings_verified_email`) links non-private-relay verified emails across providers (`google`, `apple`, `facebook`) onto the same `users.user_id` ([auth_repo.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-pg/src/auth_repo.rs)).
+- **Verified-Email Account Linking & Tombstones:** Migration `0014` (`idx_auth_bindings_verified_email`) links non-private-relay verified emails strictly across `google` and `apple` onto the same `users.user_id` ([auth_repo.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-pg/src/auth_repo.rs)); Facebook always forces `email_verified = false` and never auto-links. On `DELETE /v1/users/me`, keyed HMAC-SHA256 identity digests are stored in `deleted_identity_tombstones` (migration `0032`) so recreated identities have `users.identity_tombstoned = TRUE` and cannot re-claim starter credits, promos, or free Stats Pro trials.
 - **Phone OTP & Dev Login:** Optional India DLT-compliant SMS OTP (`+91`) with per-IP/phone OTP throttling and local/beta `POST /v1/auth/dev` gated by `POKER_ALLOW_DEV_LOGIN`.
 
 ### Session Security & Compliance

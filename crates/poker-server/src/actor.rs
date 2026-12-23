@@ -18,8 +18,8 @@ use poker_clubs::{ClubPort, FloorPermission};
 use poker_core::{
     project_view, BetAction, ClubId, EngineCommand, EngineEvent, GrantId, HandId, HandSeedProof,
     PlayerView, PreAction, ProjectedHoleCards, SeedContribution, ShowMask as CoreShowMask,
-    Street as CoreStreet, TableConfig, TableId, TablePhase, TableState, TimelineEventKind, UserId,
-    Variant,
+    StackGrantSource, Street as CoreStreet, TableConfig, TableId, TablePhase, TableState,
+    TimelineEventKind, UserId, Variant,
 };
 use poker_eval::{compute_all_in_equity_bps, hex_encode, Card, EquityVariant};
 use poker_history::HistorySink;
@@ -1035,6 +1035,7 @@ impl TableActorHandle {
                 player_id,
                 amount,
                 grant_id,
+                source: StackGrantSource::TournamentInternal,
                 now_ms,
             },
             now_ms,
@@ -1253,6 +1254,7 @@ fn spawn_actor_loop(
                                 .wal
                                 .save_snapshot(cur_ms, actor.ports.wal_cipher.as_deref())
                                 .await;
+                            let _ = actor.wal.scrub_superseded_entries().await;
                             let notice = ServerEnvelope::new(
                                 actor.server_seq,
                                 cur_ms,
@@ -3128,7 +3130,11 @@ impl TableActor {
                                 EngineCommand::ApplyStackGrant {
                                     player_id: req.user_id,
                                     amount: req.amount,
-                                    grant_id: GrantId(0xA000_0000_0000_0000 | req.request_id),
+                                    grant_id: GrantId(
+                                        0xA000_0000_0000_0000
+                                            | (req.request_id & 0x0FFF_FFFF_FFFF_FFFF),
+                                    ),
+                                    source: StackGrantSource::External,
                                     now_ms,
                                 },
                                 now_ms,
@@ -4074,10 +4080,33 @@ impl TableActor {
                 }
             }
             FloorControlKind::BombPot(bp) => {
+                if self.metadata.tournament_id.is_some() || self.wal.state().config.tournament_mode
+                {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        "Bomb pots are disabled on tournament tables.",
+                        t_ms,
+                    );
+                    return;
+                }
+                let cfg = &self.wal.state().config;
+                let max_ante = cfg
+                    .max_buyin
+                    .max(cfg.big_blind.saturating_mul(100))
+                    .min(10_000_000_000);
+                if bp.ante > max_ante {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        format!("Bomb pot ante exceeds maximum allowed ({max_ante})."),
+                        t_ms,
+                    );
+                    return;
+                }
+                let ante_opt = if bp.ante == 0 { None } else { Some(bp.ante) };
                 let _ = self
                     .apply_and_broadcast(
                         EngineCommand::QueueBombPot {
-                            ante: Some(bp.ante),
+                            ante: ante_opt,
                             double_board: Some(bp.double_board),
                             now_ms: t_ms,
                         },
@@ -4086,10 +4115,35 @@ impl TableActor {
                     .await;
             }
             FloorControlKind::AdjustStack(adj) => {
+                if self.metadata.tournament_id.is_some() || self.wal.state().config.tournament_mode
+                {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        "Stack adjustments are disabled on tournament tables.",
+                        t_ms,
+                    );
+                    return;
+                }
+                let Ok(seat_idx) = u8::try_from(adj.seat) else {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        "Cannot adjust stack: invalid seat.",
+                        t_ms,
+                    );
+                    return;
+                };
+                if usize::from(seat_idx) >= usize::from(self.wal.state().config.max_seats) {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        "Cannot adjust stack: seat out of range.",
+                        t_ms,
+                    );
+                    return;
+                }
                 let _ = self
                     .apply_and_broadcast(
                         EngineCommand::AdjustStack {
-                            seat: adj.seat as u8,
+                            seat: seat_idx,
                             delta: adj.delta,
                             reason: adj.reason,
                             now_ms: t_ms,
@@ -4209,37 +4263,123 @@ impl TableActor {
                 }
             }
             FloorControlKind::ApproveBuyIn(ab) => {
-                if let Ok(req_id) = ab.request_id.parse::<u64>() {
-                    if self
-                        .pending_chip_requests
-                        .iter()
-                        .any(|r| r.request_id == req_id)
+                // SEC-02: Block buy-in approvals on tournament tables.
+                if self.metadata.tournament_id.is_some() || self.wal.state().config.tournament_mode
+                {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        "Buy-in approvals are disabled on tournament tables.",
+                        t_ms,
+                    );
+                    return;
+                }
+                let Ok(req_id) = ab.request_id.trim().parse::<u64>() else {
+                    self.send_moderation_notice_to_conn(
+                        conn_id,
+                        "Invalid buy-in request ID.",
+                        t_ms,
+                    );
+                    return;
+                };
+                if self
+                    .pending_chip_requests
+                    .iter()
+                    .any(|r| r.request_id == req_id)
+                {
+                    if let Err(err) = self
+                        .decide_chip_request(req_id, actor, ab.approved, t_ms)
+                        .await
                     {
-                        let _ = self
-                            .decide_chip_request(req_id, actor, ab.approved, t_ms)
-                            .await;
-                    } else {
-                        let _ = self
-                            .ports
-                            .ledger
-                            .decide_chip_request(
-                                TransferId(req_id),
-                                poker_ledger::UserId(actor.0),
-                                ab.approved,
+                        self.send_moderation_notice_to_conn(
+                            conn_id,
+                            format!("Cannot decide buy-in request: {err}"),
+                            t_ms,
+                        );
+                    }
+                } else {
+                    // SEC-02: Require authentic PendingApproval record in ledger; derive player_id
+                    // and amount strictly from the stored record (never from client WS fields).
+                    let pending_rec = match self
+                        .ports
+                        .ledger
+                        .lookup_pending_chip_request(TransferId(req_id))
+                        .await
+                    {
+                        Ok(Some(r)) => r,
+                        Ok(None) => {
+                            self.send_moderation_notice_to_conn(
+                                conn_id,
+                                "Buy-in request not found or already decided.",
+                                t_ms,
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            self.send_moderation_notice_to_conn(
+                                conn_id,
+                                format!("Cannot verify buy-in request: {err}"),
+                                t_ms,
+                            );
+                            return;
+                        }
+                    };
+                    if pending_rec.table_id.0 != self.metadata.table_id.0
+                        || self
+                            .metadata
+                            .club_id
+                            .is_some_and(|cid| cid.0 != pending_rec.club_id.0)
+                    {
+                        self.send_moderation_notice_to_conn(
+                            conn_id,
+                            "Buy-in request does not belong to this table.",
+                            t_ms,
+                        );
+                        return;
+                    }
+                    let decision = match self
+                        .ports
+                        .ledger
+                        .decide_chip_request(
+                            TransferId(req_id),
+                            poker_ledger::UserId(actor.0),
+                            ab.approved,
+                        )
+                        .await
+                    {
+                        Ok(status) => status,
+                        Err(err) => {
+                            self.send_moderation_notice_to_conn(
+                                conn_id,
+                                format!("Cannot decide buy-in request: {err}"),
+                                t_ms,
+                            );
+                            return;
+                        }
+                    };
+                    if let poker_ledger::ChipRequestStatus::Approved {
+                        approved_chips, ..
+                    } = decision
+                    {
+                        if let Err(err) = self
+                            .apply_and_broadcast(
+                                EngineCommand::ApplyStackGrant {
+                                    player_id: UserId(pending_rec.user_id.0),
+                                    amount: approved_chips,
+                                    grant_id: GrantId(
+                                        0xA000_0000_0000_0000 | (req_id & 0x0FFF_FFFF_FFFF_FFFF),
+                                    ),
+                                    source: StackGrantSource::External,
+                                    now_ms: t_ms,
+                                },
+                                t_ms,
                             )
-                            .await;
-                        if ab.approved {
-                            let _ = self
-                                .apply_and_broadcast(
-                                    EngineCommand::ApplyStackGrant {
-                                        player_id: UserId(ab.user_id),
-                                        amount: ab.amount,
-                                        grant_id: GrantId(req_id),
-                                        now_ms: t_ms,
-                                    },
-                                    t_ms,
-                                )
-                                .await;
+                            .await
+                        {
+                            self.send_moderation_notice_to_conn(
+                                conn_id,
+                                format!("Failed to apply approved buy-in: {err}"),
+                                t_ms,
+                            );
                         }
                     }
                 }
@@ -4458,6 +4598,7 @@ impl TableActor {
             EngineCommand::SetPauseAfterHand { paused, .. } => Some(*paused),
             _ => None,
         };
+        let before_snap_seq = self.wal.last_snapshot_seq();
         let wal_t0 = std::time::Instant::now();
         let mut events = self
             .wal
@@ -4465,6 +4606,9 @@ impl TableActor {
             .await
             .map_err(|e| format!("{e}"))?;
         crate::telemetry::observe_wal_flush_ms(wal_t0.elapsed().as_secs_f64() * 1000.0);
+        if self.wal.last_snapshot_seq() > before_snap_seq {
+            let _ = self.wal.scrub_superseded_entries().await;
+        }
         self.sync_active_fairness_hash();
         for ev in &mut events {
             if let EngineEvent::HandCompleted(rec) = ev {
@@ -6479,12 +6623,22 @@ impl TableActor {
                     user_id,
                     amount,
                 } => {
+                    static NEXT_BOT_GRANT_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let seq =
+                        NEXT_BOT_GRANT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let grant_id = GrantId(
+                        0xD000_0000_0000_0000
+                            | ((cur_ms & 0xFFFF_FFFF) << 28)
+                            | (seq & 0x0FFF_FFFF),
+                    );
                     let _ = self
                         .apply_and_broadcast(
                             EngineCommand::ApplyStackGrant {
                                 player_id: user_id,
                                 amount,
-                                grant_id: GrantId(cur_ms.saturating_add(user_id.0)),
+                                grant_id,
+                                source: StackGrantSource::External,
                                 now_ms: cur_ms,
                             },
                             cur_ms,

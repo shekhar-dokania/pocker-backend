@@ -162,6 +162,34 @@ impl RemoteConfigService {
         serde_json::from_value::<RemoteStatsConfig>(s_val.clone()).unwrap_or_default()
     }
 
+    /// Returns whether promo code redemption is enabled for `platform` (`"ios"`, `"android"`,
+    /// or `None` requiring both platforms enabled) (SEC-07). Defaults to `false` (fail-closed).
+    pub async fn promo_redemption_enabled(
+        &self,
+        config: &ServerConfig,
+        platform: Option<&str>,
+    ) -> bool {
+        let cached = self.get_cached(config).await;
+        let Ok(doc) = serde_json::from_slice::<Value>(&cached.json_bytes) else {
+            return false;
+        };
+        let Some(flag) = doc.get("billing").and_then(|b| b.get("promo_redemption_enabled")) else {
+            return false;
+        };
+        match flag {
+            Value::Bool(b) => *b,
+            Value::Object(map) => match platform.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
+                Some("ios") => map.get("ios").and_then(Value::as_bool).unwrap_or(false),
+                Some("android") => map.get("android").and_then(Value::as_bool).unwrap_or(false),
+                _ => {
+                    map.get("ios").and_then(Value::as_bool).unwrap_or(false)
+                        && map.get("android").and_then(Value::as_bool).unwrap_or(false)
+                }
+            },
+            _ => false,
+        }
+    }
+
     /// Persists a new JSON merge-patch object and immediately refreshes the cache.
     pub async fn update_patch(
         &self,

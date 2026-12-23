@@ -384,7 +384,7 @@ async fn probe_security_auth_boundaries_and_edge_inputs() {
     cfg.allow_dev_login = false;
     cfg.allow_beta_purchase = true;
     cfg.allow_unverified_iap = false;
-    cfg.promo_admin_secret = None;
+    cfg.promo_admin_secret = Some("probe-admin-secret".to_owned());
 
     let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
     let addr = handle.local_addr();
@@ -522,6 +522,16 @@ async fn probe_security_auth_boundaries_and_edge_inputs() {
     assert_eq!(st_wrong, 403);
 
     // 5. /redeem edge inputs: >64 chars, $, ;, '
+    let (st_cfg, _) = send_http_async(
+        addr,
+        "PUT",
+        "/v1/admin/config",
+        Some(&tok1),
+        Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
+        &[("X-Admin-Secret", "probe-admin-secret")],
+    )
+    .await;
+    assert_eq!(st_cfg, 200);
     let long65 = "A".repeat(65);
     for bad_code in ["", "   ", "BAD$10", "BAD;DROP", "BAD'1", long65.as_str()] {
         let (st, _) = send_http_async(

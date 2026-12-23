@@ -743,6 +743,15 @@ fn billing_http_catalog_redeem_purchase_receipts_history_and_promo_admin() {
     assert_eq!(st, 201);
 
     // 3. POST /v1/billing/redeem validation & error mappings.
+    let (st_cfg, _, cfg_body) = send_http_headers(
+        addr,
+        "PUT",
+        "/v1/admin/config",
+        Some(&tok1),
+        Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
+        &[("X-Admin-Secret", "secret-promo-admin")],
+    );
+    assert_eq!(st_cfg, 200, "cfg={}", String::from_utf8_lossy(&cfg_body));
     let (st, _, body) = send_http(
         addr,
         "POST",
@@ -1147,6 +1156,14 @@ fn active_tables_supports_gzip_compression_and_async_actor_oneshot_commands() {
     let addr = handle.local_addr();
 
     // Seed credits via dev promo and launch a standalone table.
+    let (st_cfg, _, cfg_body) = send_http(
+        addr,
+        "PUT",
+        "/v1/admin/config",
+        Some(&tok),
+        Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
+    );
+    assert_eq!(st_cfg, 200, "cfg={}", String::from_utf8_lossy(&cfg_body));
     let (st, _, body) = send_http(
         addr,
         "POST",

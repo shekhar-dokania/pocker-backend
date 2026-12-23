@@ -942,15 +942,36 @@ fn beta_starter_grant_and_promo_codes_homegame10_beta20_friends50_e2e() {
     );
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.rate_limit_rpm = 500;
+    cfg.allow_dev_login = true;
     let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
     let addr = handle.local_addr();
 
+    // SEC-07: Fail closed when remote_config.billing.promo_redemption_enabled is false.
     let (uid, jwt) = create_verified_user(&auth, &sms, "+919900040001", "BetaHost");
     block_on(billing.grant_starter_credits(
         poker_billing::UserId::from(uid.0.to_string()),
         1_700_000_000,
     ))
     .unwrap();
+    let (st_dis, dis_body) = send_http(
+        addr,
+        "POST",
+        "/v1/billing/redeem",
+        Some(&jwt),
+        Some(r#"{"code":"homegame10"}"#),
+    );
+    assert_eq!(st_dis, 403, "expected 403 while disabled: {dis_body}");
+    assert_eq!(dis_body["error"], "promo_redemption_disabled");
+
+    // Enable promo_redemption_enabled via remote config admin patch for redemption test.
+    let (st_cfg, cfg_body) = send_http(
+        addr,
+        "PUT",
+        "/v1/admin/config",
+        Some(&jwt),
+        Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
+    );
+    assert_eq!(st_cfg, 200, "admin config patch failed: {cfg_body}");
 
     // Starter grant of 400 centi-credits (4.00 Credits) is reflected on wallet fetch.
     let (st_w, w_json) = send_http(addr, "GET", "/v1/billing/wallet", Some(&jwt), None);

@@ -3120,6 +3120,7 @@ fn ws_heads_up_all_in_bust_clears_showdown_and_auto_deals_after_reload() {
                 player_id: busted_uid,
                 amount: 1_000,
                 grant_id: poker_core::GrantId(9_401),
+                source: poker_core::StackGrantSource::External,
                 now_ms: poker_server::now_ms(),
             },
         )

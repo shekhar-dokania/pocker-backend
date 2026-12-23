@@ -1863,11 +1863,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
 name = "poker-ledger"
 version = "0.1.0"
+dependencies = [
+ "flate2",
+]
 
 [[package]]
 name = "poker-pg"
@@ -1958,6 +1962,7 @@ name = "poker-wal"
 version = "0.1.0"
 dependencies = [
  "poker-core",
+ "zeroize",
 ]
 
 [[package]]

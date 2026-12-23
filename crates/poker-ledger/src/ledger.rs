@@ -35,6 +35,14 @@ pub trait LedgerPort: Send + Sync {
         approve: bool,
     ) -> BoxFuture<'_, Result<ChipRequestStatus, LedgerError>>;
 
+    /// Look up an authentic `PendingApproval` chip request by `request_id` (SEC-02).
+    fn lookup_pending_chip_request(
+        &self,
+        _request_id: TransferId,
+    ) -> BoxFuture<'_, Result<Option<ChipRequest>, LedgerError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Record a mid-session stack adjustment approved by Owner/Manager.
     fn record_stack_adjustment(
         &self,
@@ -727,6 +735,22 @@ impl LedgerPort for InMemoryClubLedger {
             let mut state = self.state.write().expect("ledger rwlock poisoned");
             let decided_at = current_time_ms(&state);
             decide_chip_request_locked(&mut state, request_id, actor_id, approve, decided_at)
+        })
+    }
+
+    fn lookup_pending_chip_request(
+        &self,
+        request_id: TransferId,
+    ) -> BoxFuture<'_, Result<Option<ChipRequest>, LedgerError>> {
+        Box::pin(async move {
+            let state = self.state.read().expect("ledger rwlock poisoned");
+            Ok(state.chip_requests.get(&request_id).and_then(|stored| {
+                if matches!(stored.status, ChipRequestStatus::PendingApproval { .. }) {
+                    Some(stored.request.clone())
+                } else {
+                    None
+                }
+            }))
         })
     }
 

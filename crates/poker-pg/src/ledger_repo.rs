@@ -1019,6 +1019,49 @@ impl LedgerPort for PgLedgerRepo {
         })
     }
 
+    fn lookup_pending_chip_request(
+        &self,
+        request_id: TransferId,
+    ) -> BoxFuture<'_, Result<Option<ChipRequest>, LedgerError>> {
+        Box::pin(async move {
+            let row = sqlx::query(
+                "SELECT transfer_id, club_id, table_id, session_id, user_id, amount, requested_at_ms
+                 FROM chip_requests
+                 WHERE transfer_id = $1 AND status = 'PendingApproval'",
+            )
+            .bind(request_id.0 as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_ledger_db_err("lookup_pending_chip_request", e))?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            Ok(Some(ChipRequest {
+                transfer_id: TransferId(row.try_get::<i64, _>("transfer_id").map_err(|e| {
+                    map_ledger_db_err("lookup_pending_chip_request transfer_id", e)
+                })? as u64),
+                club_id: ClubId(row.try_get::<i64, _>("club_id").map_err(|e| {
+                    map_ledger_db_err("lookup_pending_chip_request club_id", e)
+                })? as u64),
+                table_id: TableId(row.try_get::<i64, _>("table_id").map_err(|e| {
+                    map_ledger_db_err("lookup_pending_chip_request table_id", e)
+                })? as u64),
+                session_id: SessionId(row.try_get::<i64, _>("session_id").map_err(|e| {
+                    map_ledger_db_err("lookup_pending_chip_request session_id", e)
+                })? as u64),
+                user_id: UserId(row.try_get::<i64, _>("user_id").map_err(|e| {
+                    map_ledger_db_err("lookup_pending_chip_request user_id", e)
+                })? as u64),
+                amount: row.try_get::<i64, _>("amount").map_err(|e| {
+                    map_ledger_db_err("lookup_pending_chip_request amount", e)
+                })? as u64,
+                requested_at: row.try_get::<i64, _>("requested_at_ms").map_err(|e| {
+                    map_ledger_db_err("lookup_pending_chip_request requested_at_ms", e)
+                })? as u64,
+            }))
+        })
+    }
+
     fn record_stack_adjustment(
         &self,
         adj: StackAdjustment,

@@ -202,6 +202,7 @@ proptest! {
                             player_id,
                             amount,
                             grant_id: GrantId(grant_id),
+                            source: poker_core::StackGrantSource::External,
                             now_ms: ts,
                         },
                     );

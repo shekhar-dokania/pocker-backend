@@ -547,6 +547,7 @@ fn generate_sample_nlh_hands(target_hands: usize) -> Vec<CompletedHandRecord> {
                         player_id,
                         amount: delta,
                         grant_id: poker_core::GrantId(grant_seq),
+                        source: poker_core::StackGrantSource::External,
                         now_ms: ts,
                     },
                 );

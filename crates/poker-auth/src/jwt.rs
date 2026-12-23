@@ -187,11 +187,19 @@ pub fn verify_jwt(
         return Err(AuthError::InvalidToken("unexpected extra JWT segment".to_owned()));
     }
 
-    let header_bytes = base64url_decode(header_b64)
-        .map_err(|e| AuthError::InvalidToken(format!("header base64url: {e}")))?;
-    let header_str = std::str::from_utf8(&header_bytes)
-        .map_err(|_| AuthError::InvalidToken("header is not UTF-8".to_owned()))?;
-    verify_header_json(header_str)?;
+    // SEC-05: Bound encoded lengths and verify HMAC-SHA256 signature BEFORE decoding
+    // or parsing untrusted header/payload JSON.
+    let max_header_b64 = (MAX_JWT_HEADER_BYTES * 4).div_ceil(3);
+    let max_payload_b64 = (MAX_JWT_PAYLOAD_BYTES * 4).div_ceil(3);
+    if header_b64.len() > max_header_b64 {
+        return Err(AuthError::InvalidToken("JWT header exceeds size limit".to_owned()));
+    }
+    if payload_b64.len() > max_payload_b64 {
+        return Err(AuthError::InvalidToken("JWT payload exceeds size limit".to_owned()));
+    }
+    if sig_b64.len() > MAX_JWT_SIG_B64_LEN {
+        return Err(AuthError::InvalidToken("JWT signature exceeds size limit".to_owned()));
+    }
 
     let provided_sig = base64url_decode(sig_b64)
         .map_err(|e| AuthError::InvalidToken(format!("signature base64url: {e}")))?;
@@ -201,8 +209,20 @@ pub fn verify_jwt(
         return Err(AuthError::InvalidToken("signature mismatch".to_owned()));
     }
 
+    let header_bytes = base64url_decode(header_b64)
+        .map_err(|e| AuthError::InvalidToken(format!("header base64url: {e}")))?;
+    if header_bytes.len() > MAX_JWT_HEADER_BYTES {
+        return Err(AuthError::InvalidToken("JWT header exceeds decoded size limit".to_owned()));
+    }
+    let header_str = std::str::from_utf8(&header_bytes)
+        .map_err(|_| AuthError::InvalidToken("header is not UTF-8".to_owned()))?;
+    verify_header_json(header_str)?;
+
     let payload_bytes = base64url_decode(payload_b64)
         .map_err(|e| AuthError::InvalidToken(format!("payload base64url: {e}")))?;
+    if payload_bytes.len() > MAX_JWT_PAYLOAD_BYTES {
+        return Err(AuthError::InvalidToken("JWT payload exceeds decoded size limit".to_owned()));
+    }
     let payload_str = std::str::from_utf8(&payload_bytes)
         .map_err(|_| AuthError::InvalidToken("payload is not UTF-8".to_owned()))?;
     let claims = decode_claims_json(payload_str)?;
@@ -382,9 +402,15 @@ fn decode_claims_json(json: &str) -> Result<AuthClaims, AuthError> {
 }
 
 /// Minimal strict JSON parser for JWT headers and claims.
+const MAX_JWT_HEADER_BYTES: usize = 512;
+const MAX_JWT_PAYLOAD_BYTES: usize = 8192;
+const MAX_JWT_SIG_B64_LEN: usize = 64;
+const MAX_JSON_DEPTH: usize = 16;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -392,7 +418,20 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
+    }
+
+    fn enter_container(&mut self) -> Result<(), AuthError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err("JSON nesting depth exceeded"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_container(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn err(&self, msg: &str) -> AuthError {
@@ -428,9 +467,11 @@ impl<'a> JsonParser<'a> {
     where
         F: FnMut(String, &mut JsonParser<'a>) -> Result<(), AuthError>,
     {
+        self.enter_container()?;
         self.expect(b'{')?;
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.leave_container();
             self.skip_ws();
             if self.pos != self.bytes.len() {
                 return Err(self.err("trailing data"));
@@ -446,6 +487,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.leave_container();
                     break;
                 }
                 _ => return Err(self.err("expected ',' or '}'")),
@@ -547,10 +589,12 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_string_array(&mut self) -> Result<Vec<String>, AuthError> {
+        self.enter_container()?;
         self.expect(b'[')?;
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.leave_container();
             return Ok(items);
         }
         loop {
@@ -559,6 +603,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.leave_container();
                     return Ok(items);
                 }
                 _ => return Err(self.err("expected ',' or ']'")),
@@ -589,9 +634,11 @@ impl<'a> JsonParser<'a> {
                 Ok(())
             }
             Some(b'{') => {
+                self.enter_container()?;
                 self.pos += 1;
                 if self.peek() == Some(b'}') {
                     self.pos += 1;
+                    self.leave_container();
                     return Ok(());
                 }
                 loop {
@@ -602,6 +649,7 @@ impl<'a> JsonParser<'a> {
                         Some(b',') => self.pos += 1,
                         Some(b'}') => {
                             self.pos += 1;
+                            self.leave_container();
                             return Ok(());
                         }
                         _ => return Err(self.err("expected ',' or '}'")),
@@ -609,9 +657,11 @@ impl<'a> JsonParser<'a> {
                 }
             }
             Some(b'[') => {
+                self.enter_container()?;
                 self.pos += 1;
                 if self.peek() == Some(b']') {
                     self.pos += 1;
+                    self.leave_container();
                     return Ok(());
                 }
                 loop {
@@ -620,6 +670,7 @@ impl<'a> JsonParser<'a> {
                         Some(b',') => self.pos += 1,
                         Some(b']') => {
                             self.pos += 1;
+                            self.leave_container();
                             return Ok(());
                         }
                         _ => return Err(self.err("expected ',' or ']'")),
@@ -711,5 +762,33 @@ mod tests {
             sign_jwt(&bad_claims, secret),
             Err(AuthError::AgeVerificationRequired)
         );
+    }
+
+    #[test]
+    fn jwt_rejects_deeply_nested_untrusted_header_without_stack_overflow() {
+        let clock = MockClock::new(1_000);
+        let secret = b"super-secret-jwt-key-32-bytes-ok";
+
+        // 1. 10,000 nested '[' in untrusted unsigned JWT header (SEC-05 DoS exploit payload)
+        let deep = format!(r#"{{"alg":"HS256","x":{}{}}}"#, "[".repeat(10_000), "]".repeat(10_000));
+        let header_b64 = base64url_encode(deep.as_bytes());
+        let payload_b64 = base64url_encode(br#"{"sub":"1"}"#);
+        let fake_sig = base64url_encode(&[0u8; 32]);
+        let forged = format!("{header_b64}.{payload_b64}.{fake_sig}");
+        assert!(matches!(
+            verify_jwt(&forged, secret, "poker-auth", &clock),
+            Err(AuthError::InvalidToken(_))
+        ));
+
+        // 2. Even a validly signed header with nesting > MAX_JSON_DEPTH is rejected safely.
+        let nested_signed = format!(r#"{{"alg":"HS256","x":{}{}}}"#, "[".repeat(32), "]".repeat(32));
+        let nested_hdr_b64 = base64url_encode(nested_signed.as_bytes());
+        let sig_input = format!("{nested_hdr_b64}.{payload_b64}");
+        let sig = base64url_encode(&hmac_sha256(secret, sig_input.as_bytes()));
+        let signed_nested = format!("{sig_input}.{sig}");
+        assert!(matches!(
+            verify_jwt(&signed_nested, secret, "poker-auth", &clock),
+            Err(AuthError::InvalidToken(_))
+        ));
     }
 }

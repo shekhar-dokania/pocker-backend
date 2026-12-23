@@ -9,11 +9,14 @@ Verify changes on physical devices first, commit & push cleanly (skip IDE dirty 
 If backend code or migrations changed:
 ```bash
 cd ~/workspace/poker-backend
-cargo test -p poker-history
+cargo test -p poker-auth -p poker-wal -p poker-core -p poker-ledger -p poker-infra -p poker-history
 cargo test -p poker-pg --lib
+python3 scripts/lint_compliance_copy.py --repo backend
 flyctl deploy --config fly.toml --remote-only
 curl -sS -i https://acekicker.app/healthz
 ```
+
+Before promoting a release with security/WAL changes, verify `POKER_WAL_KEYRING_HEX` (or `POKER_WAL_MASTER_KEY_HEX`) is configured in Fly secrets, `POKER_WAL_ALLOW_PLAINTEXT_FALLBACK` is unset/`false` after migration, and migration `0032_security_p0_hardening.sql` applied cleanly (see [SECURITY.md](./SECURITY.md) and [RUNBOOKS.md](./RUNBOOKS.md)).
 
 If deep-link routes or certs changed, also verify:
 ```bash

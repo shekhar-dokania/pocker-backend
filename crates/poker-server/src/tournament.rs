@@ -223,6 +223,9 @@ struct TournamentEntryRecord {
     eliminated_by: Vec<u64>,
     eliminated_at_ms: Option<u64>,
     elimination_seq: Option<u64>,
+    bust_table_id: Option<u64>,
+    bust_hand_id: Option<u64>,
+    bust_starting_stack: Option<u64>,
     created_at_ms: u64,
     updated_at_ms: u64,
 }
@@ -278,6 +281,9 @@ impl TournamentEntryRecord {
             eliminated_by: p.eliminated_by,
             eliminated_at_ms: p.eliminated_at_ms,
             elimination_seq,
+            bust_table_id: None,
+            bust_hand_id: None,
+            bust_starting_stack: None,
             created_at_ms: p.created_at_ms,
             updated_at_ms: p.updated_at_ms,
         }
@@ -1838,6 +1844,9 @@ impl TournamentManager {
                     eliminated_by: Vec::new(),
                     eliminated_at_ms: None,
                     elimination_seq: None,
+                    bust_table_id: None,
+                    bust_hand_id: None,
+                    bust_starting_stack: None,
                     created_at_ms: t_ms,
                     updated_at_ms: t_ms,
                 },
@@ -1919,7 +1928,8 @@ impl TournamentManager {
             self.seat_late_or_reentry_player(tournament_id, user_id)
                 .await?;
         } else if should_auto_start {
-            self.start_tournament_internal(tournament_id, None).await?;
+            self.start_tournament_internal(tournament_id, None, Some(club_id))
+                .await?;
         }
 
         self.get_tournament_lobby(club_id, tournament_id, user_id, is_director)
@@ -2198,7 +2208,12 @@ impl TournamentManager {
                 .get_table_actor(TableId(tid))
                 .map_err(|e| TournamentApiError::Internal(e.to_string()))?;
             actor
-                .apply_tournament_stack_grant_async(UserId(user_id), amount, GrantId(grant_id), t_ms)
+                .apply_tournament_stack_grant_async(
+                    UserId(user_id),
+                    amount,
+                    GrantId(0xC000_0000_0000_0000 | (grant_id & 0x0FFF_FFFF_FFFF_FFFF)),
+                    t_ms,
+                )
                 .await
                 .map_err(TournamentApiError::Conflict)?;
         }
@@ -2319,7 +2334,12 @@ impl TournamentManager {
             .get_table_actor(TableId(tid))
             .map_err(|e| TournamentApiError::Internal(e.to_string()))?;
         actor
-            .apply_tournament_stack_grant_async(UserId(user_id), amount, GrantId(grant_id), t_ms)
+            .apply_tournament_stack_grant_async(
+                UserId(user_id),
+                amount,
+                GrantId(0xC000_0000_0000_0000 | (grant_id & 0x0FFF_FFFF_FFFF_FFFF)),
+                t_ms,
+            )
             .await
             .map_err(TournamentApiError::Conflict)?;
 
@@ -2350,7 +2370,8 @@ impl TournamentManager {
         let action = input.action.trim().to_ascii_lowercase();
         match action.as_str() {
             "start_now" => {
-                self.start_tournament_internal(tournament_id, Some(actor_user_id))
+                // SEC-04: Enforce club ownership before force-starting a tournament.
+                self.start_tournament_internal(tournament_id, Some(actor_user_id), Some(club_id))
                     .await?;
             }
             "pause" => {
@@ -2737,8 +2758,12 @@ impl TournamentManager {
                     self.seat_late_or_reentry_player(tournament_id, target)
                         .await?;
                 } else if should_auto_start {
-                    self.start_tournament_internal(tournament_id, Some(actor_user_id))
-                        .await?;
+                    self.start_tournament_internal(
+                        tournament_id,
+                        Some(actor_user_id),
+                        Some(club_id),
+                    )
+                    .await?;
                 }
             }
             "reject_entry" => {
@@ -3000,6 +3025,7 @@ impl TournamentManager {
         &self,
         tournament_id: i64,
         actor_user_id: Option<u64>,
+        expected_club_id: Option<u64>,
     ) -> Result<(), TournamentApiError> {
         let t_ms = now_ms();
         let (club_id, creator_user_id, name, table_cfg, table_size, players, start_clock) = {
@@ -3007,6 +3033,7 @@ impl TournamentManager {
             let rec = g
                 .tournaments
                 .get_mut(&tournament_id)
+                .filter(|t| expected_club_id.is_none_or(|cid| t.club_id == cid))
                 .ok_or_else(|| TournamentApiError::NotFound("Tournament not found.".to_owned()))?;
             if rec.status != TournamentStatus::Registering {
                 return Err(TournamentApiError::Conflict(
@@ -3329,8 +3356,8 @@ impl TournamentManager {
                 player_id,
                 seat,
                 eliminated_by,
-                starting_stack: _,
-                hand_id: _,
+                starting_stack,
+                hand_id,
             } => {
                 self.handle_player_eliminated(
                     tournament_id as i64,
@@ -3338,6 +3365,8 @@ impl TournamentManager {
                     player_id.0,
                     seat,
                     eliminated_by.into_iter().map(|u| u.0).collect(),
+                    hand_id,
+                    starting_stack,
                 )
                 .await;
             }
@@ -3373,6 +3402,8 @@ impl TournamentManager {
         victim_user_id: u64,
         seat: u8,
         eliminated_by: Vec<u64>,
+        hand_id: u64,
+        starting_stack: u64,
     ) {
         let t_ms = now_ms();
         let (elim_env, ev_to_persist, snap) = {
@@ -3441,6 +3472,9 @@ impl TournamentManager {
                 v.eliminated_by = eliminated_by.clone();
                 v.eliminated_at_ms = Some(t_ms);
                 v.elimination_seq = Some(elim_seq);
+                v.bust_table_id = Some(table_id);
+                v.bust_hand_id = Some(hand_id);
+                v.bust_starting_stack = Some(starting_stack);
                 v.updated_at_ms = t_ms;
                 let snapshot = v.clone();
                 rec.can_user_reenter(&snapshot)
@@ -3925,14 +3959,20 @@ impl TournamentManager {
             rec.updated_at_ms = t_ms;
 
             // Collect eligible finishers: survivor(s) first, then eliminated in descending elimination_seq.
-            let mut ordered: Vec<(u64, bool, u64)> = rec
+            // Engine emits simultaneous busts in ascending starting_stack order, so larger starting_stack
+            // receives a higher elimination_seq and better rank per TDA rules (SEC-10).
+            let mut ordered: Vec<(u64, bool, u64, Option<(u64, u64, u64)>)> = rec
                 .entries
                 .values()
                 .filter(|e| !matches!(e.status.as_str(), "pending" | "removed"))
                 .map(|e| {
                     let is_alive = matches!(e.status.as_str(), "seated" | "registered");
                     let seq = e.elimination_seq.unwrap_or(0);
-                    (e.user_id, is_alive, seq)
+                    let tie_key = match (e.bust_table_id, e.bust_hand_id, e.bust_starting_stack) {
+                        (Some(t), Some(h), Some(s)) if !is_alive => Some((t, h, s)),
+                        _ => None,
+                    };
+                    (e.user_id, is_alive, seq, tie_key)
                 })
                 .collect();
             ordered.sort_by(|a, b| {
@@ -3948,20 +3988,21 @@ impl TournamentManager {
             );
             rec.payouts = payouts.clone();
 
+            // SEC-10: Split summed prize slots evenly across exact simultaneous-bust ties
+            // (identical bust_table_id, bust_hand_id, and bust_starting_stack) per TDA rules.
             let mut winner_id = 0u64;
             let mut winner_name = String::new();
             let mut winner_payout = 0u64;
             let mut winner_bounties = 0u64;
 
-            for (idx, (uid, is_alive, _)) in ordered.iter().enumerate() {
-                let rank = (idx + 1) as u32;
-                let prize = payouts.get(idx).copied().unwrap_or(0);
-                if let Some(e) = rec.entries.get_mut(uid) {
+            let assignments = resolve_tda_rankings_and_payouts(&ordered, &payouts);
+            for (uid, is_alive, rank, prize) in assignments {
+                if let Some(e) = rec.entries.get_mut(&uid) {
                     e.finish_rank = Some(rank);
                     e.payout_chips = prize;
                     e.table_id = None;
                     e.seat_idx = None;
-                    if *is_alive {
+                    if is_alive {
                         e.status = "finished".to_owned();
                         // Winner keeps/claims their own live head bounty in KO/PKO formats.
                         if rec.config.bounty_mode != BountyMode::None {
@@ -4012,7 +4053,7 @@ impl TournamentManager {
                 },
             );
             let hud_env = rec.build_hud_event(t_ms);
-            let notify_ids: Vec<u64> = ordered.iter().map(|(u, _, _)| *u).collect();
+            let notify_ids: Vec<u64> = ordered.iter().map(|(u, _, _, _)| *u).collect();
             (table_ids, finish_env, hud_env, ev, rec.clone(), notify_ids)
         };
 
@@ -4437,7 +4478,7 @@ impl TournamentManager {
         match action {
             TickAction::None => {}
             TickAction::StartScheduled => {
-                let _ = self.start_tournament_internal(tournament_id, None).await;
+                let _ = self.start_tournament_internal(tournament_id, None, None).await;
             }
             TickAction::StartingSoon { snap } => {
                 let recipients: Vec<u64> = snap
@@ -5141,4 +5182,102 @@ fn generate_tournament_invite_code(seed: u64) -> String {
         out.push(ALPHABET[idx] as char);
     }
     out
+}
+
+/// Resolves TDA finish ranks and prize splits from an already-sorted slice of
+/// `(user_id, is_alive, elimination_seq, optional_tie_key)` where `tie_key` is
+/// `Some((bust_table_id, bust_hand_id, bust_starting_stack))` for eliminated entries.
+///
+/// Exact simultaneous-bust ties share the summed prize slots evenly, with remainder chips
+/// distributed `+1` deterministically to preserve exact prize-pool conservation.
+fn resolve_tda_rankings_and_payouts(
+    ordered: &[(u64, bool, u64, Option<(u64, u64, u64)>)],
+    payouts: &[u64],
+) -> Vec<(u64, bool, u32, u64)> {
+    let mut visited = vec![false; ordered.len()];
+    let mut assigned = Vec::with_capacity(ordered.len());
+    let mut next_slot = 0usize;
+
+    for i in 0..ordered.len() {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut group = vec![i];
+        if let Some(tie_key) = ordered[i].3 {
+            for j in (i + 1)..ordered.len() {
+                if !visited[j] && ordered[j].3 == Some(tie_key) {
+                    visited[j] = true;
+                    group.push(j);
+                }
+            }
+        }
+
+        let group_size = group.len();
+        let group_prize: u64 = (next_slot..next_slot + group_size)
+            .map(|slot| payouts.get(slot).copied().unwrap_or(0))
+            .sum();
+        let base_share = group_prize / (group_size as u64);
+        let rem = group_prize % (group_size as u64);
+        let shared_rank = (next_slot + 1) as u32;
+
+        for (offset, &idx) in group.iter().enumerate() {
+            let (uid, is_alive, _, _) = ordered[idx];
+            let extra = if (offset as u64) < rem { 1 } else { 0 };
+            assigned.push((uid, is_alive, shared_rank, base_share + extra));
+        }
+        next_slot += group_size;
+    }
+
+    assigned
+}
+
+#[cfg(test)]
+mod sec10_tests {
+    use super::*;
+
+    #[test]
+    fn tda_simultaneous_bust_ordering_and_exact_tie_split() {
+        // Survivor (uid 1) wins 1st; uid 2 (stack 600) eliminated AFTER uid 3 (stack 300)
+        // and uid 4 (stack 300) on the same table/hand -> uid 2 takes 2nd, uid 3 & 4 tie for 3rd.
+        let ordered = vec![
+            (1u64, true, 0u64, None),
+            (2u64, false, 3u64, Some((10, 5, 600))),
+            (3u64, false, 2u64, Some((10, 5, 300))),
+            (4u64, false, 1u64, Some((10, 5, 300))),
+        ];
+        // Total pool 1001: 1st=500, 2nd=300, 3rd=151, 4th=50 -> tied 3rd/4th split 201 => 101 + 100
+        let payouts = vec![500u64, 300, 151, 50];
+        let res = resolve_tda_rankings_and_payouts(&ordered, &payouts);
+
+        assert_eq!(res.len(), 4);
+        assert_eq!(res[0], (1, true, 1, 500));
+        assert_eq!(res[1], (2, false, 2, 300));
+        assert_eq!(res[2], (3, false, 3, 101));
+        assert_eq!(res[3], (4, false, 3, 100));
+        assert_eq!(res.iter().map(|r| r.3).sum::<u64>(), 1_001);
+
+        // 3-way exact tie on same table/hand/starting_stack splits 1st+2nd+3rd equally.
+        let three_way = vec![
+            (10u64, false, 30u64, Some((7, 9, 1_500))),
+            (11u64, false, 20u64, Some((7, 9, 1_500))),
+            (12u64, false, 10u64, Some((7, 9, 1_500))),
+        ];
+        let payouts_3 = vec![500u64, 300, 200];
+        let res_3 = resolve_tda_rankings_and_payouts(&three_way, &payouts_3);
+        assert_eq!(res_3[0], (10, false, 1, 334));
+        assert_eq!(res_3[1], (11, false, 1, 333));
+        assert_eq!(res_3[2], (12, false, 1, 333));
+        assert_eq!(res_3.iter().map(|r| r.3).sum::<u64>(), 1_000);
+
+        // Different table_id on same hand_id must NOT be merged as a tie!
+        let cross_table = vec![
+            (20u64, true, 0u64, None),
+            (21u64, false, 5u64, Some((1, 10, 500))),
+            (22u64, false, 4u64, Some((2, 10, 500))),
+        ];
+        let res_cross = resolve_tda_rankings_and_payouts(&cross_table, &[600, 300, 100]);
+        assert_eq!(res_cross[1], (21, false, 2, 300));
+        assert_eq!(res_cross[2], (22, false, 3, 100));
+    }
 }

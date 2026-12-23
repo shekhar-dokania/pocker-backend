@@ -131,6 +131,70 @@ struct ApiState {
     stats: Arc<crate::stats::StatsService>,
     rate_limiter: Arc<IpRateLimiter>,
     redeem_limiter: Arc<RedeemRateLimiter>,
+    ws_limits: Arc<WsConnectionLimiter>,
+    png_export_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+const MAX_GLOBAL_WS_CONNECTIONS: usize = 1_000;
+const MAX_PER_IP_WS_CONNECTIONS: usize = 10;
+const MAX_CONCURRENT_PNG_EXPORTS: usize = 2;
+const PNG_EXPORT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct WsLimitState {
+    global: usize,
+    per_ip: HashMap<std::net::IpAddr, usize>,
+}
+
+struct WsConnectionLimiter {
+    inner: Mutex<WsLimitState>,
+    max_global: usize,
+    max_per_ip: usize,
+}
+
+impl WsConnectionLimiter {
+    fn new(max_global: usize, max_per_ip: usize) -> Self {
+        Self {
+            inner: Mutex::new(WsLimitState {
+                global: 0,
+                per_ip: HashMap::new(),
+            }),
+            max_global,
+            max_per_ip,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<WsConnectionGuard> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ip_count = g.per_ip.get(&ip).copied().unwrap_or(0);
+        if g.global >= self.max_global || ip_count >= self.max_per_ip {
+            return None;
+        }
+        g.global += 1;
+        *g.per_ip.entry(ip).or_insert(0) += 1;
+        Some(WsConnectionGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct WsConnectionGuard {
+    limiter: Arc<WsConnectionLimiter>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        let mut g = self.limiter.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.global = g.global.saturating_sub(1);
+        if let Some(count) = g.per_ip.get_mut(&self.ip) {
+            if *count <= 1 {
+                g.per_ip.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -703,6 +767,11 @@ pub fn build_router(
     let prometheus = extras.prometheus.unwrap_or_else(telemetry::init_prometheus);
     let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit_rpm));
     let redeem_limiter = Arc::new(RedeemRateLimiter::new(config.redeem_rate_limit_rpm));
+    let ws_limits = Arc::new(WsConnectionLimiter::new(
+        MAX_GLOBAL_WS_CONNECTIONS,
+        MAX_PER_IP_WS_CONNECTIONS,
+    ));
+    let png_export_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PNG_EXPORTS));
     let receipt_verifier = extras.receipt_verifier.unwrap_or_else(|| {
         Arc::new(ProductionReceiptVerifier::new(
             config.receipt_verifier_config(),
@@ -755,6 +824,8 @@ pub fn build_router(
         stats,
         rate_limiter,
         redeem_limiter,
+        ws_limits,
+        png_export_semaphore,
     };
 
     Router::new()
@@ -1496,10 +1567,23 @@ struct WsQuery {
 
 async fn ws_upgrade_handler(
     headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
     Query(q): Query<WsQuery>,
     State(state): State<ApiState>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
+    let ip = client_ip
+        .map(|Extension(ClientIp(addr))| addr)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let ws_guard = state.ws_limits.try_acquire(ip).ok_or_else(|| {
+        telemetry::inc_ws_upgrade_error("connection_limit");
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ws_connection_limit_exceeded",
+            "Too many concurrent WebSocket connections. Please retry shortly.",
+        )
+    })?;
+
     if let Some(tid) = q.tournament_id {
         let jwt = headers
             .get(header::AUTHORIZATION)
@@ -1562,7 +1646,7 @@ async fn ws_upgrade_handler(
         let tournaments = Arc::clone(&state.tournaments);
         let uid = claims.sub.0;
         return Ok(ws.on_upgrade(move |socket| {
-            handle_tournament_observer_ws(socket, handle, tournaments, tid, uid)
+            handle_tournament_observer_ws(socket, handle, tournaments, tid, uid, ws_guard)
         }));
     }
     let target = q
@@ -1587,7 +1671,7 @@ async fn ws_upgrade_handler(
         }
     };
     let handle = state.handle.clone();
-    Ok(ws.on_upgrade(move |socket| handle_axum_ws(socket, handle)))
+    Ok(ws.on_upgrade(move |socket| handle_axum_ws(socket, handle, ws_guard)))
 }
 
 async fn handle_tournament_observer_ws(
@@ -1596,6 +1680,7 @@ async fn handle_tournament_observer_ws(
     tournaments: Arc<crate::tournament::TournamentManager>,
     tournament_id: u64,
     user_id: u64,
+    _ws_guard: WsConnectionGuard,
 ) {
     let conn_id = handle.allocate_conn_id();
     let outbound = BoundedWsOutbound::new();
@@ -1720,7 +1805,11 @@ async fn maybe_fly_replay(
     Ok(None)
 }
 
-async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
+async fn handle_axum_ws(
+    mut socket: WebSocket,
+    handle: ServerHandle,
+    _ws_guard: WsConnectionGuard,
+) {
     let conn_id = handle.allocate_conn_id();
     let outbound = BoundedWsOutbound::new();
     crate::telemetry::inc_ws_connections();
@@ -2746,6 +2835,26 @@ async fn v1_club_ledger_png_handler(
         role,
     };
     let period = q.period_id.map(poker_ledger::PeriodId::new);
+    // SEC-11: Bound concurrent PNG renders on the 256 MB Fly VM.
+    let _permit = tokio::time::timeout(
+        PNG_EXPORT_ACQUIRE_TIMEOUT,
+        Arc::clone(&state.png_export_semaphore).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "export_busy",
+            "Ledger image export is busy. Please retry in a moment.",
+        )
+    })?
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "export_busy",
+            "Ledger image export is temporarily unavailable.",
+        )
+    })?;
     let card = exporter
         .export_club_period_png_async(actor, poker_ledger::ClubId(club_id), period)
         .await
@@ -3179,12 +3288,15 @@ async fn complete_login_session(
         profile.age_verified_18_plus = true;
     }
 
-    let _ = state
-        .handle
-        .services()
-        .billing
-        .grant_starter_credits(BillingUserId::from(user_id.0.to_string()), now)
-        .await;
+    // SEC-08: Do not re-grant starter Hosting Credits to recreated tombstoned identities.
+    if !profile.identity_tombstoned {
+        let _ = state
+            .handle
+            .services()
+            .billing
+            .grant_starter_credits(BillingUserId::from(user_id.0.to_string()), now)
+            .await;
+    }
 
     if let Some(ref av) = profile.avatar_id {
         if !av.is_empty() {
@@ -6013,6 +6125,14 @@ async fn update_table_rules_handler(
     }
 
     let view = state.handle.project_table_view_async(tid, None).await?;
+    // SEC-02: Block direct rule edits on tournament child tables.
+    if meta.tournament_id.is_some() || view.config.tournament_mode {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "tournament_table_managed",
+            "Tournament table rules are managed by the tournament director.",
+        ));
+    }
     let mut next_config = view.config;
 
     if let Some(v) = req.variant {
@@ -6140,6 +6260,20 @@ async fn terminate_table_handler(
             StatusCode::FORBIDDEN,
             "forbidden",
             "only the table host, club admin, or club manager can terminate this table",
+        ));
+    }
+    // SEC-02: Block direct termination of tournament child tables.
+    let is_tournament_cfg = state
+        .handle
+        .project_table_view_async(tid, None)
+        .await
+        .ok()
+        .is_some_and(|v| v.config.tournament_mode);
+    if meta.tournament_id.is_some() || is_tournament_cfg {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "tournament_table_managed",
+            "Tournament tables cannot be terminated directly. Cancel the tournament instead.",
         ));
     }
 
@@ -7577,7 +7711,9 @@ async fn stand_up_handler(
 #[derive(Deserialize)]
 struct TopUpPayload {
     amount: u64,
+    // Accepted for backwards-compatible JSON deserialization; ignored server-side (SEC-03).
     #[serde(default)]
+    #[allow(dead_code)]
     grant_id: Option<u64>,
 }
 
@@ -7606,10 +7742,20 @@ async fn topup_player_handler(
     }
 
     let player_id = UserId(claims.sub.0);
+    let meta = state.handle.table_metadata(tid);
     let before_view = state
         .handle
         .project_table_view_async(tid, Some(player_id))
         .await?;
+    // SEC-01: Never allow free cash-table top-ups on tournament child tables.
+    if meta.as_ref().is_some_and(|m| m.tournament_id.is_some()) || before_view.config.tournament_mode
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "tournament_topup_forbidden",
+            "Direct top-ups are not allowed on tournament tables.",
+        ));
+    }
     let seat_before = before_view
         .seats
         .iter()
@@ -7643,7 +7789,6 @@ async fn topup_player_handler(
         ));
     }
 
-    let meta = state.handle.table_metadata(tid);
     let floor_authorized = match &meta {
         Some(m) => is_table_floor_authorized(&state, m, claims.sub).await,
         None => false,
@@ -7672,12 +7817,14 @@ async fn topup_player_handler(
         .into_response());
     }
 
+    // SEC-03: Always generate grant_id server-side with disjoint namespace prefix (0xB000_...);
+    // ignore any client-supplied body.grant_id.
     static NEXT_GRANT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let t_ms = now_ms();
-    let grant_id = GrantId(body.grant_id.unwrap_or_else(|| {
-        let seq = NEXT_GRANT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        (t_ms << 16) ^ (claims.sub.0 << 8) ^ seq
-    }));
+    let seq = NEXT_GRANT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let grant_id = GrantId(
+        0xB000_0000_0000_0000 | ((t_ms & 0xFFFF_FFFF) << 28) | (seq & 0x0FFF_FFFF),
+    );
 
     let prev_pending = seat_before.pending_topup;
     state
@@ -7688,6 +7835,7 @@ async fn topup_player_handler(
                 player_id,
                 amount: body.amount,
                 grant_id,
+                source: poker_core::StackGrantSource::External,
                 now_ms: t_ms,
             },
         )
@@ -8633,6 +8781,29 @@ async fn redeem_promo_handler(
     Json(body): Json<RedeemPromoPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
+    // SEC-07: Enforce remote_config.billing.promo_redemption_enabled server-side.
+    let platform = headers.get("x-platform").and_then(|v| v.to_str().ok());
+    if !state
+        .remote_config
+        .promo_redemption_enabled(&state.config, platform)
+        .await
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "promo_redemption_disabled",
+            "Promo code redemption is currently disabled.",
+        ));
+    }
+    // SEC-08: Block promo redemption for recreated tombstoned identities.
+    if let Some(pg_auth) = state.pg_auth.as_ref() {
+        if pg_auth.is_identity_tombstoned(claims.sub).await? {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "promo_not_eligible",
+                "This account is not eligible for promo code redemptions.",
+            ));
+        }
+    }
     let ip = client_ip
         .map(|Extension(ClientIp(addr))| addr)
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -11185,6 +11356,16 @@ async fn activate_stats_trial_handler(
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
     let cfg = require_stats_enabled(&state).await?;
+    // SEC-08: Block 7-day Stats Pro trial grants for recreated tombstoned identities.
+    if let Some(pg_auth) = state.pg_auth.as_ref() {
+        if pg_auth.is_identity_tombstoned(claims.sub).await? {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "trial_not_eligible",
+                "This account is not eligible for a free trial.",
+            ));
+        }
+    }
     let resp = state
         .stats
         .activate_trial(claims.sub.0, &cfg, now_secs())
@@ -11399,4 +11580,42 @@ async fn upsert_player_note_handler(
         )
         .await?;
     Ok((StatusCode::OK, Json(resp)))
+}
+
+#[cfg(test)]
+mod sec11_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn ws_connection_limiter_enforces_per_ip_and_global_caps_with_raii_cleanup() {
+        let limiter = Arc::new(WsConnectionLimiter::new(3, 2));
+        let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+        let g1 = limiter.try_acquire(ip_a).expect("1st from A");
+        let g2 = limiter.try_acquire(ip_a).expect("2nd from A");
+        assert!(
+            limiter.try_acquire(ip_a).is_none(),
+            "3rd from A must exceed per-IP limit of 2"
+        );
+
+        let g3 = limiter.try_acquire(ip_b).expect("1st from B");
+        assert!(
+            limiter.try_acquire(ip_b).is_none(),
+            "4th overall must exceed global limit of 3"
+        );
+
+        drop(g1);
+        drop(g2);
+        {
+            let inner = limiter.inner.lock().unwrap();
+            assert!(!inner.per_ip.contains_key(&ip_a), "IP map entry must be pruned at 0");
+            assert_eq!(inner.global, 1);
+        }
+        drop(g3);
+        let inner = limiter.inner.lock().unwrap();
+        assert_eq!(inner.global, 0);
+        assert!(inner.per_ip.is_empty());
+    }
 }

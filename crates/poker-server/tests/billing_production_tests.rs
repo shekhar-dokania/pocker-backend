@@ -817,6 +817,15 @@ fn run_google_e2e_against_server(
     assert_eq!(entries[0]["balance_after_centi_credits"], 0);
 
     // 9. Even after redeeming HOMEGAME10 (+1000), delinquent=true still blocks launching a new table.
+    let (st_cfg, cfg_body) = send_http(
+        addr,
+        "PUT",
+        "/v1/admin/config",
+        Some(tok1),
+        Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
+        &[],
+    );
+    assert_eq!(st_cfg, 200, "cfg={cfg_body}");
     let (st, red) = send_http(
         addr,
         "POST",
@@ -984,6 +993,7 @@ fn e2e_google_play_receipt_verification_and_signed_rtdn_revocation_webhooks() {
 
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.rate_limit_rpm = 500;
+    cfg.allow_dev_login = true;
     let extras = ProductionExtras {
         receipt_verifier: Some(verifier),
         ..ProductionExtras::default()
@@ -1044,6 +1054,7 @@ fn e2e_google_play_and_apple_webhooks_against_postgres_when_available() {
 
     let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
     cfg.rate_limit_rpm = 500;
+    cfg.allow_dev_login = true;
     let jwt_cfg = JwtConfig {
         issuer: cfg.jwt_issuer.clone(),
         secret: cfg.jwt_secret.clone().into_bytes(),
@@ -1554,6 +1565,15 @@ fn e2e_redeem_rate_limit_promo_admin_guard_and_safe_defaults() {
     assert_eq!(st, 201, "ok_sec={ok_sec}");
 
     // 4. Dedicated /v1/billing/redeem sliding-window limiter (3 per 60s per owner_id AND IP).
+    let (st_cfg, cfg_body) = send_http(
+        addr,
+        "PUT",
+        "/v1/admin/config",
+        Some(&tok1),
+        Some(r#"{"billing":{"promo_redemption_enabled":{"ios":true,"android":true}}}"#),
+        &[("X-Admin-Secret", "strict-admin-secret")],
+    );
+    assert_eq!(st_cfg, 200, "cfg={cfg_body}");
     for (idx, ip) in ["198.51.100.1", "198.51.100.2", "198.51.100.3"]
         .into_iter()
         .enumerate()

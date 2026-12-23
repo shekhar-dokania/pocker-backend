@@ -89,8 +89,12 @@ pub struct ServerConfig {
     pub jwt_issuer: String,
     /// Hex-encoded 32-byte WAL encryption master key (`POKER_WAL_MASTER_KEY_HEX`).
     pub wal_master_key_hex: Option<String>,
+    /// Comma-separated WAL encryption keyring `<key_id>:<64-hex>,...` (`POKER_WAL_KEYRING_HEX`, first entry is active).
+    pub wal_keyring_hex: Option<String>,
     /// WAL encryption key id (`POKER_WAL_KEY_ID`, default `1`).
     pub wal_key_id: u32,
+    /// Optional dedicated secret/hex key for deleted-identity HMAC tombstones (`POKER_TOMBSTONE_HMAC_KEY`).
+    pub tombstone_hmac_key: Option<String>,
     /// Allowed CORS origins (`POKER_CORS_ORIGINS`, comma-separated).
     pub cors_allowed_origins: Vec<String>,
     /// Per-IP HTTP API rate limit per minute (`POKER_RATE_LIMIT_RPM`).
@@ -217,7 +221,15 @@ impl fmt::Debug for ServerConfig {
                 "wal_master_key_hex",
                 &self.wal_master_key_hex.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "wal_keyring_hex",
+                &self.wal_keyring_hex.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("wal_key_id", &self.wal_key_id)
+            .field(
+                "tombstone_hmac_key",
+                &self.tombstone_hmac_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("rate_limit_rpm", &self.rate_limit_rpm)
             .field("shutdown_grace_secs", &self.shutdown_grace_secs)
@@ -330,7 +342,9 @@ impl ServerConfig {
             jwt_secret: "local-dev-insecure-jwt-secret-change-in-prod".to_owned(),
             jwt_issuer: "poker-backend".to_owned(),
             wal_master_key_hex: None,
+            wal_keyring_hex: None,
             wal_key_id: 1,
+            tombstone_hmac_key: None,
             cors_allowed_origins: vec!["*".to_owned()],
             rate_limit_rpm: 600,
             shutdown_grace_secs: 5,
@@ -441,7 +455,9 @@ impl ServerConfig {
         let jwt_issuer =
             non_empty("POKER_JWT_ISSUER").unwrap_or_else(|| "poker-backend".to_owned());
         let wal_master_key_hex = non_empty("POKER_WAL_MASTER_KEY_HEX");
+        let wal_keyring_hex = non_empty("POKER_WAL_KEYRING_HEX");
         let wal_key_id = parse_u32_env(non_empty("POKER_WAL_KEY_ID"), "POKER_WAL_KEY_ID", 1)?;
+        let tombstone_hmac_key = non_empty("POKER_TOMBSTONE_HMAC_KEY");
 
         let cors_allowed_origins = non_empty("POKER_CORS_ORIGINS")
             .map(|raw| {
@@ -581,7 +597,9 @@ impl ServerConfig {
             jwt_secret,
             jwt_issuer,
             wal_master_key_hex,
+            wal_keyring_hex,
             wal_key_id,
+            tombstone_hmac_key,
             cors_allowed_origins,
             rate_limit_rpm,
             shutdown_grace_secs,
@@ -684,6 +702,37 @@ impl ServerConfig {
                 return Err(ConfigError::InvalidValue {
                     key: "POKER_WAL_MASTER_KEY_HEX",
                     reason: "must be 64 hexadecimal characters (32 bytes)".to_owned(),
+                });
+            }
+        }
+        if let Some(ring) = &self.wal_keyring_hex {
+            let mut count = 0usize;
+            for raw in ring.split(',') {
+                let entry = raw.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let Some((id_s, hex_s)) = entry.split_once(':') else {
+                    return Err(ConfigError::InvalidValue {
+                        key: "POKER_WAL_KEYRING_HEX",
+                        reason: "entries must be '<key_id>:<64-hex>'".to_owned(),
+                    });
+                };
+                if id_s.trim().parse::<u32>().is_err()
+                    || hex_s.trim().len() != 64
+                    || !hex_s.trim().bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(ConfigError::InvalidValue {
+                        key: "POKER_WAL_KEYRING_HEX",
+                        reason: "entries must be '<u32>:<64-hex>'".to_owned(),
+                    });
+                }
+                count += 1;
+            }
+            if count == 0 {
+                return Err(ConfigError::InvalidValue {
+                    key: "POKER_WAL_KEYRING_HEX",
+                    reason: "must contain at least one key entry".to_owned(),
                 });
             }
         }

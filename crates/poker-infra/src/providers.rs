@@ -804,9 +804,9 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let email_verified = match provider {
-                OidcProvider::Facebook => {
-                    parse_boolish(&claims["email_verified"]) || email.is_some()
-                }
+                // SEC-06: Facebook does not cryptographically attest email verification for
+                // cross-provider linking; never trust email presence or email_verified from FB.
+                OidcProvider::Facebook => false,
                 OidcProvider::Google | OidcProvider::Apple => {
                     parse_boolish(&claims["email_verified"])
                 }
@@ -1198,7 +1198,8 @@ impl SocialAuthVerifierPort for JwksOidcVerifier {
             Ok(OidcClaims {
                 provider: OidcProvider::Facebook,
                 subject: me_id.to_owned(),
-                email_verified: email.is_some(),
+                // SEC-06: Never infer email_verified from presence of Facebook Graph /me email.
+                email_verified: false,
                 email,
                 display_name,
                 is_private_relay: false,
@@ -3230,4 +3231,132 @@ fn parse_x509_cert(der: &[u8]) -> Result<ParsedCert<'_>, String> {
         spki_key_bytes,
         is_ca,
     })
+}
+
+#[cfg(test)]
+mod sec06_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_server(routes: Vec<(&'static str, String)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = routes
+                    .iter()
+                    .find(|(prefix, _)| path.starts_with(prefix))
+                    .map(|(_, b)| b.as_str())
+                    .unwrap_or("{}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn facebook_graph_never_marks_email_verified() {
+        let base = spawn_mock_server(vec![
+            (
+                "/debug_token",
+                r#"{"data":{"is_valid":true,"app_id":"fb-app-1","user_id":"fb-user-99","expires_at":4102444800}}"#.to_owned(),
+            ),
+            (
+                "/me",
+                r#"{"id":"fb-user-99","name":"Victim Spoof","email":"victim@example.com"}"#.to_owned(),
+            ),
+        ])
+        .await;
+
+        let verifier = JwksOidcVerifier::new(OidcVerifierConfig {
+            facebook_app_id: Some("fb-app-1".to_owned()),
+            facebook_app_secret: Some("fb-secret".to_owned()),
+            facebook_graph_base_url: base,
+            ..Default::default()
+        });
+
+        let claims = verifier
+            .verify_facebook_access_token("dummy-fb-access-token")
+            .await
+            .expect("verify fb token");
+        assert_eq!(claims.provider, OidcProvider::Facebook);
+        assert_eq!(claims.subject, "fb-user-99");
+        assert_eq!(claims.email.as_deref(), Some("victim@example.com"));
+        assert!(
+            !claims.email_verified,
+            "SEC-06: Facebook Graph email must NEVER be treated as verified"
+        );
+    }
+
+    #[tokio::test]
+    async fn facebook_oidc_never_marks_email_verified_even_when_claim_true() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+        let y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
+        let jwks = format!(
+            r#"{{"keys":[{{"kty":"EC","crv":"P-256","kid":"k1","use":"sig","alg":"ES256","x":"{x}","y":"{y}"}}]}}"#
+        );
+        let jwks_url = spawn_mock_server(vec![("/jwks", jwks)]).await;
+
+        let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT","kid":"k1"}"#);
+        let payload = serde_json::json!({
+            "iss": "https://www.facebook.com",
+            "aud": "fb-app-1",
+            "sub": "fb-oidc-123",
+            "email": "victim@example.com",
+            "email_verified": true,
+            "name": "FB Attacker",
+            "exp": 4102444800u64,
+        });
+        let p_b64 = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+        let signing_input = format!("{hdr}.{p_b64}");
+        let sig = kp.sign(&rng, signing_input.as_bytes()).unwrap();
+        let jwt = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
+
+        let verifier = JwksOidcVerifier::new(OidcVerifierConfig {
+            facebook_app_id: Some("fb-app-1".to_owned()),
+            facebook_jwks_url: format!("{jwks_url}/jwks"),
+            ..Default::default()
+        });
+
+        let claims = verifier
+            .verify_id_token(OidcProvider::Facebook, &jwt)
+            .await
+            .expect("verify fb oidc");
+        assert_eq!(claims.provider, OidcProvider::Facebook);
+        assert_eq!(claims.email.as_deref(), Some("victim@example.com"));
+        assert!(
+            !claims.email_verified,
+            "SEC-06: Facebook OIDC email_verified must always be forced false"
+        );
+    }
 }

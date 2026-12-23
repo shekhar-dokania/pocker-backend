@@ -856,7 +856,15 @@ fn mtt_27_player_3_table_pko_balancing_breaking_and_conservation() {
         .map(|r| r["finish_rank"].as_u64().unwrap())
         .collect();
     ranks.sort_unstable();
-    assert_eq!(ranks, (1..=27).collect::<Vec<_>>());
+    // SEC-10: Standard TDA competition ranking allows tied simultaneous busts
+    // (e.g., [1, 2, 3, 3, 3, 6, ...]); verify exact competition-rank progression.
+    assert_eq!(ranks[0], 1, "ranks={ranks:?}");
+    for idx in 1..ranks.len() {
+        assert!(
+            ranks[idx] == ranks[idx - 1] || ranks[idx] == (idx as u64) + 1,
+            "invalid TDA competition rank progression at idx={idx}: {ranks:?}"
+        );
+    }
     let total_kos: u64 = rankings.iter().map(|r| r["knockouts"].as_u64().unwrap()).sum();
     assert!(
         total_kos >= 27,

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use poker_auth::crypto::{generate_opaque_token, sha256};
+use poker_auth::crypto::{generate_opaque_token, hex_encode, hmac_sha256, sha256};
 use poker_auth::{
     sign_jwt, verify_jwt, AppleRevocationEvent, AppleRevocationEventType, AuthClaims, AuthError,
     AuthPort, BoxFuture, Clock, ConnId, JwtConfig, SystemClock, TableId, Timestamp, TokenPair,
@@ -39,24 +39,85 @@ pub struct PgSocialUserProfile {
     pub avatar_id: Option<String>,
     /// Whether the account is globally suspended.
     pub globally_suspended: bool,
+    /// Whether this account's identity matches a previously deleted identity tombstone (SEC-08).
+    pub identity_tombstoned: bool,
 }
 
 /// PostgreSQL-backed authentication & 18+ gameplay eligibility repository.
 pub struct PgAuthRepo {
     pool: PgPool,
     jwt: JwtConfig,
+    /// Dedicated HMAC-SHA256 key for irreversible deleted-identity tombstones (SEC-08).
+    tombstone_hmac_key: [u8; 32],
     /// Optional local fallback cache for active table devices when Redis is not mounted.
     local_devices: Mutex<HashMap<(UserId, TableId), ConnId>>,
 }
 
 impl PgAuthRepo {
     /// Construct a new [`PgAuthRepo`] backed by `pool` and `jwt`.
+    ///
+    /// By default derives a domain-separated tombstone HMAC subkey from `jwt.secret`.
+    /// Production deployments may override it with `POKER_TOMBSTONE_HMAC_KEY` via
+    /// [`Self::with_tombstone_hmac_key`].
     pub fn new(pool: PgPool, jwt: JwtConfig) -> Self {
+        let tombstone_hmac_key = hmac_sha256(&jwt.secret, b"poker-tombstone-hmac-v1");
         Self {
             pool,
             jwt,
+            tombstone_hmac_key,
             local_devices: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Override the HMAC-SHA256 key used for deleted-identity tombstones (SEC-08).
+    pub fn with_tombstone_hmac_key(mut self, key: [u8; 32]) -> Self {
+        self.tombstone_hmac_key = key;
+        self
+    }
+
+    /// Derive a 256-bit tombstone HMAC key from an env-supplied secret string (64-char hex
+    /// decoded directly; otherwise domain-separated HMAC-SHA256).
+    pub fn derive_tombstone_key(secret: &str) -> [u8; 32] {
+        let trimmed = secret.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut out = [0u8; 32];
+            let mut ok = true;
+            for (i, slot) in out.iter_mut().enumerate() {
+                match u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16) {
+                    Ok(b) => *slot = b,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return out;
+            }
+        }
+        hmac_sha256(b"poker-tombstone-hmac-v1", trimmed.as_bytes())
+    }
+
+    fn identity_hmac_hex(&self, provider: &str, subject: &str) -> String {
+        let canonical = format!(
+            "{}:{}",
+            provider.trim().to_ascii_lowercase(),
+            subject.trim()
+        );
+        hex_encode(&hmac_sha256(&self.tombstone_hmac_key, canonical.as_bytes()))
+    }
+
+    /// Returns `true` if `user_id` is flagged as matching a previously deleted identity tombstone.
+    pub async fn is_identity_tombstoned(&self, user_id: UserId) -> Result<bool, AuthError> {
+        let flagged: Option<bool> =
+            sqlx::query_scalar("SELECT identity_tombstoned FROM users WHERE user_id = $1")
+                .bind(user_id.0 as i64)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg check identity tombstone: {e}"))
+                })?;
+        Ok(flagged.unwrap_or(false))
     }
 
     /// Create or load an authenticated user by `(provider, subject)` inside a transaction.
@@ -202,9 +263,21 @@ impl PgAuthRepo {
             return Ok((UserId(uid as u64), false));
         }
 
-        // Auto-link across social providers when both accounts share a verified, non-relay email.
-        let is_social_provider = matches!(provider, "google" | "apple" | "facebook");
-        if is_social_provider && effective_email_verified && !is_private_relay {
+        // Auto-link across social providers only for providers that cryptographically attest
+        // verified email (SEC-06: never auto-link Facebook).
+        let identity_hmac = self.identity_hmac_hex(provider, subject);
+        let is_tombstoned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM deleted_identity_tombstones WHERE identity_hmac = $1)",
+        )
+        .bind(&identity_hmac)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg check tombstone table: {e}"))
+        })?;
+
+        let is_verified_email_provider = matches!(provider, "google" | "apple");
+        if is_verified_email_provider && effective_email_verified && !is_private_relay {
             if let Some(ref norm_email) = normalized_email {
                 let matched_by_email = sqlx::query(
                     "SELECT user_id
@@ -212,7 +285,7 @@ impl PgAuthRepo {
                      WHERE LOWER(BTRIM(email)) = $1
                        AND email_verified = TRUE
                        AND is_private_relay = FALSE
-                       AND provider IN ('google', 'apple', 'facebook')
+                       AND provider IN ('google', 'apple')
                      ORDER BY user_id ASC
                      LIMIT 1",
                 )
@@ -247,6 +320,20 @@ impl PgAuthRepo {
                         AuthError::InvalidComplianceInput(format!("pg insert linked binding: {e}"))
                     })?;
 
+                    if is_tombstoned {
+                        sqlx::query(
+                            "UPDATE users SET identity_tombstoned = TRUE WHERE user_id = $1",
+                        )
+                        .bind(existing_uid)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| {
+                            AuthError::InvalidComplianceInput(format!(
+                                "pg mark linked user tombstoned: {e}"
+                            ))
+                        })?;
+                    }
+
                     tx.commit().await.map_err(|e| {
                         AuthError::InvalidComplianceInput(format!("pg commit: {e}"))
                     })?;
@@ -264,12 +351,13 @@ impl PgAuthRepo {
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get next_id: {e}")))?;
 
         sqlx::query(
-            "INSERT INTO users (user_id, display_name, age_verified_18_plus, globally_suspended, created_at_secs)
-             VALUES ($1, $2, FALSE, FALSE, $3)",
+            "INSERT INTO users (user_id, display_name, age_verified_18_plus, globally_suspended, identity_tombstoned, created_at_secs)
+             VALUES ($1, $2, FALSE, FALSE, $4, $3)",
         )
         .bind(new_uid)
         .bind(display_name)
         .bind(now_secs.as_secs() as i64)
+        .bind(is_tombstoned)
         .execute(&mut *tx)
         .await
         .map_err(|e| AuthError::InvalidComplianceInput(format!("pg insert user: {e}")))?;
@@ -534,13 +622,13 @@ impl PgAuthRepo {
         Ok(())
     }
 
-    /// Fetch `(display_name, age_verified_18_plus, avatar_id, globally_suspended)` for an existing user.
+    /// Fetch `(display_name, age_verified_18_plus, avatar_id, globally_suspended, identity_tombstoned)` for an existing user.
     pub async fn get_user_auth_profile(
         &self,
         user_id: UserId,
     ) -> Result<PgSocialUserProfile, AuthError> {
         let row = sqlx::query(
-            "SELECT display_name, age_verified_18_plus, avatar_id, globally_suspended
+            "SELECT display_name, age_verified_18_plus, avatar_id, globally_suspended, identity_tombstoned
              FROM users WHERE user_id = $1",
         )
         .bind(user_id.0 as i64)
@@ -563,12 +651,14 @@ impl PgAuthRepo {
         let globally_suspended: bool = row
             .try_get("globally_suspended")
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg suspended col: {e}")))?;
+        let identity_tombstoned: bool = row.try_get("identity_tombstoned").unwrap_or(false);
 
         Ok(PgSocialUserProfile {
             display_name,
             age_verified_18_plus,
             avatar_id,
             globally_suspended,
+            identity_tombstoned,
         })
     }
 
@@ -1109,6 +1199,38 @@ impl PgAuthRepo {
             .await
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg delete rts: {e}")))?;
 
+        // SEC-08: Record irreversible keyed HMAC tombstones before deleting auth_bindings
+        // so delete-and-recreate cannot farm starter credits, promos, or free trials.
+        let binding_rows = sqlx::query(
+            "SELECT provider, provider_subject FROM auth_bindings WHERE user_id = $1",
+        )
+        .bind(uid_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg select bindings for tombstone: {e}"))
+        })?;
+        for row in binding_rows {
+            let prov: String = row.try_get("provider").map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg tombstone provider col: {e}"))
+            })?;
+            let subj: String = row.try_get("provider_subject").map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg tombstone subject col: {e}"))
+            })?;
+            let h = self.identity_hmac_hex(&prov, &subj);
+            sqlx::query(
+                "INSERT INTO deleted_identity_tombstones (identity_hmac)
+                 VALUES ($1)
+                 ON CONFLICT (identity_hmac) DO NOTHING",
+            )
+            .bind(h)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg insert identity tombstone: {e}"))
+            })?;
+        }
+
         sqlx::query("DELETE FROM auth_bindings WHERE user_id = $1")
             .bind(uid_i64)
             .execute(&mut *tx)
@@ -1149,7 +1271,8 @@ impl PgAuthRepo {
         sqlx::query(
             "UPDATE users
              SET avatar_id = NULL,
-                 globally_suspended = TRUE
+                 globally_suspended = TRUE,
+                 identity_tombstoned = TRUE
              WHERE user_id = $1",
         )
         .bind(uid_i64)

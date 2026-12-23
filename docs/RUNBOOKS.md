@@ -28,6 +28,16 @@ Notes:
 
 - **Production project:** `club-poker-prod` (`production` branch, database `neondb`).
 - **Migrations:** live under `poker-backend/migrations/` and run automatically on server boot (`POKER_RUN_MIGRATIONS = "true"` in `fly.toml`).
+  - Migration `0032_security_p0_hardening.sql` deactivates the legacy seeded promo codes (`HOMEGAME10`, `BETA20`, `FRIENDS50`), creates `deleted_identity_tombstones`, and adds `users.identity_tombstoned BOOLEAN NOT NULL DEFAULT FALSE`.
+- **Security & WAL Environment Variables (Wave 1 P0 Hardening):**
+  - `POKER_WAL_KEYRING_HEX`: comma-separated `<key_id>:<64-hex>,...` entries (first entry is active sealing key; trailing entries remain readable for decryption during rotation). Takes precedence over `POKER_WAL_MASTER_KEY_HEX` + `POKER_WAL_KEY_ID`. Key bytes are zeroized on drop.
+  - `POKER_WAL_ALLOW_PLAINTEXT_FALLBACK`: default `false` (fail-closed). Set to `true` **only** during a one-time migration from legacy plaintext `PWS6` snapshots or WAL entries while a WAL cipher is enabled; unset immediately after snapshots rotate to `PWE1`.
+  - `POKER_TOMBSTONE_HMAC_KEY`: optional dedicated secret/64-char hex key for computing irreversible `HMAC-SHA256` digests stored in `deleted_identity_tombstones` on `DELETE /v1/users/me`. If unset, a domain-separated subkey is derived from `POKER_JWT_SECRET`.
+- **Availability & Resource Envelopes (`256 MB` Fly VM):**
+  - `fly.toml` `[http_service.concurrency]` is capped at `hard_limit = 1500`, `soft_limit = 1000`.
+  - `/ws` enforces `1000` global and `10` per-IP concurrent upgrades (`429 ws_connection_limit_exceeded` before upgrade, released on socket drop).
+  - Club ledger PNG exports are zlib-compressed (`flate2`), capped at `200` member rows (`4600px` max height), and guarded by a `Semaphore(2)` (`503 export_busy` after `2s`).
+- **Promo Codes:** `POST /v1/billing/redeem` enforces `remote_config.billing.promo_redemption_enabled` server-side (`403 promo_redemption_disabled` when off). Legacy seeded codes are deactivated by migration `0032`; dev/sandbox must explicitly enable remote config and activate/seed sandbox codes.
 - **Read-only Grafana role:** [infra/grafana/create_readonly_role.sql](../infra/grafana/create_readonly_role.sql).
   - Rotate password anytime in Neon SQL Editor:
     ```sql

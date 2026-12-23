@@ -5,8 +5,11 @@
 //! without adding external dependencies to `poker-wal`.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 
-use poker_core::EngineCommand;
+use poker_core::{EngineCommand, TableId};
+use zeroize::Zeroize;
 
 use crate::types::{WalEntry, WalError, WalPayload};
 
@@ -18,6 +21,76 @@ const MAC_TAG_LEN: usize = 32;
 #[inline]
 pub fn is_sealed_envelope(bytes: &[u8]) -> bool {
     bytes.starts_with(&ENVELOPE_MAGIC)
+}
+
+/// Returns `true` only when the operator explicitly opts into one-time legacy plaintext
+/// WAL/snapshot recovery via `POKER_WAL_ALLOW_PLAINTEXT_FALLBACK=true` (or `1`).
+/// Defaults to `false` (fail-closed) when a [`WalCipher`] is configured.
+#[must_use]
+pub fn plaintext_fallback_allowed() -> bool {
+    std::env::var("POKER_WAL_ALLOW_PLAINTEXT_FALLBACK")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        })
+}
+
+/// Generates a fresh 96-bit cryptographically secure random nonce from OS `/dev/urandom`.
+pub fn fill_csprng_nonce() -> Result<[u8; 12], WalError> {
+    let mut nonce = [0u8; 12];
+    let mut f = File::open("/dev/urandom")
+        .map_err(|e| WalError::Encryption(format!("open /dev/urandom for nonce: {e}")))?;
+    f.read_exact(&mut nonce)
+        .map_err(|e| WalError::Encryption(format!("read /dev/urandom for nonce: {e}")))?;
+    Ok(nonce)
+}
+
+/// Builds the canonical 16-byte AAD binding a sealed WAL entry to `(table_id, wal_seq)`.
+#[inline]
+#[must_use]
+pub fn wal_entry_aad(table_id: TableId, wal_seq: u64) -> [u8; 16] {
+    let mut aad = [0u8; 16];
+    aad[..8].copy_from_slice(&table_id.0.to_le_bytes());
+    aad[8..].copy_from_slice(&wal_seq.to_le_bytes());
+    aad
+}
+
+/// Encrypts and authenticates an encoded WAL entry frame using a fresh 96-bit OS CSPRNG nonce
+/// and AAD `(table_id, wal_seq)`.
+pub fn seal_wal_frame(
+    table_id: TableId,
+    wal_seq: u64,
+    frame: &[u8],
+    cipher: &dyn WalCipher,
+) -> Result<Vec<u8>, WalError> {
+    let aad = wal_entry_aad(table_id, wal_seq);
+    let nonce = fill_csprng_nonce()?;
+    cipher.seal(&aad, nonce, frame)
+}
+
+/// Opens a stored WAL entry frame when `cipher` is enabled.
+///
+/// Sealed `PWE1` frames are authenticated against AAD `(table_id, wal_seq)` and decrypted.
+/// Non-sealed (plaintext) frames fail closed unless `allow_plaintext_fallback` is `true`.
+pub fn open_wal_frame(
+    table_id: TableId,
+    wal_seq: u64,
+    bytes: &[u8],
+    cipher: &dyn WalCipher,
+    allow_plaintext_fallback: bool,
+) -> Result<Vec<u8>, WalError> {
+    if is_sealed_envelope(bytes) {
+        let aad = wal_entry_aad(table_id, wal_seq);
+        cipher.open(&aad, bytes)
+    } else if allow_plaintext_fallback {
+        Ok(bytes.to_vec())
+    } else {
+        Err(WalError::Encryption(format!(
+            "plaintext WAL entry rejected because WAL cipher is enabled (table_id={}, wal_seq={}; set POKER_WAL_ALLOW_PLAINTEXT_FALLBACK=true only for one-time migration)",
+            table_id.0, wal_seq
+        )))
+    }
 }
 
 /// Identifier of the symmetric data encryption key used to seal an envelope.
@@ -34,10 +107,19 @@ pub trait KmsKeyProvider: Send + Sync {
 }
 
 /// In-memory KMS key ring for tests and single-node development.
+/// Zeroizes all stored 256-bit key material on drop.
 #[derive(Clone, Debug)]
 pub struct InMemoryKmsKeyProvider {
     active: KeyId,
     keys: HashMap<KeyId, [u8; 32]>,
+}
+
+impl Drop for InMemoryKmsKeyProvider {
+    fn drop(&mut self) {
+        for key in self.keys.values_mut() {
+            key.zeroize();
+        }
+    }
 }
 
 impl InMemoryKmsKeyProvider {
@@ -103,11 +185,13 @@ impl<K: KmsKeyProvider> ChaCha20HmacCipher<K> {
 
 impl<K: KmsKeyProvider> WalCipher for ChaCha20HmacCipher<K> {
     fn seal(&self, aad: &[u8], nonce: [u8; 12], plaintext: &[u8]) -> Result<Vec<u8>, WalError> {
-        let (key_id, master_key) = self.kms.active_key()?;
-        let (enc_key, mac_key) = derive_subkeys(&master_key);
+        let (key_id, mut master_key) = self.kms.active_key()?;
+        let (mut enc_key, mut mac_key) = derive_subkeys(&master_key);
+        master_key.zeroize();
 
         let mut ciphertext = plaintext.to_vec();
         chacha20_xor(&enc_key, &nonce, 1, &mut ciphertext);
+        enc_key.zeroize();
 
         let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + ciphertext.len() + MAC_TAG_LEN);
         out.extend_from_slice(&ENVELOPE_MAGIC);
@@ -116,6 +200,7 @@ impl<K: KmsKeyProvider> WalCipher for ChaCha20HmacCipher<K> {
         out.extend_from_slice(&ciphertext);
 
         let tag = compute_envelope_mac(&mac_key, aad, &out);
+        mac_key.zeroize();
         out.extend_from_slice(&tag);
         Ok(out)
     }
@@ -140,15 +225,19 @@ impl<K: KmsKeyProvider> WalCipher for ChaCha20HmacCipher<K> {
         let header_and_ct = &envelope[..mac_offset];
         let provided_tag = &envelope[mac_offset..];
 
-        let master_key = self.kms.get_key(key_id)?;
-        let (enc_key, mac_key) = derive_subkeys(&master_key);
+        let mut master_key = self.kms.get_key(key_id)?;
+        let (mut enc_key, mut mac_key) = derive_subkeys(&master_key);
+        master_key.zeroize();
         let expected_tag = compute_envelope_mac(&mac_key, aad, header_and_ct);
+        mac_key.zeroize();
         if !ct_eq(&expected_tag, provided_tag) {
+            enc_key.zeroize();
             return Err(WalError::Encryption("HMAC authentication tag mismatch".into()));
         }
 
         let mut plaintext = header_and_ct[ENVELOPE_HEADER_LEN..].to_vec();
         chacha20_xor(&enc_key, &nonce, 1, &mut plaintext);
+        enc_key.zeroize();
         Ok(plaintext)
     }
 }

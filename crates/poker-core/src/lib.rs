@@ -21,7 +21,8 @@ pub use types::{
     BetAction, BombPotRule, ClubId, CompletedHandRecord, EngineCommand, EngineError, EngineEvent,
     GrantId, HandId, HandParticipantRecord, HandSeedProof, HandTimelineEntry, PendingBlinds,
     PlayerView, Pot, PotAwardDetail, PreAction, ProjectedHoleCards, SeatView, SeedContribution,
-    ShowMask, ShowdownEvalDetail, StraddleKind, Street, TableConfig, TableId, TablePhase,
+    ShowMask, ShowdownEvalDetail, StackGrantSource, StraddleKind, Street, TableConfig, TableId,
+    TablePhase,
     TimelineEventKind, UserId, Variant, CONSECUTIVE_TIMEOUTS_FOR_SITOUT, DEFAULT_RIT_OFFER_MS,
     DEFAULT_WAITLIST_CLAIM_MS, OFFLINE_HANDS_FOR_SITOUT,
 };
