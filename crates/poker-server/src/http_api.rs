@@ -5908,11 +5908,20 @@ async fn get_table_ledger_handler(
         };
         let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
         let club_name = resolve_club_name(&state, meta.club_id, &mut club_names).await;
-        let show_club_pool = match meta.club_id {
-            Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
-            None => false,
-        };
+        let is_host_or_manager = meta.owner_id.0 == claims.sub.0
+            || match meta.club_id {
+                Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
+                None => false,
+            };
+        let club_pool_active = view.config.club_pool_bps > 0 || snap.club_pool_collected > 0;
+        let show_club_pool = is_host_or_manager;
+        let show_summary_totals = !club_pool_active || is_host_or_manager;
         let pool_chips = if show_club_pool { snap.club_pool_collected } else { 0 };
+        let net_check = if show_summary_totals {
+            (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64
+        } else {
+            0
+        };
         let mut resp = serde_json::json!({
             "table_id": tid.0,
             "table_name": meta.table_name,
@@ -5927,7 +5936,8 @@ async fn get_table_ledger_handler(
             "terminated_at_ms": serde_json::Value::Null,
             "total_buy_in": total_buy_in,
             "total_chips_out": total_chips_out,
-            "net_check": (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64,
+            "net_check": net_check,
+            "show_summary_totals": show_summary_totals,
             "rows": rows,
         });
         if show_club_pool {
@@ -5975,11 +5985,20 @@ async fn get_table_ledger_handler(
             let rows = aggregate_table_ledger_rows(&entries);
             let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
             let club_name = resolve_club_name(&state, rec.club_id, &mut club_names).await;
-            let show_club_pool = match rec.club_id {
-                Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
-                None => false,
-            };
+            let is_host_or_manager = rec.owner_id.0 == claims.sub.0
+                || match rec.club_id {
+                    Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
+                    None => false,
+                };
+            let club_pool_active = rec.config.club_pool_bps > 0 || rec.club_pool_collected > 0;
+            let show_club_pool = is_host_or_manager;
+            let show_summary_totals = !club_pool_active || is_host_or_manager;
             let pool_chips = if show_club_pool { rec.club_pool_collected } else { 0 };
+            let net_check = if show_summary_totals {
+                (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64
+            } else {
+                0
+            };
             let mut resp = serde_json::json!({
                 "table_id": rec.table_id.0,
                 "table_name": rec.table_name,
@@ -5994,7 +6013,8 @@ async fn get_table_ledger_handler(
                 "terminated_at_ms": rec.terminated_at_ms,
                 "total_buy_in": total_buy_in,
                 "total_chips_out": total_chips_out,
-                "net_check": (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64,
+                "net_check": net_check,
+                "show_summary_totals": show_summary_totals,
                 "rows": rows,
             });
             if show_club_pool {
@@ -6018,11 +6038,20 @@ async fn get_table_ledger_handler(
         let rows = aggregate_table_ledger_rows(&rec.sessions);
         let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
         let club_name = resolve_club_name(&state, rec.meta.club_id, &mut club_names).await;
-        let show_club_pool = match rec.meta.club_id {
-            Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
-            None => false,
-        };
+        let is_host_or_manager = rec.meta.owner_id.0 == claims.sub.0
+            || match rec.meta.club_id {
+                Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
+                None => false,
+            };
+        let club_pool_active = rec.config.club_pool_bps > 0 || rec.club_pool_collected > 0;
+        let show_club_pool = is_host_or_manager;
+        let show_summary_totals = !club_pool_active || is_host_or_manager;
         let pool_chips = if show_club_pool { rec.club_pool_collected } else { 0 };
+        let net_check = if show_summary_totals {
+            (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64
+        } else {
+            0
+        };
         let mut resp = serde_json::json!({
             "table_id": rec.meta.table_id.0,
             "table_name": rec.meta.table_name,
@@ -6037,7 +6066,8 @@ async fn get_table_ledger_handler(
             "terminated_at_ms": rec.terminated_at_ms,
             "total_buy_in": total_buy_in,
             "total_chips_out": total_chips_out,
-            "net_check": (total_chips_out.saturating_add(pool_chips)) as i64 - total_buy_in as i64,
+            "net_check": net_check,
+            "show_summary_totals": show_summary_totals,
             "rows": rows,
         });
         if show_club_pool {
@@ -6366,6 +6396,7 @@ async fn combined_club_ledger_handler(
     let mut total_buy_in: u64 = 0;
     let mut total_chips_out: u64 = 0;
     let mut total_club_pool_chips: u64 = 0;
+    let mut any_club_pool_active = false;
 
     for tid_u64 in table_ids {
         let tid = poker_core::TableId(tid_u64);
@@ -6379,6 +6410,7 @@ async fn combined_club_ledger_handler(
             terminated_at_ms,
             entries,
             tbl_pool_chips,
+            tbl_pool_bps,
         ) = if let Some(meta) = state.handle.table_metadata(tid) {
             if meta.club_id != Some(ClubId(club_id)) || meta.is_quick_seat {
                 return Err(ApiError::new(
@@ -6429,6 +6461,7 @@ async fn combined_club_ledger_handler(
                 None,
                 entries,
                 snap.club_pool_collected,
+                view.config.club_pool_bps,
             )
         } else if let Some(rec) = match &state.pg_tables {
             Some(pg_tables) => pg_tables.get_table_record(tid).await.ok().flatten(),
@@ -6471,6 +6504,7 @@ async fn combined_club_ledger_handler(
                 rec.terminated_at_ms,
                 entries,
                 rec.club_pool_collected,
+                rec.config.club_pool_bps,
             )
         } else if let Some(rec) = state.handle.get_terminated_table_in_memory(tid) {
             if rec.meta.club_id != Some(ClubId(club_id)) || rec.meta.is_quick_seat {
@@ -6490,6 +6524,7 @@ async fn combined_club_ledger_handler(
                 Some(rec.terminated_at_ms),
                 rec.sessions,
                 rec.club_pool_collected,
+                rec.config.club_pool_bps,
             )
         } else {
             return Err(ApiError::new(
@@ -6506,6 +6541,9 @@ async fn combined_club_ledger_handler(
         let tbl_hands: u64 = entries.iter().map(|e| e.hands_played as u64).sum();
         total_buy_in = total_buy_in.saturating_add(tbl_in);
         total_chips_out = total_chips_out.saturating_add(tbl_out);
+        if tbl_pool_bps > 0 || tbl_pool_chips > 0 {
+            any_club_pool_active = true;
+        }
         if show_club_pool {
             total_club_pool_chips = total_club_pool_chips.saturating_add(tbl_pool_chips);
         }
@@ -6587,6 +6625,12 @@ async fn combined_club_ledger_handler(
         })
         .collect();
 
+    let show_summary_totals = !any_club_pool_active || show_club_pool;
+    let net_check = if show_summary_totals {
+        (total_chips_out.saturating_add(total_club_pool_chips)) as i64 - total_buy_in as i64
+    } else {
+        0
+    };
     let mut resp = serde_json::json!({
         "club_id": club_id,
         "club_name": club_name,
@@ -6594,7 +6638,8 @@ async fn combined_club_ledger_handler(
         "has_live_tables": has_live_tables,
         "total_buy_in": total_buy_in,
         "total_chips_out": total_chips_out,
-        "net_check": (total_chips_out.saturating_add(total_club_pool_chips)) as i64 - total_buy_in as i64,
+        "net_check": net_check,
+        "show_summary_totals": show_summary_totals,
         "tables": table_summaries,
         "rows": player_rows,
     });
