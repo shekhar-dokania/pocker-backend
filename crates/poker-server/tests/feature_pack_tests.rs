@@ -295,7 +295,7 @@ fn auto_table_name_generation_and_roe_variant_over_http_and_ws() {
     let (p2_uid, p2_jwt) = create_verified_user(&auth, &sms, "+15550008102", "P2");
     billing.seed_balance(poker_billing::UserId::from(host_uid.0.to_string()), 5_000);
 
-    // 1. Launch standalone ROE table with omitted table_name -> auto-generated `"ROE 10/20 • HH:MM UTC"`
+    // 1. Launch standalone ROE table with omitted table_name -> readable `"<Weekday> <TimeOfDay> Mixed"`
     let (st, created) = send_http_json(
         addr,
         "POST",
@@ -330,8 +330,18 @@ fn auto_table_name_generation_and_roe_variant_over_http_and_ws() {
     );
     assert_eq!(st_v, 200);
     let tname = meta_json["table_name"].as_str().unwrap();
-    assert!(tname.starts_with("ROE 10/20 • "), "got table_name: {tname}");
-    assert!(tname.ends_with(" UTC"), "got table_name: {tname}");
+    let tparts: Vec<&str> = tname.split(' ').collect();
+    assert_eq!(tparts.len(), 3, "got table_name: {tname}");
+    assert!(
+        ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+            .contains(&tparts[0]),
+        "got table_name: {tname}"
+    );
+    assert!(
+        ["Morning", "Afternoon", "Evening", "Night"].contains(&tparts[1]),
+        "got table_name: {tname}"
+    );
+    assert_eq!(tparts[2], "Mixed", "got table_name: {tname}");
     assert_eq!(meta_json["variant"], "ROE");
     assert_eq!(meta_json["is_roe"], true);
     assert_eq!(meta_json["require_buyin_approval"], true);
@@ -355,7 +365,7 @@ fn auto_table_name_generation_and_roe_variant_over_http_and_ws() {
         "deep link HTML mismatch: {html_dl}"
     );
 
-    // 2. Club table with blank table_name -> auto-generated `"PLO4 25/50 • HH:MM UTC"`; explicit name preserved
+    // 2. Club table with blank table_name -> readable `"<Weekday> <TimeOfDay> Omaha"`; explicit name preserved
     let (club, _) = block_on(clubs.create_club(host_uid, "ROE Club", "Host")).unwrap();
     let (st_c1, club_tbl1) = send_http_json(
         addr,
@@ -387,7 +397,18 @@ fn auto_table_name_generation_and_roe_variant_over_http_and_ws() {
         None,
     );
     let cname1 = club_view1["table_name"].as_str().unwrap();
-    assert!(cname1.starts_with("PLO4 25/50 • ") && cname1.ends_with(" UTC"));
+    let cparts1: Vec<&str> = cname1.split(' ').collect();
+    assert_eq!(cparts1.len(), 3, "got table_name: {cname1}");
+    assert!(
+        ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+            .contains(&cparts1[0]),
+        "got table_name: {cname1}"
+    );
+    assert!(
+        ["Morning", "Afternoon", "Evening", "Night"].contains(&cparts1[1]),
+        "got table_name: {cname1}"
+    );
+    assert_eq!(cparts1[2], "Omaha", "got table_name: {cname1}");
     assert_eq!(club_view1["variant"], "PLO4");
     assert_eq!(club_view1["timebank_max_chips"], 0);
 

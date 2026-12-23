@@ -51,6 +51,8 @@ pub enum LedgerError {
         /// Forbidden token detected in the output.
         token: &'static str,
     },
+    /// Unexpected storage or decoding failure.
+    Storage(String),
 }
 
 impl fmt::Display for LedgerError {
@@ -89,6 +91,7 @@ impl fmt::Display for LedgerError {
             Self::ForbiddenFiatTerminology { token } => {
                 write!(f, "forbidden fiat terminology detected: '{token}'")
             }
+            Self::Storage(msg) => write!(f, "ledger storage error: {msg}"),
         }
     }
 }

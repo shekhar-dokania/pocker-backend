@@ -19,10 +19,10 @@ use poker_infra::{
 use poker_ledger::InMemoryClubLedger;
 use poker_pg::{
     connect_and_migrate, PgAuthRepo, PgBillingRepo, PgClubRepo, PgHistoryRepo, PgLedgerRepo,
-    PgNotificationRepo, PgPoolConfig, PgRemoteConfigRepo, PgTableRepo, PgWalStore,
+    PgNotificationRepo, PgPoolConfig, PgRemoteConfigRepo, PgStatsRepo, PgTableRepo, PgWalStore,
 };
 use poker_server::{
-    init_prometheus, init_tracing, now_ms, InMemoryNotificationStore, NotificationHub,
+    init_prometheus, init_tracing, now_ms, now_secs, InMemoryNotificationStore, NotificationHub,
     NotificationStore, PgNotificationStore, PgPoolStatsProbe, PokerServer, ProductionExtras,
     ReadinessProbe, RegionDirectory, ServerConfig, ServerServices, TableNotificationEvent,
     TableNotificationHook,
@@ -287,7 +287,35 @@ async fn build_production_services(
         let pg_tables = Arc::new(PgTableRepo::new(pool.clone()));
         let pg_ledger = Arc::new(PgLedgerRepo::new(pool.clone()));
         let pg_billing = Arc::new(PgBillingRepo::new(pool.clone(), Arc::clone(&verifier) as _));
-        let pg_history = Arc::new(PgHistoryRepo::new(pool.clone(), RetentionPolicy::default()));
+        let pg_stats = Arc::new(PgStatsRepo::new(pool.clone()));
+        let pg_history = Arc::new(PgHistoryRepo::with_stats(
+            pool.clone(),
+            RetentionPolicy::default(),
+            Arc::clone(&pg_stats),
+        ));
+        let backfill_stats = Arc::clone(&pg_stats);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut total = 0usize;
+            loop {
+                match backfill_stats.backfill_unprocessed_hands(200).await {
+                    Ok(0) => {
+                        if total > 0 {
+                            tracing::info!(total, "completed player stats backfill");
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        total += n;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "player stats backfill paused after error");
+                        break;
+                    }
+                }
+            }
+        });
         let retention_repo = Arc::clone(&pg_history);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -363,6 +391,37 @@ async fn build_production_services(
                         }
                     }
                 }
+                if ev.kind == "TABLE_BUYIN_DECISION" {
+                    if let Some(tid) = ev.table_id {
+                        let label = if ev.title.ends_with("Approved") {
+                            "Approved"
+                        } else {
+                            "Rejected"
+                        };
+                        let _ = hub
+                            .resolve_by_table(
+                                tid,
+                                &["TABLE_BUYIN_REQUEST"],
+                                None,
+                                label,
+                                now_secs() as i64,
+                            )
+                            .await;
+                        if ev.title.starts_with("Buy-In Approved") {
+                            if let Some(&seated_uid) = recipients.first() {
+                                let _ = hub
+                                    .resolve_by_table(
+                                        tid,
+                                        &["CLUB_TABLE_STARTED"],
+                                        Some(seated_uid),
+                                        "Seated",
+                                        now_secs() as i64,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
                 if let Some(excluded) = ev.exclude_user_id {
                     recipients.retain(|&uid| uid != excluded);
                 }
@@ -428,6 +487,8 @@ async fn build_production_services(
             pg_remote_config: Some(pg_remote_config),
             pg_tournaments: Some(pg_tournaments),
             tournament_manager: None,
+            pg_stats: Some(pg_stats),
+            stats_service: None,
             readiness_probe: Some(readiness),
             pg_pool_stats: Some(pg_pool_stats),
             redis_leases,
@@ -449,6 +510,37 @@ async fn build_production_services(
             let hub = Arc::clone(&notify_hub_for_actor);
             tokio::spawn(async move {
                 let mut recipients = ev.recipient_user_ids;
+                if ev.kind == "TABLE_BUYIN_DECISION" {
+                    if let Some(tid) = ev.table_id {
+                        let label = if ev.title.ends_with("Approved") {
+                            "Approved"
+                        } else {
+                            "Rejected"
+                        };
+                        let _ = hub
+                            .resolve_by_table(
+                                tid,
+                                &["TABLE_BUYIN_REQUEST"],
+                                None,
+                                label,
+                                now_secs() as i64,
+                            )
+                            .await;
+                        if ev.title.starts_with("Buy-In Approved") {
+                            if let Some(&seated_uid) = recipients.first() {
+                                let _ = hub
+                                    .resolve_by_table(
+                                        tid,
+                                        &["CLUB_TABLE_STARTED"],
+                                        Some(seated_uid),
+                                        "Seated",
+                                        now_secs() as i64,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
                 if let Some(excluded) = ev.exclude_user_id {
                     recipients.retain(|&uid| uid != excluded);
                 }

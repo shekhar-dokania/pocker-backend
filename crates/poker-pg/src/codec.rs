@@ -190,6 +190,8 @@ pub(crate) struct ClubGuardrailsDto {
     pub default_club_pool_cap_chips: u64,
     #[serde(default = "default_true")]
     pub default_club_pool_no_flop_no_drop: bool,
+    #[serde(default = "default_true")]
+    pub allow_opponent_hud: bool,
 }
 
 impl From<&ClubGuardrails> for ClubGuardrailsDto {
@@ -226,6 +228,7 @@ impl From<&ClubGuardrails> for ClubGuardrailsDto {
             default_club_pool_bps: g.default_club_pool_bps,
             default_club_pool_cap_chips: g.default_club_pool_cap_chips,
             default_club_pool_no_flop_no_drop: g.default_club_pool_no_flop_no_drop,
+            allow_opponent_hud: g.allow_opponent_hud,
         }
     }
 }
@@ -268,6 +271,7 @@ impl From<ClubGuardrailsDto> for ClubGuardrails {
             default_club_pool_bps: d.default_club_pool_bps,
             default_club_pool_cap_chips: d.default_club_pool_cap_chips,
             default_club_pool_no_flop_no_drop: d.default_club_pool_no_flop_no_drop,
+            allow_opponent_hud: d.allow_opponent_hud,
         }
     }
 }

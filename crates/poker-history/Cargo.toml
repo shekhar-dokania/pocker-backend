@@ -7,6 +7,10 @@ description = "Async hand history ingestion, strict confidentiality projection, 
 
 [dependencies]
 poker-core = { path = "../poker-core" }
+serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

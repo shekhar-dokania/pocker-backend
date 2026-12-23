@@ -1,0 +1,304 @@
+{
+  "advanced": {
+    "ats_pct": 57.1,
+    "cbet_flop_pct": 25.0,
+    "donk_flop_pct": 25.0,
+    "fold_bb_vs_steal_pct": 0.0,
+    "fold_cbet_flop_pct": null,
+    "fold_river_bet_pct": 37.5,
+    "fold_to_3bet_pct": 25.0,
+    "fold_turn_barrel_pct": null,
+    "fourbet_pct": 54.5,
+    "limp_fold_pct": 33.3,
+    "limp_pct": 40.9,
+    "rit_accept_pct": null,
+    "river_bet_pct": 60.0,
+    "river_bluff_pct": 66.7,
+    "saw_flop_pct": 57.5,
+    "squeeze_pct": 20.0,
+    "straddle_pct": 0.0,
+    "threebet_pct": 20.0,
+    "turn_barrel_pct": 0.0,
+    "xr_flop_pct": 33.3
+  },
+  "archetype": {
+    "key": "calling_station",
+    "label": "Calling Station",
+    "summary": "Calls frequently preflop and postflop, often reaching showdown with marginal hands."
+  },
+  "basics": {
+    "af": 0.8,
+    "afq": 35.4,
+    "bb_per_100": 85.0,
+    "pfr": 42.5,
+    "vpip": 72.5,
+    "wsd": 66.7,
+    "wtsd": 39.1,
+    "wwsf": 47.8
+  },
+  "by_position": [
+    {
+      "ats_pct": 80.0,
+      "bb_per_100": -305.0,
+      "hands_dealt": 10,
+      "pfr": 60.0,
+      "position": "co",
+      "threebet_pct": 0.0,
+      "vpip": 90.0
+    },
+    {
+      "ats_pct": 0.0,
+      "bb_per_100": -100.0,
+      "hands_dealt": 10,
+      "pfr": 50.0,
+      "position": "btn",
+      "threebet_pct": 0.0,
+      "vpip": 80.0
+    },
+    {
+      "ats_pct": 0.0,
+      "bb_per_100": 275.0,
+      "hands_dealt": 10,
+      "pfr": 20.0,
+      "position": "sb",
+      "threebet_pct": 33.3,
+      "vpip": 50.0
+    },
+    {
+      "ats_pct": null,
+      "bb_per_100": 470.0,
+      "hands_dealt": 10,
+      "pfr": 40.0,
+      "position": "bb",
+      "threebet_pct": 25.0,
+      "vpip": 70.0
+    }
+  ],
+  "by_stack": [
+    {
+      "bb_per_100": 700.0,
+      "hands_dealt": 1,
+      "pfr": 100.0,
+      "stack_bucket": "b60_100",
+      "threebet_pct": 0.0,
+      "vpip": 100.0
+    },
+    {
+      "bb_per_100": 69.2,
+      "hands_dealt": 39,
+      "pfr": 41.0,
+      "stack_bucket": "gt100",
+      "threebet_pct": 21.4,
+      "vpip": 71.8
+    }
+  ],
+  "club_id": 7,
+  "compliance_notice": "Play Chips analytics only — No Cash Value. Virtual Chip Win Rate and BB/100 reflect historical play only.",
+  "format": "all",
+  "hands_dealt": 40,
+  "is_pro": true,
+  "leaks": [
+    {
+      "body": "Your VPIP (72%) sits 30 points above PFR (42%). Entering more pots as the raiser instead of calling keeps initiative.",
+      "estimated_impact": "~3–6 BB/100",
+      "title": "Passive preflop entry gap"
+    },
+    {
+      "body": "You limped 41% of unraised preflop spots. Raising playable hands or folding weaker ones avoids playing capped multiway pots.",
+      "estimated_impact": "~2–4 BB/100",
+      "title": "Frequent preflop open-limping"
+    }
+  ],
+  "pro_locked": false,
+  "profit_split": {
+    "bb_per_100": 85.0,
+    "non_showdown_bb_per_100": 165.0,
+    "non_showdown_bb_won_x100": 6600,
+    "showdown_bb_per_100": -80.0,
+    "showdown_bb_won_x100": -3200,
+    "total_bb_won_x100": 3400
+  },
+  "sample_confidence": "reliable",
+  "scope_kind": "club",
+  "showdowns": [
+    {
+      "board_cards": [
+        "Kd",
+        "As",
+        "4h",
+        "3s",
+        "9d"
+      ],
+      "club_id": 7,
+      "hand_category": "One Pair",
+      "hand_id": 38659000631329,
+      "hole_cards": [
+        "2d",
+        "Ah"
+      ],
+      "net_delta": 140,
+      "pot_size": 220,
+      "table_id": 9001,
+      "timestamp_ms": 1766500967000,
+      "user_id": 101,
+      "variant": "Nlh"
+    },
+    {
+      "board_cards": [
+        "5h",
+        "Qc",
+        "Td",
+        "Js",
+        "Jh"
+      ],
+      "club_id": 7,
+      "hand_category": "One Pair",
+      "hand_id": 38659000631314,
+      "hole_cards": [
+        "7c",
+        "8d"
+      ],
+      "net_delta": 40,
+      "pot_size": 200,
+      "table_id": 9001,
+      "timestamp_ms": 1766500519000,
+      "user_id": 101,
+      "variant": "Nlh"
+    },
+    {
+      "board_cards": [
+        "5c",
+        "Ad",
+        "7d",
+        "7c",
+        "Qd"
+      ],
+      "club_id": 7,
+      "hand_category": "Two Pair",
+      "hand_id": 38659000631313,
+      "hole_cards": [
+        "5s",
+        "4h"
+      ],
+      "net_delta": 220,
+      "pot_size": 340,
+      "table_id": 9001,
+      "timestamp_ms": 1766500487500,
+      "user_id": 101,
+      "variant": "Nlh"
+    },
+    {
+      "board_cards": [
+        "7c",
+        "Ad",
+        "9s",
+        "4s",
+        "8s"
+      ],
+      "club_id": 7,
+      "hand_category": "One Pair",
+      "hand_id": 38659000631311,
+      "hole_cards": [
+        "3d",
+        "8h"
+      ],
+      "net_delta": 160,
+      "pot_size": 260,
+      "table_id": 9001,
+      "timestamp_ms": 1766500428500,
+      "user_id": 101,
+      "variant": "Nlh"
+    },
+    {
+      "board_cards": [
+        "Ad",
+        "8d",
+        "4c",
+        "Kh",
+        "Kc"
+      ],
+      "club_id": 7,
+      "hand_category": "Two Pair",
+      "hand_id": 38659000631307,
+      "hole_cards": [
+        "6c",
+        "8s"
+      ],
+      "net_delta": -100,
+      "pot_size": 200,
+      "table_id": 9001,
+      "timestamp_ms": 1766500305500,
+      "user_id": 101,
+      "variant": "Nlh"
+    },
+    {
+      "board_cards": [
+        "Qd",
+        "6h",
+        "Qs",
+        "6c",
+        "8s"
+      ],
+      "club_id": 7,
+      "hand_category": "Two Pair",
+      "hand_id": 38659000631303,
+      "hole_cards": [
+        "Ad",
+        "2h"
+      ],
+      "net_delta": 400,
+      "pot_size": 560,
+      "table_id": 9001,
+      "timestamp_ms": 1766500192000,
+      "user_id": 101,
+      "variant": "Nlh"
+    },
+    {
+      "board_cards": [
+        "Ac",
+        "Kc",
+        "8d",
+        "2c",
+        "2d"
+      ],
+      "club_id": 7,
+      "hand_category": "Two Pair",
+      "hand_id": 38659000631300,
+      "hole_cards": [
+        "Qs",
+        "Qc"
+      ],
+      "net_delta": 200,
+      "pot_size": 300,
+      "table_id": 9001,
+      "timestamp_ms": 1766500098500,
+      "user_id": 101,
+      "variant": "Nlh"
+    }
+  ],
+  "sizing": {
+    "large_cnt": 0,
+    "large_pct": 0.0,
+    "med_cnt": 2,
+    "med_pct": 11.8,
+    "overbet_cnt": 0,
+    "overbet_pct": 0.0,
+    "small_cnt": 15,
+    "small_pct": 88.2
+  },
+  "tournament_career": {
+    "avg_finish_rank": null,
+    "bounties_won_chips": 0,
+    "itm_count": 0,
+    "itm_pct": null,
+    "total_addons": 0,
+    "total_entries": 0,
+    "total_knockouts": 0,
+    "total_payout_chips": 0,
+    "total_rebuys": 0,
+    "tournaments_played": 0,
+    "wins": 0
+  },
+  "user_id": 101,
+  "variant": "all"
+}

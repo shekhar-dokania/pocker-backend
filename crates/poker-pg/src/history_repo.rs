@@ -12,6 +12,21 @@ use sqlx::{PgPool, Row};
 use tokio::sync::{mpsc, Notify};
 
 use crate::codec::{CompletedHandDto, RedactedReplayDto};
+use crate::stats_repo::PgStatsRepo;
+
+fn map_history_db_err(ctx: &str, err: sqlx::Error) -> HistoryError {
+    if matches!(err, sqlx::Error::RowNotFound) {
+        HistoryError::NotFound
+    } else {
+        log::error!("[poker-pg] {ctx}: {err}");
+        HistoryError::Storage(format!("{ctx}: {err}"))
+    }
+}
+
+fn map_history_storage_err(ctx: &str, err: impl std::fmt::Display) -> HistoryError {
+    log::error!("[poker-pg] {ctx}: {err}");
+    HistoryError::Storage(format!("{ctx}: {err}"))
+}
 
 /// PostgreSQL-backed asynchronous hand history store with off-path batch writer
 /// and rolling 30-day / 500-hand eviction preserving starred bookmarks.
@@ -26,6 +41,24 @@ pub struct PgHistoryRepo {
 impl PgHistoryRepo {
     /// Construct [`PgHistoryRepo`] and spawn its background Tokio ingestion worker.
     pub fn new(pool: PgPool, retention: RetentionPolicy) -> Self {
+        Self::build(pool, retention, None)
+    }
+
+    /// Construct [`PgHistoryRepo`] wired with a [`PgStatsRepo`] so every persisted hand
+    /// asynchronously feeds idempotent Player & Opponent Stats ingestion off the gameplay path.
+    pub fn with_stats(
+        pool: PgPool,
+        retention: RetentionPolicy,
+        stats_repo: Arc<PgStatsRepo>,
+    ) -> Self {
+        Self::build(pool, retention, Some(stats_repo))
+    }
+
+    fn build(
+        pool: PgPool,
+        retention: RetentionPolicy,
+        stats_repo: Option<Arc<PgStatsRepo>>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<CompletedHandRecord>();
         let writer_pool = pool.clone();
         let pending = Arc::new(AtomicUsize::new(0));
@@ -35,7 +68,22 @@ impl PgHistoryRepo {
 
         tokio::spawn(async move {
             while let Some(record) = rx.recv().await {
-                let _ = Self::persist_hand(&writer_pool, &record).await;
+                match Self::persist_hand_returning_id(&writer_pool, &record).await {
+                    Ok(global_hand_id) => {
+                        if let Some(stats) = &stats_repo {
+                            let mut global_record = record.clone();
+                            global_record.hand_id = HandId(global_hand_id as u64);
+                            let format = stats.resolve_hand_format(global_record.table_id.0).await;
+                            if let Err(err) = stats.ingest_hand_record(&global_record, &format).await
+                            {
+                                log::warn!("player stats ingestion failed for hand {global_hand_id}: {err}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("failed to persist hand record: {err}");
+                    }
+                }
                 if pending_worker.fetch_sub(1, Ordering::SeqCst) == 1 {
                     notify_worker.notify_waiters();
                 }
@@ -56,8 +104,18 @@ impl PgHistoryRepo {
         pool: &PgPool,
         record: &CompletedHandRecord,
     ) -> Result<(), HistoryError> {
+        let _ = Self::persist_hand_returning_id(pool, record).await?;
+        Ok(())
+    }
+
+    /// Persist a single [`CompletedHandRecord`] and return its authoritative global `hand_id`.
+    pub async fn persist_hand_returning_id(
+        pool: &PgPool,
+        record: &CompletedHandRecord,
+    ) -> Result<i64, HistoryError> {
         let dto = CompletedHandDto::from(record);
-        let record_val = serde_json::to_value(&dto).map_err(|_| HistoryError::NotFound)?;
+        let record_val = serde_json::to_value(&dto)
+            .map_err(|e| map_history_storage_err("serialize CompletedHandDto", e))?;
         let projected = project_hand(record, None);
         let total_pot = projected.total_pot as i64;
         let showdown = record
@@ -83,7 +141,7 @@ impl PgHistoryRepo {
             .collect();
         let net_deltas: Vec<i64> = record.participants.iter().map(|p| p.net_delta).collect();
 
-        sqlx::query(
+        let row = sqlx::query(
             "WITH upserted AS (
                  INSERT INTO hand_records
                   (hand_id, table_id, table_hand_number, club_id, timestamp_ms, variant, small_blind, big_blind, total_pot,
@@ -93,12 +151,15 @@ impl PgHistoryRepo {
                  SET has_rabbit_hunt = EXCLUDED.has_rabbit_hunt,
                      record_json = EXCLUDED.record_json
                  RETURNING hand_id
+             ),
+             inserted_participants AS (
+                 INSERT INTO hand_participants (hand_id, user_id, seat, net_delta)
+                 SELECT upserted.hand_id, u.user_id, u.seat, u.net_delta
+                 FROM upserted
+                 CROSS JOIN UNNEST($15::BIGINT[], $16::SMALLINT[], $17::BIGINT[]) AS u(user_id, seat, net_delta)
+                 ON CONFLICT (hand_id, user_id) DO NOTHING
              )
-             INSERT INTO hand_participants (hand_id, user_id, seat, net_delta)
-             SELECT upserted.hand_id, u.user_id, u.seat, u.net_delta
-             FROM upserted
-             CROSS JOIN UNNEST($15::BIGINT[], $16::SMALLINT[], $17::BIGINT[]) AS u(user_id, seat, net_delta)
-             ON CONFLICT (hand_id, user_id) DO NOTHING",
+             SELECT hand_id FROM upserted",
         )
         .bind(record.table_id.0 as i64)
         .bind(table_hand_number)
@@ -117,11 +178,12 @@ impl PgHistoryRepo {
         .bind(&user_ids)
         .bind(&seats)
         .bind(&net_deltas)
-        .execute(pool)
+        .fetch_one(pool)
         .await
-        .map_err(|_| HistoryError::NotFound)?;
+        .map_err(|e| map_history_db_err("persist_hand_returning_id insert", e))?;
 
-        Ok(())
+        row.try_get::<i64, _>("hand_id")
+            .map_err(|e| map_history_db_err("persist_hand_returning_id hand_id", e))
     }
 
     /// Run rolling 30-day / 500-unpinned-hand retention cleanup while preserving bookmarked hands.
@@ -146,7 +208,7 @@ impl PgHistoryRepo {
         .bind(max_unpinned)
         .execute(&self.pool)
         .await
-        .map_err(|_| HistoryError::NotFound)?;
+        .map_err(|e| map_history_db_err("run_retention_cleanup", e))?;
 
         Ok(res.rows_affected())
     }
@@ -184,18 +246,19 @@ impl HistoryQueryPort for PgHistoryRepo {
             .bind(viewer.0 as i64)
             .fetch_all(&self.pool)
             .await
-            .map_err(|_| HistoryError::NotFound)?;
+            .map_err(|e| map_history_db_err("list_session_hands", e))?;
 
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let row_hand_id = row
                     .try_get::<i64, _>("hand_id")
-                    .map_err(|_| HistoryError::NotFound)? as u64;
+                    .map_err(|e| map_history_db_err("list_session_hands hand_id", e))?
+                    as u64;
                 let val: serde_json::Value = row
                     .try_get("record_json")
-                    .map_err(|_| HistoryError::NotFound)?;
-                let dto: CompletedHandDto =
-                    serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
+                    .map_err(|e| map_history_db_err("list_session_hands record_json", e))?;
+                let dto: CompletedHandDto = serde_json::from_value(val)
+                    .map_err(|e| map_history_storage_err("list_session_hands decode dto", e))?;
                 let record = dto.into_record();
                 let projected = project_hand(&record, Some(viewer));
                 let participant = projected
@@ -247,14 +310,14 @@ impl HistoryQueryPort for PgHistoryRepo {
                 .bind(hand_id.0 as i64)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|_| HistoryError::NotFound)?
+                .map_err(|e| map_history_db_err("get_hand_replay", e))?
                 .ok_or(HistoryError::NotFound)?;
 
             let val: serde_json::Value = row
                 .try_get("record_json")
-                .map_err(|_| HistoryError::NotFound)?;
-            let dto: CompletedHandDto =
-                serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
+                .map_err(|e| map_history_db_err("get_hand_replay record_json", e))?;
+            let dto: CompletedHandDto = serde_json::from_value(val)
+                .map_err(|e| map_history_storage_err("get_hand_replay decode dto", e))?;
             let mut record = dto.into_record();
             let table_hand_number = record.hand_id.0;
             record.hand_id = hand_id;
@@ -277,14 +340,14 @@ impl HistoryQueryPort for PgHistoryRepo {
                 .bind(hand_id.0 as i64)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|_| HistoryError::NotFound)?
+                .map_err(|e| map_history_db_err("create_share_link load hand", e))?
                 .ok_or(HistoryError::NotFound)?;
 
             let val: serde_json::Value = row
                 .try_get("record_json")
-                .map_err(|_| HistoryError::NotFound)?;
-            let dto: CompletedHandDto =
-                serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
+                .map_err(|e| map_history_db_err("create_share_link record_json", e))?;
+            let dto: CompletedHandDto = serde_json::from_value(val)
+                .map_err(|e| map_history_storage_err("create_share_link decode dto", e))?;
             let mut record = dto.into_record();
             let table_hand_number = record.hand_id.0;
             record.hand_id = hand_id;
@@ -316,7 +379,7 @@ impl HistoryQueryPort for PgHistoryRepo {
             }
 
             let replay_val = serde_json::to_value(RedactedReplayDto::from(&projected))
-                .map_err(|_| HistoryError::NotFound)?;
+                .map_err(|e| map_history_storage_err("create_share_link serialize replay", e))?;
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
@@ -339,13 +402,15 @@ impl HistoryQueryPort for PgHistoryRepo {
                 .bind(now_ms)
                 .execute(&self.pool)
                 .await
-                .map_err(|_| HistoryError::NotFound)?;
+                .map_err(|e| map_history_db_err("create_share_link insert", e))?;
                 if res.rows_affected() == 1 {
                     inserted_slug = Some(candidate);
                     break;
                 }
             }
-            let slug = inserted_slug.ok_or(HistoryError::NotFound)?;
+            let slug = inserted_slug.ok_or_else(|| {
+                map_history_storage_err("create_share_link", "failed to allocate unique share slug")
+            })?;
 
             Ok(ShareSlug(slug))
         })
@@ -371,14 +436,14 @@ impl HistoryQueryPort for PgHistoryRepo {
             .bind(code)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|_| HistoryError::NotFound)?
+            .map_err(|e| map_history_db_err("get_public_share_replay", e))?
             .ok_or(HistoryError::NotFound)?;
 
             let val: serde_json::Value = row
                 .try_get("replay_json")
-                .map_err(|_| HistoryError::NotFound)?;
-            let dto: RedactedReplayDto =
-                serde_json::from_value(val).map_err(|_| HistoryError::NotFound)?;
+                .map_err(|e| map_history_db_err("get_public_share_replay replay_json", e))?;
+            let dto: RedactedReplayDto = serde_json::from_value(val)
+                .map_err(|e| map_history_storage_err("get_public_share_replay decode dto", e))?;
             let mut replay = dto.into_replay();
             // Backfill timeline for legacy share links persisted before `RedactedReplayDto`
             // serialized `timeline`.
@@ -418,7 +483,7 @@ fn generate_share_code() -> Result<String, HistoryError> {
     let mut buf = [0u8; 8];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
-        .map_err(|_| HistoryError::NotFound)?;
+        .map_err(|e| map_history_storage_err("generate_share_code /dev/urandom", e))?;
     Ok(buf
         .iter()
         .map(|b| char::from(ALPHABET[usize::from(*b & 31)]))

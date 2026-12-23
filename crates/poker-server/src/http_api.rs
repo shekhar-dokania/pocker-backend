@@ -1,7 +1,7 @@
 //! Production Axum HTTP REST gateway, Prometheus metrics, CORS, sliding-window IP rate
 //! limiting, native `rustls` TLS listener adapter, and WebSocket upgrade bridge (`/ws`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -92,6 +92,11 @@ pub struct ProductionExtras {
     /// Optional pre-constructed [`TournamentManager`](crate::tournament::TournamentManager)
     /// (used when `poker-serverd` runs crash recovery before accepting traffic).
     pub tournament_manager: Option<Arc<crate::tournament::TournamentManager>>,
+    /// PostgreSQL Player & Opponent Stats repository ("Table Intel & Smart HUD").
+    pub pg_stats: Option<Arc<poker_pg::PgStatsRepo>>,
+    /// Optional shared [`StatsService`](crate::stats::StatsService) wired by
+    /// `PokerServer::prepare_production` for in-memory hand ingestion.
+    pub stats_service: Option<Arc<crate::stats::StatsService>>,
     /// External readiness probe (e.g. `SELECT 1` on PostgreSQL / NATS / Redis).
     pub readiness_probe: Option<ReadinessProbe>,
     /// In-memory PostgreSQL connection pool stats probe polled on `GET /metrics`.
@@ -123,6 +128,7 @@ struct ApiState {
     notification_hub: Arc<NotificationHub>,
     remote_config: Arc<crate::remote_config::RemoteConfigService>,
     tournaments: Arc<crate::tournament::TournamentManager>,
+    stats: Arc<crate::stats::StatsService>,
     rate_limiter: Arc<IpRateLimiter>,
     redeem_limiter: Arc<RedeemRateLimiter>,
 }
@@ -130,9 +136,65 @@ struct ApiState {
 #[derive(Clone, Copy)]
 struct ClientIp(std::net::IpAddr);
 
+const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct RateWindow {
+    window_start: Instant,
+    count: u32,
+}
+
+fn rate_window_allows<K: Eq + std::hash::Hash>(
+    buckets: &HashMap<K, RateWindow>,
+    key: &K,
+    limit: u32,
+    now: Instant,
+) -> bool {
+    match buckets.get(key) {
+        Some(w) if now.duration_since(w.window_start) < RATE_LIMIT_WINDOW => w.count < limit,
+        _ => true,
+    }
+}
+
+fn rate_window_record<K: Copy + Eq + std::hash::Hash>(
+    buckets: &mut HashMap<K, RateWindow>,
+    key: K,
+    now: Instant,
+) {
+    if let Some(w) = buckets.get_mut(&key) {
+        if now.duration_since(w.window_start) >= RATE_LIMIT_WINDOW {
+            w.window_start = now;
+            w.count = 1;
+        } else {
+            w.count = w.count.saturating_add(1);
+        }
+        return;
+    }
+    if buckets.len() >= MAX_RATE_LIMIT_ENTRIES {
+        buckets.retain(|_, w| now.duration_since(w.window_start) < RATE_LIMIT_WINDOW);
+        if buckets.len() >= MAX_RATE_LIMIT_ENTRIES {
+            if let Some(oldest_key) = buckets
+                .iter()
+                .min_by_key(|(_, w)| w.window_start)
+                .map(|(k, _)| *k)
+            {
+                buckets.remove(&oldest_key);
+            }
+        }
+    }
+    buckets.insert(
+        key,
+        RateWindow {
+            window_start: now,
+            count: 1,
+        },
+    );
+}
+
 struct IpRateLimiter {
     limit_per_min: u32,
-    buckets: Mutex<HashMap<std::net::IpAddr, VecDeque<Instant>>>,
+    buckets: Mutex<HashMap<std::net::IpAddr, RateWindow>>,
 }
 
 impl IpRateLimiter {
@@ -145,98 +207,44 @@ impl IpRateLimiter {
 
     fn allow(&self, ip: std::net::IpAddr) -> bool {
         let now = Instant::now();
-        let window = Duration::from_secs(60);
-        let mut guard = self.buckets.lock().expect("rate limiter mutex poisoned");
-        if guard.len() > 4096 {
-            guard.retain(|_, q| {
-                while let Some(&front) = q.front() {
-                    if now.duration_since(front) >= window {
-                        q.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                !q.is_empty()
-            });
-        }
-        let q = guard.entry(ip).or_default();
-        while let Some(&front) = q.front() {
-            if now.duration_since(front) >= window {
-                q.pop_front();
-            } else {
-                break;
-            }
-        }
-        if q.len() >= self.limit_per_min as usize {
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if !rate_window_allows(&guard, &ip, self.limit_per_min, now) {
             return false;
         }
-        q.push_back(now);
+        rate_window_record(&mut guard, ip, now);
         true
     }
 }
 
+#[derive(Default)]
+struct RedeemRateState {
+    owners: HashMap<u64, RateWindow>,
+    ips: HashMap<std::net::IpAddr, RateWindow>,
+}
+
 struct RedeemRateLimiter {
     limit_per_min: u32,
-    owner_buckets: Mutex<HashMap<u64, VecDeque<Instant>>>,
-    ip_buckets: Mutex<HashMap<std::net::IpAddr, VecDeque<Instant>>>,
+    state: Mutex<RedeemRateState>,
 }
 
 impl RedeemRateLimiter {
     fn new(limit_per_min: u32) -> Self {
         Self {
             limit_per_min: limit_per_min.max(1),
-            owner_buckets: Mutex::new(HashMap::new()),
-            ip_buckets: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn prune_queue(q: &mut VecDeque<Instant>, now: Instant, window: Duration) {
-        while let Some(&front) = q.front() {
-            if now.duration_since(front) >= window {
-                q.pop_front();
-            } else {
-                break;
-            }
+            state: Mutex::new(RedeemRateState::default()),
         }
     }
 
     fn allow(&self, owner_id: u64, ip: std::net::IpAddr) -> bool {
         let now = Instant::now();
-        let window = Duration::from_secs(60);
-        let mut owners = self
-            .owner_buckets
-            .lock()
-            .expect("redeem owner limiter mutex poisoned");
-        let mut ips = self
-            .ip_buckets
-            .lock()
-            .expect("redeem ip limiter mutex poisoned");
-
-        if owners.len() > 4096 {
-            owners.retain(|_, q| {
-                Self::prune_queue(q, now, window);
-                !q.is_empty()
-            });
-        }
-        if ips.len() > 4096 {
-            ips.retain(|_, q| {
-                Self::prune_queue(q, now, window);
-                !q.is_empty()
-            });
-        }
-
-        let owner_q = owners.entry(owner_id).or_default();
-        Self::prune_queue(owner_q, now, window);
-        let ip_q = ips.entry(ip).or_default();
-        Self::prune_queue(ip_q, now, window);
-
-        if owner_q.len() >= self.limit_per_min as usize || ip_q.len() >= self.limit_per_min as usize
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !rate_window_allows(&guard.owners, &owner_id, self.limit_per_min, now)
+            || !rate_window_allows(&guard.ips, &ip, self.limit_per_min, now)
         {
             return false;
         }
-
-        owner_q.push_back(now);
-        ip_q.push_back(now);
+        rate_window_record(&mut guard.owners, owner_id, now);
+        rate_window_record(&mut guard.ips, ip, now);
         true
     }
 }
@@ -632,6 +640,14 @@ impl From<HistoryError> for ApiError {
                 "history_error",
                 "Invalid share link.",
             ),
+            HistoryError::Storage(msg) => {
+                tracing::error!(error = %msg, "hand history storage error");
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_error",
+                    "Something went wrong loading hand history. Please try again.",
+                )
+            }
         }
     }
 }
@@ -715,6 +731,9 @@ pub fn build_router(
         ));
         (rc, tm)
     };
+    let stats = extras
+        .stats_service
+        .unwrap_or_else(|| Arc::new(crate::stats::StatsService::new(extras.pg_stats)));
     let cors = build_cors_layer(&config_arc.cors_allowed_origins);
 
     let state = ApiState {
@@ -733,6 +752,7 @@ pub fn build_router(
         notification_hub,
         remote_config,
         tournaments,
+        stats,
         rate_limiter,
         redeem_limiter,
     };
@@ -766,6 +786,15 @@ pub fn build_router(
         .route("/h/{slug}", get(public_share_handler))
         .route("/t/{room_code}", get(public_table_invite_landing_handler))
         .route("/join/{club_code}", get(public_club_invite_landing_handler))
+        .route(
+            "/tourney/{invite_code}",
+            get(public_tournament_invite_landing_handler),
+        )
+        .route(
+            "/v1/tournaments/invite/{invite_code}",
+            get(resolve_tournament_invite_handler),
+        )
+        .route("/v1/tournaments/mine", get(list_my_tournaments_handler))
         .route("/tables/{id_or_code}", get(resolve_table_handler))
         .route("/clubs/{club_id}/ledger.csv", get(club_ledger_csv_handler))
         .route("/clubs/{club_id}/ledger.png", get(club_ledger_png_handler))
@@ -823,6 +852,10 @@ pub fn build_router(
             get(get_club_tournament_results_handler),
         )
         .route(
+            "/v1/clubs/{club_id}/tournaments/{tournament_id}/join-club",
+            post(join_club_from_tournament_handler),
+        )
+        .route(
             "/v1/clubs/{club_id}/ledger/combined",
             post(combined_club_ledger_handler),
         )
@@ -874,7 +907,9 @@ pub fn build_router(
         .route("/v1/clubs/{club_id}/leave", post(leave_club_handler))
         .route(
             "/v1/clubs/{club_id}/settings",
-            get(get_club_settings_handler).put(update_club_settings_handler),
+            get(get_club_settings_handler)
+                .put(update_club_settings_handler)
+                .patch(update_club_settings_handler),
         )
         .route(
             "/v1/clubs/{club_id}/invites",
@@ -904,6 +939,10 @@ pub fn build_router(
         .route(
             "/v1/notifications/read",
             post(mark_notifications_read_handler),
+        )
+        .route(
+            "/v1/notifications/read-context",
+            post(mark_notifications_read_context_handler),
         )
         .route(
             "/v1/notifications/preferences",
@@ -970,6 +1009,22 @@ pub fn build_router(
         )
         .route("/v1/hands/{hand_id}/replay", get(get_hand_replay_handler))
         .route("/v1/hands/{hand_id}/share", post(create_share_link_handler))
+        .route("/v1/stats/entitlement", get(get_stats_entitlement_handler))
+        .route("/v1/stats/trial", post(activate_stats_trial_handler))
+        .route("/v1/stats/redeem-pass", post(redeem_stats_pass_handler))
+        .route("/v1/stats/me", get(get_self_stats_handler))
+        .route(
+            "/v1/stats/table/{table_id}/hud",
+            get(get_table_hud_handler),
+        )
+        .route(
+            "/v1/stats/players/{target_user_id}",
+            get(get_player_stats_handler),
+        )
+        .route(
+            "/v1/stats/notes/{target_user_id}",
+            put(upsert_player_note_handler),
+        )
         .route("/v1/billing/wallet", get(get_wallet_handler))
         .route("/v1/billing/runway", get(get_runway_handler))
         .route("/v1/billing/catalog", get(get_billing_catalog_handler))
@@ -1003,6 +1058,7 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
             Method::GET,
             Method::POST,
             Method::PUT,
+            Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
         ])
@@ -1262,7 +1318,7 @@ async fn public_terms_handler() -> Html<String> {
     <h2>1. Adult Social Home Games Only (18+)</h2>
     <p>You must be at least 18 years old to use Ace Kicker. Ace Kicker is intended strictly for entertainment and private social home games among friends.</p>
     <h2>2. Virtual Play Chips — Zero Cash Value</h2>
-    <p>All chips, stacks, and club ledger balances in Ace Kicker are virtual play chips with zero real-world monetary value. Chips cannot be cashed out, redeemed, or transferred for money or prizes. Ace Kicker does not offer real-money gambling.</p>
+    <p>All chips, stacks, and club ledger balances in Ace Kicker are virtual play chips with zero real-world monetary value. Chips cannot be cashed out, redeemed, or transferred for money or prizes. Ace Kicker does not offer real-money gambling.</p> <!-- compliance-allow: legal disclaimer -->
     <h2>3. Optional Hosting Credits (In-App Purchases)</h2>
     <p>Optional Hosting Credit packs are consumable digital utility credits used solely to host private tables. Hosting Credits have no cash value and are non-transferable. Purchases are processed by Apple App Store or Google Play under their respective billing and refund terms.</p>
     <h2>4. Zero Tolerance for Objectionable Content &amp; Abusive Behavior</h2>
@@ -1302,7 +1358,7 @@ async fn public_privacy_policy_handler() -> Html<&'static str> {
     <h2>3. Data Sharing</h2>
     <p>We do not sell your personal information or share it with third-party advertisers. Your display name and selected preset avatar are visible only to members of private clubs or tables you join.</p>
     <h2>4. Data Retention &amp; Deletion</h2>
-    <p>You may permanently delete your Ace Kicker account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. When you delete your account, your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are permanently deleted and your account is deactivated. Only your display name may remain visible on historical private club settlement ledgers and hand histories for club record integrity.</p>
+    <p>You may permanently delete your Ace Kicker account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. When you delete your account, your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are permanently deleted and your account is deactivated. Only your display name may remain visible on historical private club ledgers and hand histories for club record integrity.</p>
     <p><a href="/terms">Terms of Service</a> &middot; <a href="/">Back to Ace Kicker</a></p>
   </main>
 </body>
@@ -1330,7 +1386,7 @@ async fn public_data_deletion_handler() -> Html<String> {
   <main>
     <h1>Ace Kicker User Data Deletion</h1>
     <h2>Option 1: Delete Immediately In-App</h2>
-    <p>Open the Ace Kicker app on iOS or Android, tap your profile avatar in the Lobby header, scroll to the bottom, and tap <strong>Delete Account</strong>. Your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are deleted immediately and your account is permanently deactivated. Only your display name may remain on historical private club settlement ledgers and hand histories for club record integrity.</p>
+    <p>Open the Ace Kicker app on iOS or Android, tap your profile avatar in the Lobby header, scroll to the bottom, and tap <strong>Delete Account</strong>. Your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are deleted immediately and your account is permanently deactivated. Only your display name may remain on historical private club ledgers and hand histories for club record integrity.</p>
     <h2>Option 2: Request Deletion by Email</h2>
     <p>To request permanent deletion of your Ace Kicker account and all linked Google, Apple, or Facebook authentication bindings via email:</p>
     <ol>
@@ -1435,6 +1491,7 @@ struct WsQuery {
     table_id: Option<String>,
     tournament_id: Option<u64>,
     token: Option<String>,
+    invite_code: Option<String>,
 }
 
 async fn ws_upgrade_handler(
@@ -1481,12 +1538,14 @@ async fn ws_upgrade_handler(
                     "Tournament not found.",
                 )
             })?;
-        state
-            .handle
-            .services()
-            .clubs
-            .verify_table_join_eligible(AuthClubId(club_id), claims.sub)
-            .await?;
+        ensure_tournament_access(
+            &state,
+            club_id,
+            tid as i64,
+            claims.sub,
+            q.invite_code.as_deref(),
+        )
+        .await?;
         let ws = match ws {
             Ok(up) => up
                 .read_buffer_size(8 * 1024)
@@ -1841,6 +1900,44 @@ async fn send_ws_or_drop(
     }
 }
 
+const PLAY_STORE_URL: &str =
+    "https://play.google.com/store/apps/details?id=com.shekhardokania.clubpoker";
+const APP_STORE_URL: &str = "https://apps.apple.com/app/id6846965652";
+const OG_IMAGE_URL: &str = "https://acekicker.app/assets/feature-banner.png";
+
+const INVITE_COPY_SCRIPT: &str = r#"<script>
+function fallbackCopyCode(text, done){
+  var ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); done(); } catch (e) {}
+  document.body.removeChild(ta);
+}
+function copyInviteCode(btn){
+  var code = btn.getAttribute('data-code') || '';
+  var done = function(){
+    var orig = btn.getAttribute('data-label') || 'Copy Code';
+    btn.textContent = 'Code Copied!';
+    setTimeout(function(){ btn.textContent = orig; }, 2000);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(code).then(done).catch(function(){ fallbackCopyCode(code, done); });
+  } else {
+    fallbackCopyCode(code, done);
+  }
+}
+</script>"#;
+
+fn render_store_buttons_html() -> String {
+    format!(
+        r#"<div class="store-row"><a class="btn-store" href="{APP_STORE_URL}" target="_blank" rel="noopener noreferrer">Download on the App Store</a><a class="btn-store" href="{PLAY_STORE_URL}" target="_blank" rel="noopener noreferrer">Get on Google Play</a></div>"#
+    )
+}
+
 fn escape_html(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -2077,6 +2174,18 @@ fn render_shared_hand_html(
     }
 
     let fairness_html = render_fairness_section_html(&data);
+    let store_buttons_html = render_store_buttons_html();
+    let og_title = format!(
+        "Hand #{} ({} {}/{}) — Ace Kicker",
+        replay.display_hand_number(),
+        variant_str,
+        replay.small_blind,
+        replay.big_blind
+    );
+    let og_desc = format!(
+        "{} • {}/{} • Pot {} • Watch this Play Chips hand replay in Ace Kicker (No Cash Value).",
+        variant_str, replay.small_blind, replay.big_blind, replay.total_pot
+    );
 
     format!(
         r#"<!DOCTYPE html>
@@ -2085,6 +2194,10 @@ fn render_shared_hand_html(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Hand #{hand_id} ({variant_str} {sb}/{bb}) — Ace Kicker</title>
+<meta property="og:type" content="website" />
+<meta property="og:title" content="{og_title_esc}" />
+<meta property="og:description" content="{og_desc_esc}" />
+<meta property="og:image" content="{OG_IMAGE_URL}" />
 <style>
   * {{ box-sizing: border-box; }}
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: radial-gradient(circle at top, #0f2920 0%, #071310 60%); color: #f3f8f5; margin: 0; padding: 18px; min-height: 100vh; display: flex; justify-content: center; align-items: flex-start; }}
@@ -2130,6 +2243,9 @@ fn render_shared_hand_html(
   .btns {{ display: flex; flex-direction: column; gap: 8px; }}
   .btn {{ display: block; background: #d9b25f; color: #1b1405; font-weight: 800; text-decoration: none; padding: 14px 20px; border-radius: 12px; text-align: center; font-size: 14px; border: none; cursor: pointer; width: 100%; }}
   .btn.sec {{ background: #132b22; color: #d9b25f; border: 1px solid #d9b25f55; font-weight: 700; padding: 11px 20px; }}
+  .store-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 2px; }}
+  .btn-store {{ display: block; background: #132b22; color: #f3f8f5; border: 1px solid #35806288; font-weight: 700; text-decoration: none; padding: 10px 10px; border-radius: 10px; text-align: center; font-size: 12px; }}
+  .compliance {{ font-size: 11px; color: #7f9c90; text-align: center; margin: 2px 0 0; }}
   .fair-card {{ background: #0e211b; border: 1px solid #35806288; border-radius: 16px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }}
   .fair-card.warn {{ border-color: #ff6b6b88; }}
   .fair-hdr {{ display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 800; color: #69db7c; }}
@@ -2164,6 +2280,8 @@ fn render_shared_hand_html(
     <div class="btns">
       <a class="btn" href="clubpoker://h/{escaped_slug}">Open Hand Replay in Ace Kicker</a>
       <button class="btn sec" onclick="navigator.clipboard?.writeText(location.href);this.textContent='Link Copied!';">Copy Link</button>
+      {store_buttons_html}
+      <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
     </div>
   </div>
 </body>
@@ -2173,6 +2291,8 @@ fn render_shared_hand_html(
         bb = replay.big_blind,
         pot = replay.total_pot,
         winning_hand_esc = escape_html(winning_hand),
+        og_title_esc = escape_html(&og_title),
+        og_desc_esc = escape_html(&og_desc),
     )
 }
 
@@ -2338,7 +2458,8 @@ async fn apple_app_site_association_handler() -> impl IntoResponse {
                         "components": [
                             { "/": "/h/*" },
                             { "/": "/t/*" },
-                            { "/": "/join/*" }
+                            { "/": "/join/*" },
+                            { "/": "/tourney/*" }
                         ]
                     }
                 ]
@@ -2445,6 +2566,12 @@ async fn public_table_invite_landing_handler(
     } else {
         "Private Poker Room".to_owned()
     };
+    let escaped_subtitle = escape_html(&subtitle);
+    let og_title = escape_html(&format!("Join {table_name} — Ace Kicker"));
+    let og_desc = escape_html(&format!(
+        "{subtitle} • Room Code {code} • Join this private Play Chips table in Ace Kicker (No Cash Value)."
+    ));
+    let store_buttons_html = render_store_buttons_html();
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -2452,21 +2579,36 @@ async fn public_table_invite_landing_handler(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Join {escaped_name} — Ace Kicker</title>
+<meta property="og:type" content="website" />
+<meta property="og:title" content="{og_title}" />
+<meta property="og:description" content="{og_desc}" />
+<meta property="og:image" content="{OG_IMAGE_URL}" />
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #071310; color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
-  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 380px; width: 100%; text-align: center; }}
-  .code {{ font-family: monospace; font-size: 26px; letter-spacing: 3px; color: #d9b25f; background: #153128; padding: 12px 16px; border-radius: 12px; margin: 16px 0; }}
-  .btn {{ display: inline-block; background: #d9b25f; color: #1b1405; font-weight: 700; text-decoration: none; padding: 14px 24px; border-radius: 12px; width: 100%; box-sizing: border-box; }}
-  p {{ color: #9bb8ac; font-size: 14px; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: radial-gradient(circle at top, #0f2920 0%, #071310 60%); color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 400px; width: 100%; text-align: center; box-shadow: 0 18px 40px rgba(0,0,0,0.45); }}
+  .badge {{ display: inline-block; background: #d9b25f22; color: #d9b25f; border: 1px solid #d9b25f55; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; padding: 4px 12px; margin-bottom: 10px; }}
+  .code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 26px; letter-spacing: 3px; color: #d9b25f; background: #153128; padding: 12px 16px; border-radius: 12px; margin: 16px 0 10px; }}
+  .btn {{ display: block; background: #d9b25f; color: #1b1405; font-weight: 800; text-decoration: none; padding: 14px 20px; border-radius: 12px; width: 100%; font-size: 15px; border: none; cursor: pointer; margin-top: 8px; }}
+  .btn.sec {{ background: #132b22; color: #d9b25f; border: 1px solid #d9b25f55; font-weight: 700; padding: 11px 16px; font-size: 13.5px; margin-top: 0; }}
+  .store-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }}
+  .btn-store {{ display: block; background: #132b22; color: #f3f8f5; border: 1px solid #35806288; font-weight: 700; text-decoration: none; padding: 10px 10px; border-radius: 10px; text-align: center; font-size: 12px; }}
+  p {{ color: #9bb8ac; font-size: 14px; margin: 8px 0; }}
+  .compliance {{ font-size: 11px; color: #7f9c90; margin-top: 14px; }}
 </style>
 </head>
 <body>
   <div class="card">
+    <div class="badge">PRIVATE TABLE INVITE</div>
     <h2>Join {escaped_name}</h2>
-    <p>{subtitle}</p>
+    <p>{escaped_subtitle}</p>
     <div class="code">{escaped_code}</div>
+    <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
     <a class="btn" href="clubpoker://t/{escaped_code}">Open in Ace Kicker</a>
+    {store_buttons_html}
+    <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
   </div>
+  {INVITE_COPY_SCRIPT}
 </body>
 </html>"#
     );
@@ -2537,15 +2679,27 @@ async fn v1_club_ledger_csv_handler(
                 "ledger exporter missing",
             )
         })?;
+    let role = if is_club_owner_or_manager(&state, club_id, claims.sub).await {
+        LedgerRole::Owner
+    } else {
+        LedgerRole::Member
+    };
     let actor = LedgerActor {
         user_id: poker_ledger::UserId(claims.sub.0),
-        role: LedgerRole::Owner,
+        role,
     };
     let period = q.period_id.map(poker_ledger::PeriodId::new);
     let csv = exporter
         .export_club_period_csv_async(actor, poker_ledger::ClubId(club_id), period)
         .await
         .map_err(|e| {
+            if matches!(e, poker_ledger::LedgerError::Unauthorized) {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "You don't have permission to export this ledger.",
+                );
+            }
             tracing::error!(error = ?e, club_id, "failed to export club ledger csv");
             ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -2582,15 +2736,27 @@ async fn v1_club_ledger_png_handler(
                 "ledger exporter missing",
             )
         })?;
+    let role = if is_club_owner_or_manager(&state, club_id, claims.sub).await {
+        LedgerRole::Owner
+    } else {
+        LedgerRole::Member
+    };
     let actor = LedgerActor {
         user_id: poker_ledger::UserId(claims.sub.0),
-        role: LedgerRole::Owner,
+        role,
     };
     let period = q.period_id.map(poker_ledger::PeriodId::new);
     let card = exporter
         .export_club_period_png_async(actor, poker_ledger::ClubId(club_id), period)
         .await
         .map_err(|e| {
+            if matches!(e, poker_ledger::LedgerError::Unauthorized) {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "You don't have permission to export this ledger.",
+                );
+            }
             tracing::error!(error = ?e, club_id, "failed to export club ledger png");
             ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -4402,13 +4568,29 @@ async fn get_club_settings_handler(
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    let pg_club = state.pg_club.as_ref().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_configured",
-            "PostgreSQL club repository not configured",
-        )
-    })?;
+    let Some(pg_club) = state.pg_club.as_ref() else {
+        state
+            .handle
+            .services()
+            .clubs
+            .verify_table_join_eligible(AuthClubId(club_id), claims.sub)
+            .await?;
+        let allow_opponent_hud = match state.stats.club_hud_allowed_override(club_id) {
+            Some(v) => v,
+            None => {
+                state
+                    .handle
+                    .services()
+                    .clubs
+                    .is_opponent_hud_allowed(AuthClubId(club_id))
+                    .await
+            }
+        };
+        return Ok(Json(serde_json::json!({
+            "club_id": club_id,
+            "allow_opponent_hud": allow_opponent_hud,
+        })));
+    };
     let settings = pg_club
         .get_club_settings(AuthClubId(club_id), claims.sub)
         .await?;
@@ -4426,6 +4608,7 @@ async fn get_club_settings_handler(
         "default_club_pool_bps": settings.default_club_pool_bps,
         "default_club_pool_cap_chips": settings.default_club_pool_cap_chips,
         "default_club_pool_no_flop_no_drop": settings.default_club_pool_no_flop_no_drop,
+        "allow_opponent_hud": settings.allow_opponent_hud,
     })))
 }
 
@@ -4443,6 +4626,7 @@ struct UpdateClubSettingsPayload {
     default_club_pool_bps: Option<u16>,
     default_club_pool_cap_chips: Option<u64>,
     default_club_pool_no_flop_no_drop: Option<bool>,
+    allow_opponent_hud: Option<bool>,
 }
 
 async fn update_club_settings_handler(
@@ -4452,13 +4636,39 @@ async fn update_club_settings_handler(
     Json(body): Json<UpdateClubSettingsPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    let pg_club = state.pg_club.as_ref().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_configured",
-            "PostgreSQL club repository not configured",
-        )
-    })?;
+    let Some(pg_club) = state.pg_club.as_ref() else {
+        state
+            .handle
+            .services()
+            .clubs
+            .authorize_floor_action(
+                AuthClubId(club_id),
+                claims.sub,
+                FloorPermission::EditClubRulesAndTemplates,
+            )
+            .await?;
+        let allow_opponent_hud = match body.allow_opponent_hud {
+            Some(v) => {
+                state.stats.set_club_hud_allowed_override(club_id, v);
+                v
+            }
+            None => match state.stats.club_hud_allowed_override(club_id) {
+                Some(v) => v,
+                None => {
+                    state
+                        .handle
+                        .services()
+                        .clubs
+                        .is_opponent_hud_allowed(AuthClubId(club_id))
+                        .await
+                }
+            },
+        };
+        return Ok(Json(serde_json::json!({
+            "club_id": club_id,
+            "allow_opponent_hud": allow_opponent_hud,
+        })));
+    };
     let settings = pg_club
         .update_club_settings(
             AuthClubId(club_id),
@@ -4476,6 +4686,7 @@ async fn update_club_settings_handler(
                 default_club_pool_bps: body.default_club_pool_bps,
                 default_club_pool_cap_chips: body.default_club_pool_cap_chips,
                 default_club_pool_no_flop_no_drop: body.default_club_pool_no_flop_no_drop,
+                allow_opponent_hud: body.allow_opponent_hud,
             },
         )
         .await?;
@@ -4493,6 +4704,7 @@ async fn update_club_settings_handler(
         "default_club_pool_bps": settings.default_club_pool_bps,
         "default_club_pool_cap_chips": settings.default_club_pool_cap_chips,
         "default_club_pool_no_flop_no_drop": settings.default_club_pool_no_flop_no_drop,
+        "allow_opponent_hud": settings.allow_opponent_hud,
     })))
 }
 
@@ -4678,11 +4890,14 @@ async fn public_club_invite_landing_handler(
         )
     })?;
     let preview = pg_club.get_invite_preview(&club_code).await?;
-    let escaped_name = preview
-        .club_name
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let escaped_name = escape_html(&preview.club_name);
+    let escaped_code = escape_html(&preview.club_code);
+    let og_title = escape_html(&format!("Join {} — Ace Kicker", preview.club_name));
+    let og_desc = escape_html(&format!(
+        "Request to join {} on Ace Kicker. Club Code {} • Virtual Play Chips Only (No Cash Value).",
+        preview.club_name, preview.club_code
+    ));
+    let store_buttons_html = render_store_buttons_html();
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -4690,24 +4905,38 @@ async fn public_club_invite_landing_handler(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Join {escaped_name} — Ace Kicker</title>
+<meta property="og:type" content="website" />
+<meta property="og:title" content="{og_title}" />
+<meta property="og:description" content="{og_desc}" />
+<meta property="og:image" content="{OG_IMAGE_URL}" />
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #071310; color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
-  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 380px; width: 100%; text-align: center; }}
-  .code {{ font-family: monospace; font-size: 26px; letter-spacing: 3px; color: #d9b25f; background: #153128; padding: 12px 16px; border-radius: 12px; margin: 16px 0; }}
-  .btn {{ display: inline-block; background: #d9b25f; color: #1b1405; font-weight: 700; text-decoration: none; padding: 14px 24px; border-radius: 12px; width: 100%; box-sizing: border-box; }}
-  p {{ color: #9bb8ac; font-size: 14px; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: radial-gradient(circle at top, #0f2920 0%, #071310 60%); color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 400px; width: 100%; text-align: center; box-shadow: 0 18px 40px rgba(0,0,0,0.45); }}
+  .badge {{ display: inline-block; background: #d9b25f22; color: #d9b25f; border: 1px solid #d9b25f55; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; padding: 4px 12px; margin-bottom: 10px; }}
+  .code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 26px; letter-spacing: 3px; color: #d9b25f; background: #153128; padding: 12px 16px; border-radius: 12px; margin: 16px 0 10px; }}
+  .btn {{ display: block; background: #d9b25f; color: #1b1405; font-weight: 800; text-decoration: none; padding: 14px 20px; border-radius: 12px; width: 100%; font-size: 15px; border: none; cursor: pointer; margin-top: 8px; }}
+  .btn.sec {{ background: #132b22; color: #d9b25f; border: 1px solid #d9b25f55; font-weight: 700; padding: 11px 16px; font-size: 13.5px; margin-top: 0; }}
+  .store-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }}
+  .btn-store {{ display: block; background: #132b22; color: #f3f8f5; border: 1px solid #35806288; font-weight: 700; text-decoration: none; padding: 10px 10px; border-radius: 10px; text-align: center; font-size: 12px; }}
+  p {{ color: #9bb8ac; font-size: 14px; margin: 8px 0; }}
+  .compliance {{ font-size: 11px; color: #7f9c90; margin-top: 14px; }}
 </style>
 </head>
 <body>
   <div class="card">
+    <div class="badge">PRIVATE CLUB INVITE</div>
     <h2>You're invited to {escaped_name}</h2>
     <p>Request to join this private Ace Kicker club. An admin or manager will approve your request.</p>
-    <div class="code">{code}</div>
-    <a class="btn" href="clubpoker://join/{code}">Open in Ace Kicker</a>
+    <div class="code">{escaped_code}</div>
+    <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
+    <a class="btn" href="clubpoker://join/{escaped_code}">Open in Ace Kicker</a>
+    {store_buttons_html}
+    <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
   </div>
+  {INVITE_COPY_SCRIPT}
 </body>
-</html>"#,
-        code = preview.club_code
+</html>"#
     );
     Ok(Html(html))
 }
@@ -4782,6 +5011,24 @@ async fn approve_club_request_handler(
             true,
         )
         .await?;
+    if let Err(e) = state
+        .notification_hub
+        .resolve_by_club_kind(
+            club_id,
+            &["CLUB_JOIN_REQUEST"],
+            Some(target_user_id),
+            "Approved",
+            now_secs() as i64,
+        )
+        .await
+    {
+        tracing::warn!(
+            club_id,
+            target_user_id,
+            error = %e,
+            "failed to resolve CLUB_JOIN_REQUEST on approve"
+        );
+    }
     {
         let pg_club_bg = Arc::clone(pg_club);
         let hub = Arc::clone(&state.notification_hub);
@@ -4832,6 +5079,24 @@ async fn reject_club_request_handler(
             false,
         )
         .await?;
+    if let Err(e) = state
+        .notification_hub
+        .resolve_by_club_kind(
+            club_id,
+            &["CLUB_JOIN_REQUEST"],
+            Some(target_user_id),
+            "Rejected",
+            now_secs() as i64,
+        )
+        .await
+    {
+        tracing::warn!(
+            club_id,
+            target_user_id,
+            error = %e,
+            "failed to resolve CLUB_JOIN_REQUEST on reject"
+        );
+    }
     {
         let pg_club_bg = Arc::clone(pg_club);
         let hub = Arc::clone(&state.notification_hub);
@@ -5556,12 +5821,28 @@ async fn ensure_club_table_member(
 ) -> Result<(), ApiError> {
     if let Some(meta) = state.handle.table_metadata(tid) {
         if let Some(cid) = meta.club_id {
-            state
+            match state
                 .handle
                 .services()
                 .clubs
                 .verify_table_join_eligible(AuthClubId(cid.0), user_id)
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(poker_clubs::ClubError::NotAMember(_)) => {
+                    if let Some(tourney_id) = meta.tournament_id {
+                        if state
+                            .tournaments
+                            .is_tournament_participant(tourney_id as i64, user_id.0)
+                            .await
+                        {
+                            return Ok(());
+                        }
+                    }
+                    return Err(poker_clubs::ClubError::NotAMember(user_id).into());
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     Ok(())
@@ -5574,36 +5855,81 @@ async fn ensure_club_table_member_any(
 ) -> Result<(), ApiError> {
     if let Some(meta) = state.handle.table_metadata(tid) {
         if let Some(cid) = meta.club_id {
-            state
+            match state
                 .handle
                 .services()
                 .clubs
                 .verify_table_join_eligible(AuthClubId(cid.0), user_id)
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(poker_clubs::ClubError::NotAMember(_)) => {
+                    if let Some(tourney_id) = meta.tournament_id {
+                        if state
+                            .tournaments
+                            .is_tournament_participant(tourney_id as i64, user_id.0)
+                            .await
+                        {
+                            return Ok(());
+                        }
+                    }
+                    return Err(poker_clubs::ClubError::NotAMember(user_id).into());
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         return Ok(());
     }
     if let Some(pg_tables) = &state.pg_tables {
         if let Ok(Some(rec)) = pg_tables.get_table_record(tid).await {
             if let Some(cid) = rec.club_id {
-                state
+                match state
                     .handle
                     .services()
                     .clubs
                     .verify_table_join_eligible(AuthClubId(cid.0), user_id)
-                    .await?;
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(poker_clubs::ClubError::NotAMember(_)) => {
+                        if !state
+                            .tournaments
+                            .is_tournament_table_participant(tid.0, user_id.0)
+                            .await
+                        {
+                            return Err(poker_clubs::ClubError::NotAMember(user_id).into());
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             return Ok(());
         }
     }
     if let Some(rec) = state.handle.get_terminated_table_in_memory(tid) {
         if let Some(cid) = rec.meta.club_id {
-            state
+            match state
                 .handle
                 .services()
                 .clubs
                 .verify_table_join_eligible(AuthClubId(cid.0), user_id)
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(poker_clubs::ClubError::NotAMember(_)) => {
+                    if let Some(tourney_id) = rec.meta.tournament_id {
+                        if state
+                            .tournaments
+                            .is_tournament_participant(tourney_id as i64, user_id.0)
+                            .await
+                        {
+                            return Ok(());
+                        }
+                    }
+                    return Err(poker_clubs::ClubError::NotAMember(user_id).into());
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     Ok(())
@@ -7190,6 +7516,28 @@ async fn seat_player_handler(
             },
         )
         .await?;
+    if let Err(e) = state
+        .notification_hub
+        .resolve_by_table(
+            tid.0,
+            &[
+                "CLUB_TABLE_STARTED",
+                "TOURNAMENT_STARTED",
+                "TOURNAMENT_ENTRY_APPROVED",
+            ],
+            Some(claims.sub.0),
+            "Seated",
+            now_secs() as i64,
+        )
+        .await
+    {
+        tracing::warn!(
+            table_id = tid.0,
+            user_id = claims.sub.0,
+            error = %e,
+            "failed to resolve seated table notifications"
+        );
+    }
     Ok(Json(serde_json::json!({
         "table_id": tid.0,
         "seat": body.seat,
@@ -7446,6 +7794,49 @@ async fn decide_buyin_request_handler(
         .handle
         .decide_chip_request_async(tid, request_id, UserId(claims.sub.0), body.approve)
         .await?;
+    let decision_label = if decided.approved {
+        "Approved"
+    } else {
+        "Rejected"
+    };
+    if let Err(e) = state
+        .notification_hub
+        .resolve_by_table(
+            tid.0,
+            &["TABLE_BUYIN_REQUEST"],
+            None,
+            decision_label,
+            now_secs() as i64,
+        )
+        .await
+    {
+        tracing::warn!(
+            table_id = tid.0,
+            request_id,
+            error = %e,
+            "failed to resolve TABLE_BUYIN_REQUEST"
+        );
+    }
+    if decided.approved && decided.kind == ChipRequestKind::BuyIn {
+        if let Err(e) = state
+            .notification_hub
+            .resolve_by_table(
+                tid.0,
+                &["CLUB_TABLE_STARTED"],
+                Some(decided.user_id.0),
+                "Seated",
+                now_secs() as i64,
+            )
+            .await
+        {
+            tracing::warn!(
+                table_id = tid.0,
+                user_id = decided.user_id.0,
+                error = %e,
+                "failed to resolve CLUB_TABLE_STARTED on approved buy-in"
+            );
+        }
+    }
     Ok(Json(serde_json::json!({
         "request_id": decided.request_id,
         "approved": decided.approved,
@@ -8261,6 +8652,24 @@ async fn redeem_promo_handler(
         .billing
         .redeem_promo_code(uid, code, now_secs())
         .await?;
+    if outcome.credited_amount > 0 {
+        if let Err(e) = state
+            .notification_hub
+            .resolve_for_user_kind(
+                claims.sub.0,
+                &["LOW_HOSTING_CREDITS"],
+                "Topped Up",
+                now_secs() as i64,
+            )
+            .await
+        {
+            tracing::warn!(
+                user_id = claims.sub.0,
+                error = %e,
+                "failed to resolve LOW_HOSTING_CREDITS after promo redeem"
+            );
+        }
+    }
     Ok(Json(serde_json::json!({
         "owner_id": claims.sub.0,
         "code": outcome.code,
@@ -8417,6 +8826,24 @@ async fn purchase_credits_handler(
         .billing
         .verify_and_grant_receipt(raw)
         .await?;
+    if !outcome.already_processed && outcome.credited_amount > 0 {
+        if let Err(e) = state
+            .notification_hub
+            .resolve_for_user_kind(
+                claims.sub.0,
+                &["LOW_HOSTING_CREDITS"],
+                "Topped Up",
+                now_secs() as i64,
+            )
+            .await
+        {
+            tracing::warn!(
+                user_id = claims.sub.0,
+                error = %e,
+                "failed to resolve LOW_HOSTING_CREDITS after purchase"
+            );
+        }
+    }
 
     Ok(Json(serde_json::json!({
         "owner_id": claims.sub.0,
@@ -8471,6 +8898,24 @@ async fn submit_receipt_handler(
         .billing
         .verify_and_grant_receipt(raw)
         .await?;
+    if !outcome.already_processed && outcome.credited_amount > 0 {
+        if let Err(e) = state
+            .notification_hub
+            .resolve_for_user_kind(
+                claims.sub.0,
+                &["LOW_HOSTING_CREDITS"],
+                "Topped Up",
+                now_secs() as i64,
+            )
+            .await
+        {
+            tracing::warn!(
+                user_id = claims.sub.0,
+                error = %e,
+                "failed to resolve LOW_HOSTING_CREDITS after receipt grant"
+            );
+        }
+    }
 
     Ok(Json(serde_json::json!({
         "owner_id": claims.sub.0,
@@ -8858,10 +9303,10 @@ async fn list_notifications_handler(
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    let (notifications, unread_count) = state
+    let (notifications, unread_count, action_required_count) = state
         .notification_hub
         .store()
-        .list_notifications(claims.sub.0, q.limit)
+        .list_notifications_with_counts(claims.sub.0, q.limit)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, user_id = claims.sub.0, "failed to list notifications");
@@ -8873,6 +9318,7 @@ async fn list_notifications_handler(
         })?;
     Ok(Json(serde_json::json!({
         "unread_count": unread_count,
+        "action_required_count": action_required_count,
         "notifications": notifications,
     })))
 }
@@ -8883,6 +9329,8 @@ struct MarkNotificationsReadPayload {
     notification_ids: Vec<i64>,
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    fyi_only: bool,
 }
 
 async fn mark_notifications_read_handler(
@@ -8891,20 +9339,83 @@ async fn mark_notifications_read_handler(
     Json(body): Json<MarkNotificationsReadPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    let unread_count = state
-        .notification_hub
-        .store()
-        .mark_read(claims.sub.0, body.notification_ids, body.all)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, user_id = claims.sub.0, "failed to mark notifications read");
+    let store = state.notification_hub.store();
+    if body.fyi_only {
+        store.mark_fyi_read(claims.sub.0).await
+    } else {
+        store
+            .mark_read(claims.sub.0, body.notification_ids, body.all)
+            .await
+    }
+    .map_err(|e| {
+        tracing::error!(error = %e, user_id = claims.sub.0, "failed to mark notifications read");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "notif_error",
+            "Unable to update notifications right now. Please try again.",
+        )
+    })?;
+    let (unread_count, action_required_count) =
+        store.badge_counts(claims.sub.0).await.map_err(|e| {
+            tracing::error!(error = %e, user_id = claims.sub.0, "failed to count notifications");
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "notif_error",
                 "Unable to update notifications right now. Please try again.",
             )
         })?;
-    Ok(Json(serde_json::json!({ "unread_count": unread_count })))
+    Ok(Json(serde_json::json!({
+        "unread_count": unread_count,
+        "action_required_count": action_required_count,
+    })))
+}
+
+#[derive(Deserialize)]
+struct MarkNotificationsReadContextPayload {
+    #[serde(default)]
+    club_id: Option<u64>,
+    #[serde(default)]
+    table_id: Option<u64>,
+    #[serde(default)]
+    tournament_id: Option<i64>,
+}
+
+async fn mark_notifications_read_context_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<MarkNotificationsReadContextPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let store = state.notification_hub.store();
+    store
+        .mark_context_read(
+            claims.sub.0,
+            body.club_id,
+            body.table_id,
+            body.tournament_id,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, user_id = claims.sub.0, "failed to mark context notifications read");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "notif_error",
+                "Unable to update notifications right now. Please try again.",
+            )
+        })?;
+    let (unread_count, action_required_count) =
+        store.badge_counts(claims.sub.0).await.map_err(|e| {
+            tracing::error!(error = %e, user_id = claims.sub.0, "failed to count notifications");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "notif_error",
+                "Unable to update notifications right now. Please try again.",
+            )
+        })?;
+    Ok(Json(serde_json::json!({
+        "unread_count": unread_count,
+        "action_required_count": action_required_count,
+    })))
 }
 
 async fn get_notification_prefs_handler(
@@ -9062,6 +9573,40 @@ mod tests {
         ))
         .expect_err("missing entropy source must fail closed instead of falling back");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn ip_and_redeem_rate_limiters_enforce_fixed_window_and_cap() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let limiter = super::IpRateLimiter::new(3);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(limiter.allow(ip));
+        assert!(limiter.allow(ip));
+        assert!(limiter.allow(ip));
+        assert!(!limiter.allow(ip));
+
+        // Verify hard cap at MAX_RATE_LIMIT_ENTRIES (4096) across distinct IPs.
+        for i in 0..(super::MAX_RATE_LIMIT_ENTRIES + 64) {
+            let octets = (i as u32).to_be_bytes();
+            let next_ip = IpAddr::V4(Ipv4Addr::new(11, octets[1], octets[2], octets[3]));
+            assert!(limiter.allow(next_ip));
+        }
+        assert_eq!(
+            limiter.buckets.lock().unwrap().len(),
+            super::MAX_RATE_LIMIT_ENTRIES
+        );
+
+        // Verify RedeemRateLimiter blocks on owner limit without consuming a second IP's quota.
+        let redeem = super::RedeemRateLimiter::new(2);
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2));
+        assert!(redeem.allow(1, ip_a));
+        assert!(redeem.allow(1, ip_a));
+        assert!(!redeem.allow(1, ip_b));
+        assert!(redeem.allow(2, ip_b));
+        assert!(redeem.allow(2, ip_b));
+        assert!(!redeem.allow(2, ip_b));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9769,6 +10314,41 @@ impl From<crate::tournament::TournamentApiError> for ApiError {
     }
 }
 
+#[derive(Deserialize, Default)]
+struct TournamentInviteQuery {
+    #[serde(default)]
+    invite_code: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct JoinClubFromTournamentPayload {
+    #[serde(default)]
+    nickname: Option<String>,
+}
+
+fn resolve_public_web_origin(headers: &HeaderMap, state: &ApiState) -> String {
+    let base_url = state
+        .config
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| u.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("acekicker.app");
+            let scheme = if host.starts_with("127.0.0.1") || host.starts_with("localhost") {
+                "http"
+            } else {
+                "https"
+            };
+            format!("{scheme}://{host}")
+        });
+    canonical_web_origin(&base_url)
+}
+
 async fn ensure_club_tournament_member(
     state: &ApiState,
     club_id: u64,
@@ -9781,6 +10361,470 @@ async fn ensure_club_tournament_member(
         .verify_table_join_eligible(AuthClubId(club_id), user_id)
         .await?;
     Ok(())
+}
+
+async fn ensure_tournament_access(
+    state: &ApiState,
+    club_id: u64,
+    tournament_id: i64,
+    user_id: AuthUserId,
+    invite_code: Option<&str>,
+) -> Result<(), ApiError> {
+    match state
+        .handle
+        .services()
+        .clubs
+        .verify_table_join_eligible(AuthClubId(club_id), user_id)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(poker_clubs::ClubError::MemberBanned(_)) => {
+            Err(poker_clubs::ClubError::MemberBanned(user_id).into())
+        }
+        Err(poker_clubs::ClubError::NotAMember(_)) => {
+            if state
+                .tournaments
+                .is_tournament_participant(tournament_id, user_id.0)
+                .await
+            {
+                return Ok(());
+            }
+            if let Some(code) = invite_code {
+                if state
+                    .tournaments
+                    .verify_invite_code_for_tournament(club_id, tournament_id, code)
+                    .await
+                {
+                    return Ok(());
+                }
+            }
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "not_a_member",
+                "Join this tournament via an invite link or join the club first.",
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn enrich_tournament_lobby_response(
+    headers: &HeaderMap,
+    state: &ApiState,
+    club_id: u64,
+    viewer_id: AuthUserId,
+    is_director: bool,
+    mut lobby: serde_json::Value,
+) -> serde_json::Value {
+    let web_origin = resolve_public_web_origin(headers, state);
+    if let Some(code) = lobby
+        .get("invite_code")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty())
+    {
+        lobby["invite_url"] = serde_json::json!(format!("{web_origin}/tourney/{code}"));
+        lobby["deep_link"] = serde_json::json!(format!("clubpoker://tourney/{code}"));
+    }
+
+    if let Some(pg_club) = &state.pg_club {
+        if let Ok(Some(info)) = pg_club
+            .get_club_recruitment_info(AuthClubId(club_id), Some(viewer_id))
+            .await
+        {
+            lobby["club_name"] = serde_json::json!(info.club_name);
+            lobby["club_member_count"] = serde_json::json!(info.active_member_count);
+            lobby["club_membership_status"] = serde_json::json!(info.viewer_status);
+            lobby["club_auto_approve"] = serde_json::json!(info.auto_approve_join_requests);
+        }
+        if is_director {
+            let user_ids: Vec<u64> = lobby
+                .get("standings")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.get("user_id").and_then(|u| u.as_u64()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !user_ids.is_empty() {
+                if let Ok(status_map) = pg_club
+                    .list_membership_statuses_for_users(AuthClubId(club_id), &user_ids)
+                    .await
+                {
+                    if let Some(arr) = lobby.get_mut("standings").and_then(|v| v.as_array_mut()) {
+                        for item in arr {
+                            if let Some(uid) = item.get("user_id").and_then(|u| u.as_u64()) {
+                                let status = status_map
+                                    .get(&uid)
+                                    .map(String::as_str)
+                                    .unwrap_or("none");
+                                item["club_membership_status"] = serde_json::json!(status);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let fallback_status = if state
+            .handle
+            .services()
+            .clubs
+            .verify_table_join_eligible(AuthClubId(club_id), viewer_id)
+            .await
+            .is_ok()
+        {
+            "active"
+        } else {
+            "none"
+        };
+        lobby["club_membership_status"] = serde_json::json!(fallback_status);
+        lobby["club_auto_approve"] = serde_json::json!(false);
+    }
+
+    lobby
+}
+
+async fn public_tournament_invite_landing_handler(
+    Path(invite_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    let preview = state
+        .tournaments
+        .get_public_invite_preview(&invite_code)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Tournament invite not found.",
+            )
+        })?;
+    if !preview.allow_guest_link {
+        let store_buttons_html = render_store_buttons_html();
+        let html = format!(
+            r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Guest Invite Disabled — Ace Kicker</title>
+<meta property="og:type" content="website" />
+<meta property="og:title" content="Club Tournament — Ace Kicker" />
+<meta property="og:description" content="This private tournament requires club membership to join in Ace Kicker." />
+<meta property="og:image" content="{OG_IMAGE_URL}" />
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: radial-gradient(circle at top, #0f2920 0%, #071310 60%); color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 400px; width: 100%; text-align: center; box-shadow: 0 18px 40px rgba(0,0,0,0.45); }}
+  .badge {{ display: inline-block; background: #ff6b6b22; color: #ff8787; border: 1px solid #ff6b6b55; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; padding: 4px 12px; margin-bottom: 10px; }}
+  .store-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }}
+  .btn-store {{ display: block; background: #132b22; color: #f3f8f5; border: 1px solid #35806288; font-weight: 700; text-decoration: none; padding: 10px 10px; border-radius: 10px; text-align: center; font-size: 12px; }}
+  p {{ color: #9bb8ac; font-size: 14px; line-height: 1.5; margin: 8px 0; }}
+  .compliance {{ font-size: 11px; color: #7f9c90; margin-top: 14px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">INVITE RESTRICTED</div>
+    <h2>Guest Invite Link Disabled</h2>
+    <p>This tournament is limited to club members. Ask the host for a club invite, or open Ace Kicker to view your clubs.</p>
+    {store_buttons_html}
+    <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
+  </div>
+</body>
+</html>"#
+        );
+        return Ok((StatusCode::FORBIDDEN, Html(html)).into_response());
+    }
+    let (club_name, member_count) = if let Some(pg_club) = &state.pg_club {
+        match pg_club
+            .get_club_recruitment_info(AuthClubId(preview.club_id), None)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(info) => (info.club_name, info.active_member_count),
+            None => ("Ace Kicker Club".to_owned(), 0),
+        }
+    } else {
+        ("Ace Kicker Club".to_owned(), 0)
+    };
+    let escaped_tourney = escape_html(&preview.name);
+    let escaped_club = escape_html(&club_name);
+    let escaped_code = escape_html(&preview.invite_code);
+    let escaped_variant = escape_html(&preview.variant);
+    let members_note = if member_count > 0 {
+        format!(" • {member_count} members")
+    } else {
+        String::new()
+    };
+    let og_desc = format!(
+        "{escaped_variant} • {} starting play chips • {}-Max • Tap to register in Ace Kicker",
+        preview.starting_stack, preview.table_size
+    );
+    let store_buttons_html = render_store_buttons_html();
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Join {escaped_tourney} — Ace Kicker</title>
+<meta property="og:type" content="website" />
+<meta property="og:title" content="Join {escaped_tourney} — {escaped_club}" />
+<meta property="og:description" content="{og_desc}" />
+<meta property="og:image" content="{OG_IMAGE_URL}" />
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: radial-gradient(circle at top, #0f2920 0%, #071310 60%); color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 400px; width: 100%; text-align: center; box-shadow: 0 18px 40px rgba(0,0,0,0.45); }}
+  .badge {{ display: inline-block; background: #d9b25f22; color: #d9b25f; border: 1px solid #d9b25f55; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; padding: 4px 12px; margin-bottom: 10px; }}
+  .code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 26px; letter-spacing: 3px; color: #d9b25f; background: #153128; padding: 12px 16px; border-radius: 12px; margin: 16px 0 10px; }}
+  .meta {{ color: #c7dcd3; font-size: 14px; margin: 10px 0 4px; }}
+  .btn {{ display: block; background: #d9b25f; color: #1b1405; font-weight: 800; text-decoration: none; padding: 14px 20px; border-radius: 12px; width: 100%; font-size: 15px; border: none; cursor: pointer; margin-top: 8px; }}
+  .btn.sec {{ background: #132b22; color: #d9b25f; border: 1px solid #d9b25f55; font-weight: 700; padding: 11px 16px; font-size: 13.5px; margin-top: 0; }}
+  .store-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }}
+  .btn-store {{ display: block; background: #132b22; color: #f3f8f5; border: 1px solid #35806288; font-weight: 700; text-decoration: none; padding: 10px 10px; border-radius: 10px; text-align: center; font-size: 12px; }}
+  p {{ color: #9bb8ac; font-size: 14px; margin: 8px 0; }}
+  .compliance {{ font-size: 11px; color: #7f9c90; margin-top: 14px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">CLUB TOURNAMENT INVITE</div>
+    <h2>{escaped_tourney}</h2>
+    <p>Hosted by <strong>{escaped_club}</strong>{members_note}</p>
+    <div class="meta">{escaped_variant} • {}-Max • {} starting Play Chips</div>
+    <div class="meta">{}/{} players registered</div>
+    <div class="code">{escaped_code}</div>
+    <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
+    <a class="btn" href="clubpoker://tourney/{escaped_code}">Open in Ace Kicker</a>
+    {store_buttons_html}
+    <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
+  </div>
+  {INVITE_COPY_SCRIPT}
+</body>
+</html>"#,
+        preview.table_size,
+        preview.starting_stack,
+        preview.total_entries,
+        preview.max_players
+    );
+    Ok(Html(html).into_response())
+}
+
+async fn resolve_tournament_invite_handler(
+    headers: HeaderMap,
+    Path(invite_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let (club_id, tournament_id, _allow_guest) = state
+        .tournaments
+        .resolve_invite_code(&invite_code)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "tournament_not_found",
+                "Tournament invite code not found.",
+            )
+        })?;
+    ensure_tournament_access(
+        &state,
+        club_id,
+        tournament_id,
+        claims.sub,
+        Some(&invite_code),
+    )
+    .await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let lobby = state
+        .tournaments
+        .get_tournament_lobby(club_id, tournament_id, claims.sub.0, is_director)
+        .await?;
+    let lobby =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, is_director, lobby)
+            .await;
+    Ok((StatusCode::OK, Json(lobby)))
+}
+
+async fn list_my_tournaments_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let items = state.tournaments.list_user_tournaments(claims.sub.0).await;
+    let mut club_cache: HashMap<u64, (String, String)> = HashMap::new();
+    let mut out = Vec::with_capacity(items.len());
+    for t in items {
+        let (club_name, club_status) = if let Some(cached) = club_cache.get(&t.club_id) {
+            cached.clone()
+        } else {
+            let val = if let Some(pg_club) = &state.pg_club {
+                match pg_club
+                    .get_club_recruitment_info(AuthClubId(t.club_id), Some(claims.sub))
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    Some(info) => (info.club_name, info.viewer_status),
+                    None => (format!("Club #{}", t.club_id), "none".to_owned()),
+                }
+            } else {
+                let st = if state
+                    .handle
+                    .services()
+                    .clubs
+                    .verify_table_join_eligible(AuthClubId(t.club_id), claims.sub)
+                    .await
+                    .is_ok()
+                {
+                    "active"
+                } else {
+                    "none"
+                };
+                (format!("Club #{}", t.club_id), st.to_owned())
+            };
+            club_cache.insert(t.club_id, val.clone());
+            val
+        };
+        out.push(serde_json::json!({
+            "tournament_id": t.tournament_id,
+            "club_id": t.club_id,
+            "club_name": club_name,
+            "club_membership_status": club_status,
+            "name": t.name,
+            "invite_code": t.invite_code,
+            "status": t.status,
+            "my_status": t.my_status,
+            "table_id": t.table_id,
+            "variant": t.variant,
+            "players_remaining": t.players_remaining,
+            "total_entries": t.total_entries,
+            "scheduled_start_ms": t.scheduled_start_ms,
+            "updated_at_ms": t.updated_at_ms,
+            "ended_at_ms": t.ended_at_ms,
+        }));
+    }
+    Ok(Json(serde_json::json!({ "tournaments": out })))
+}
+
+async fn join_club_from_tournament_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+    body: Option<Json<JoinClubFromTournamentPayload>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+    let pg_club = state.pg_club.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL club repository not configured",
+        )
+    })?;
+    // Ensure user is not banned and actually registered in this tournament.
+    if let Err(poker_clubs::ClubError::MemberBanned(_)) = state
+        .handle
+        .services()
+        .clubs
+        .verify_table_join_eligible(AuthClubId(club_id), claims.sub)
+        .await
+    {
+        return Err(poker_clubs::ClubError::MemberBanned(claims.sub).into());
+    }
+    if !state
+        .tournaments
+        .is_tournament_participant(tournament_id, claims.sub.0)
+        .await
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Register for this tournament before joining the host club.",
+        ));
+    }
+    let nickname = body.and_then(|Json(p)| p.nickname);
+    if let Some(nick) = nickname.as_deref() {
+        if state.handle.services().moderation.contains_profanity(nick) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "moderation_rejected",
+                "Club nickname contains disallowed words.",
+            ));
+        }
+    }
+    let tourney_name = state
+        .tournaments
+        .get_tournament_lobby(club_id, tournament_id, claims.sub.0, false)
+        .await
+        .ok()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| format!("Tournament #{tournament_id}"));
+    let summary = pg_club
+        .join_club(
+            AuthClubId(club_id),
+            claims.sub,
+            nickname.as_deref(),
+            Timestamp::from_secs(now_secs()),
+        )
+        .await?;
+    if summary.status == "Pending" {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        let club_name = summary.name.clone();
+        let applicant_nick = summary.nickname.clone();
+        let applicant_id = claims.sub.0;
+        let t_name = tourney_name.clone();
+        tokio::spawn(async move {
+            let admins = pg_club_bg
+                .list_club_admin_ids(AuthClubId(club_id))
+                .await
+                .unwrap_or_default();
+            let recipients: Vec<u64> = admins
+                .into_iter()
+                .map(|u| u.0)
+                .filter(|&uid| uid != applicant_id)
+                .collect();
+            hub.notify_users(
+                recipients,
+                "CLUB_JOIN_REQUEST",
+                Some(club_id),
+                None,
+                format!("Join request • {club_name}"),
+                format!("{applicant_nick} (from {t_name}) requested to join {club_name}."),
+                serde_json::json!({ "applicant_user_id": applicant_id, "tournament_id": tournament_id }),
+            )
+            .await;
+        });
+    }
+    let status_code = if summary.status == "Pending" {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status_code,
+        Json(serde_json::json!({
+            "club_id": summary.club_id.0,
+            "name": summary.name,
+            "owner_id": summary.owner_id.0,
+            "role": summary.role,
+            "nickname": summary.nickname,
+            "status": summary.status,
+            "allow_members_to_host": summary.allow_members_to_host,
+            "show_ledger_to_all": summary.show_ledger_to_all,
+        })),
+    ))
 }
 
 async fn resolve_player_display_name(state: &ApiState, user_id: AuthUserId) -> String {
@@ -9818,6 +10862,51 @@ async fn create_club_tournament_handler(
         .tournaments
         .create_tournament(club_id, claims.sub.0, body)
         .await?;
+    let created =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, true, created)
+            .await;
+
+    // Notify active club members (excluding creator) about the new tournament.
+    if let Some(pg_club) = &state.pg_club {
+        let pg_club_bg = Arc::clone(pg_club);
+        let hub = Arc::clone(&state.notification_hub);
+        let creator_id = claims.sub.0;
+        let t_id = created.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let t_name = created
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("New Tournament")
+            .to_owned();
+        let club_name = created
+            .get("club_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Your Club")
+            .to_owned();
+        tokio::spawn(async move {
+            let members = pg_club_bg
+                .list_active_member_ids(AuthClubId(club_id))
+                .await
+                .unwrap_or_default();
+            let recipients: Vec<u64> = members
+                .into_iter()
+                .map(|u| u.0)
+                .filter(|&uid| uid != creator_id)
+                .collect();
+            if !recipients.is_empty() {
+                hub.notify_users(
+                    recipients,
+                    "TOURNAMENT_CREATED",
+                    Some(club_id),
+                    None,
+                    format!("New Tournament • {club_name}"),
+                    format!("{t_name} is open for registration!"),
+                    serde_json::json!({ "tournament_id": t_id }),
+                )
+                .await;
+            }
+        });
+    }
+
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -9839,21 +10928,33 @@ async fn list_club_tournaments_handler(
 async fn get_club_tournament_lobby_handler(
     headers: HeaderMap,
     Path((club_id, tournament_id)): Path<(u64, i64)>,
+    Query(q): Query<TournamentInviteQuery>,
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    ensure_tournament_access(
+        &state,
+        club_id,
+        tournament_id,
+        claims.sub,
+        q.invite_code.as_deref(),
+    )
+    .await?;
     let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
     let lobby = state
         .tournaments
         .get_tournament_lobby(club_id, tournament_id, claims.sub.0, is_director)
         .await?;
+    let lobby =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, is_director, lobby)
+            .await;
     Ok((StatusCode::OK, Json(lobby)))
 }
 
 async fn register_club_tournament_handler(
     headers: HeaderMap,
     Path((club_id, tournament_id)): Path<(u64, i64)>,
+    Query(q): Query<TournamentInviteQuery>,
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
@@ -9863,13 +10964,23 @@ async fn register_club_tournament_handler(
         .auth
         .require_gameplay_eligible(claims.sub)
         .await?;
-    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    ensure_tournament_access(
+        &state,
+        club_id,
+        tournament_id,
+        claims.sub,
+        q.invite_code.as_deref(),
+    )
+    .await?;
     let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
     let display_name = resolve_player_display_name(&state, claims.sub).await;
     let lobby = state
         .tournaments
         .register_player(club_id, tournament_id, claims.sub.0, display_name, is_director)
         .await?;
+    let lobby =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, is_director, lobby)
+            .await;
     Ok((StatusCode::OK, Json(lobby)))
 }
 
@@ -9879,12 +10990,15 @@ async fn unregister_club_tournament_handler(
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    ensure_tournament_access(&state, club_id, tournament_id, claims.sub, None).await?;
     let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
     let lobby = state
         .tournaments
         .unregister_player(club_id, tournament_id, claims.sub.0, is_director)
         .await?;
+    let lobby =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, is_director, lobby)
+            .await;
     Ok((StatusCode::OK, Json(lobby)))
 }
 
@@ -9900,12 +11014,15 @@ async fn reenter_club_tournament_handler(
         .auth
         .require_gameplay_eligible(claims.sub)
         .await?;
-    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    ensure_tournament_access(&state, club_id, tournament_id, claims.sub, None).await?;
     let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
     let lobby = state
         .tournaments
         .reenter_player(club_id, tournament_id, claims.sub.0, is_director)
         .await?;
+    let lobby =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, is_director, lobby)
+            .await;
     Ok((StatusCode::OK, Json(lobby)))
 }
 
@@ -9921,12 +11038,15 @@ async fn rebuy_club_tournament_handler(
         .auth
         .require_gameplay_eligible(claims.sub)
         .await?;
-    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    ensure_tournament_access(&state, club_id, tournament_id, claims.sub, None).await?;
     let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
     let lobby = state
         .tournaments
         .rebuy_player(club_id, tournament_id, claims.sub.0, is_director)
         .await?;
+    let lobby =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, is_director, lobby)
+            .await;
     Ok((StatusCode::OK, Json(lobby)))
 }
 
@@ -9942,12 +11062,15 @@ async fn addon_club_tournament_handler(
         .auth
         .require_gameplay_eligible(claims.sub)
         .await?;
-    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    ensure_tournament_access(&state, club_id, tournament_id, claims.sub, None).await?;
     let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
     let lobby = state
         .tournaments
         .addon_player(club_id, tournament_id, claims.sub.0, is_director)
         .await?;
+    let lobby =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, is_director, lobby)
+            .await;
     Ok((StatusCode::OK, Json(lobby)))
 }
 
@@ -9969,6 +11092,8 @@ async fn director_club_tournament_handler(
         .tournaments
         .director_action(club_id, tournament_id, claims.sub.0, body)
         .await?;
+    let lobby =
+        enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, true, lobby).await;
     Ok((StatusCode::OK, Json(lobby)))
 }
 
@@ -9978,11 +11103,300 @@ async fn get_club_tournament_results_handler(
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
-    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    ensure_tournament_access(&state, club_id, tournament_id, claims.sub, None).await?;
     let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
     let results = state
         .tournaments
         .get_tournament_results(club_id, tournament_id, is_director)
         .await?;
     Ok((StatusCode::OK, Json(results)))
+}
+
+impl From<crate::stats::StatsServiceError> for ApiError {
+    fn from(err: crate::stats::StatsServiceError) -> Self {
+        use crate::stats::StatsServiceError as S;
+        match err {
+            S::BadRequest(m) => Self::new(StatusCode::BAD_REQUEST, "invalid_input", m),
+            S::ProRequired(m) => Self::new(StatusCode::FORBIDDEN, "pro_required", m),
+            S::InsufficientCredits {
+                available_centi,
+                required_centi,
+            } => Self::new(
+                StatusCode::PAYMENT_REQUIRED,
+                "insufficient_credits",
+                format!(
+                    "You need {required_centi} centi-credits in Hosting Credits (available: {available_centi})."
+                ),
+            ),
+            S::Internal(m) => {
+                tracing::error!(error = %m, "stats service internal error");
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "Unable to load Table Intel stats right now.",
+                )
+            }
+        }
+    }
+}
+
+async fn require_stats_enabled(
+    state: &ApiState,
+) -> Result<crate::remote_config::RemoteStatsConfig, ApiError> {
+    let cfg = state.remote_config.stats_config(&state.config).await;
+    if !cfg.enabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "stats_disabled",
+            "Table Intel & Smart HUD is currently disabled.",
+        ));
+    }
+    Ok(cfg)
+}
+
+async fn resolve_club_hud_enabled(state: &ApiState, club_id: u64) -> bool {
+    if let Some(v) = state.stats.club_hud_allowed_override(club_id) {
+        return v;
+    }
+    state
+        .handle
+        .services()
+        .clubs
+        .is_opponent_hud_allowed(AuthClubId(club_id))
+        .await
+}
+
+async fn get_stats_entitlement_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let cfg = require_stats_enabled(&state).await?;
+    let view = state
+        .stats
+        .get_entitlement(claims.sub.0, &cfg, now_secs())
+        .await?;
+    Ok((StatusCode::OK, Json(view)))
+}
+
+async fn activate_stats_trial_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let cfg = require_stats_enabled(&state).await?;
+    let resp = state
+        .stats
+        .activate_trial(claims.sub.0, &cfg, now_secs())
+        .await?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+#[derive(Deserialize)]
+struct RedeemStatsPassPayload {
+    pass_kind: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+async fn redeem_stats_pass_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+    Json(body): Json<RedeemStatsPassPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let cfg = require_stats_enabled(&state).await?;
+    let resp = state
+        .stats
+        .redeem_credit_pass(
+            state.handle.services().billing.as_ref(),
+            claims.sub.0,
+            &body.pass_kind,
+            body.idempotency_key,
+            &cfg,
+            now_secs(),
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+#[derive(Deserialize, Default)]
+struct SelfStatsQuery {
+    #[serde(default)]
+    club_id: Option<u64>,
+    #[serde(default)]
+    variant: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn get_self_stats_handler(
+    headers: HeaderMap,
+    Query(query): Query<SelfStatsQuery>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let cfg = require_stats_enabled(&state).await?;
+    if let Some(cid) = query.club_id {
+        state
+            .handle
+            .services()
+            .clubs
+            .verify_table_join_eligible(AuthClubId(cid), claims.sub)
+            .await?;
+    }
+    let resp = state
+        .stats
+        .get_self_stats(
+            claims.sub.0,
+            query.club_id,
+            query.variant.as_deref(),
+            query.format.as_deref(),
+            &cfg,
+            now_secs(),
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+async fn get_table_hud_handler(
+    headers: HeaderMap,
+    Path(id_or_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let cfg = require_stats_enabled(&state).await?;
+    if let Some(replay_resp) = maybe_fly_replay(&state, &headers, &id_or_code).await? {
+        return Ok(replay_resp);
+    }
+    let tid = state
+        .handle
+        .resolve_table_id(&id_or_code)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    ensure_club_table_member(&state, tid, claims.sub).await?;
+    let meta = state.handle.table_metadata(tid);
+    let view = state
+        .handle
+        .project_table_view_async(tid, Some(UserId(claims.sub.0)))
+        .await?;
+    let club_id = view.club_id.map(|c| c.0).or_else(|| meta.as_ref().and_then(|m| m.club_id.map(|c| c.0)));
+    let club_hud_enabled = match club_id {
+        Some(cid) => resolve_club_hud_enabled(&state, cid).await,
+        None => false,
+    };
+    let variant = match view.config.variant {
+        poker_core::Variant::Nlh => "Nlh",
+        poker_core::Variant::Plo4 => "Plo4",
+        poker_core::Variant::Roe => "Roe",
+    };
+    let format = if meta.as_ref().is_some_and(|m| m.tournament_id.is_some())
+        || view.config.tournament_mode
+    {
+        "tournament"
+    } else {
+        "cash"
+    };
+    let seated: Vec<(u8, u64, String)> = view
+        .seats
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| {
+            slot.as_ref()
+                .map(|s| (idx as u8, s.player_id.0, s.display_name.clone()))
+        })
+        .collect();
+    let resp = state
+        .stats
+        .get_table_hud(
+            claims.sub.0,
+            tid.0,
+            club_id,
+            variant,
+            format,
+            club_hud_enabled,
+            seated,
+            &cfg,
+            now_secs(),
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(resp)).into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct PlayerStatsQuery {
+    #[serde(default)]
+    club_id: Option<u64>,
+    #[serde(default)]
+    variant: Option<String>,
+}
+
+async fn get_player_stats_handler(
+    headers: HeaderMap,
+    Path(target_user_id): Path<u64>,
+    Query(query): Query<PlayerStatsQuery>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let cfg = require_stats_enabled(&state).await?;
+    let is_self = claims.sub.0 == target_user_id;
+    let club_hud_enabled = if let Some(cid) = query.club_id {
+        state
+            .handle
+            .services()
+            .clubs
+            .verify_table_join_eligible(AuthClubId(cid), claims.sub)
+            .await?;
+        resolve_club_hud_enabled(&state, cid).await
+    } else if !is_self {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "club_id is required when viewing another player's stats",
+        ));
+    } else {
+        true
+    };
+    let resp = state
+        .stats
+        .get_player_profile(
+            claims.sub.0,
+            target_user_id,
+            query.club_id,
+            query.variant.as_deref(),
+            club_hud_enabled,
+            &cfg,
+            now_secs(),
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+#[derive(Deserialize)]
+struct UpsertPlayerNotePayload {
+    color_tag: String,
+    #[serde(default)]
+    note_text: Option<String>,
+}
+
+async fn upsert_player_note_handler(
+    headers: HeaderMap,
+    Path(target_user_id): Path<u64>,
+    State(state): State<ApiState>,
+    Json(body): Json<UpsertPlayerNotePayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let cfg = require_stats_enabled(&state).await?;
+    let resp = state
+        .stats
+        .upsert_note(
+            claims.sub.0,
+            target_user_id,
+            &body.color_tag,
+            body.note_text.as_deref(),
+            &cfg,
+            now_secs(),
+            now_ms(),
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(resp)))
 }

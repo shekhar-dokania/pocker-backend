@@ -24,7 +24,7 @@ use tokio::sync::{mpsc as tokio_mpsc, Mutex as TokioMutex};
 
 use crate::actor::{TableActorHandle, TournamentTableEvent, TournamentTableEventHook};
 use crate::config::ServerConfig;
-use crate::executor::{now_ms, spawn_task};
+use crate::executor::{now_ms, now_secs, spawn_task};
 use crate::notifications::NotificationHub;
 use crate::remote_config::RemoteConfigService;
 use crate::server::{ServerError, ServerHandle};
@@ -35,6 +35,15 @@ const MAX_ANNOUNCEMENT_LEN: usize = 160;
 const MAX_TOURNAMENT_NAME_LEN: usize = 64;
 const HUD_BROADCAST_INTERVAL_MS: u64 = 2_000;
 const LAST_MOVED_HISTORY_CAP: usize = 16;
+const TOURNAMENT_LIVE_ALERT_KINDS: &[&str] = &[
+    "TOURNAMENT_CREATED",
+    "TOURNAMENT_STARTING_SOON",
+    "TOURNAMENT_STARTED",
+    "TOURNAMENT_RESUMED",
+    "TOURNAMENT_TABLE_MOVED",
+    "TOURNAMENT_FINAL_TABLE",
+    "TOURNAMENT_ENTRY_REQUEST",
+];
 
 /// Error returned by [`TournamentManager`] operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +157,13 @@ pub struct TournamentConfigInput {
     /// Optional Club Pool entry fee rate in basis points (`0..=1000`, Owner/Manager-private).
     #[serde(default)]
     pub club_pool_entry_bps: u16,
+    /// Whether non-club members may preview and register via the shareable invite link.
+    #[serde(default = "default_allow_guest_link")]
+    pub allow_guest_link: bool,
+}
+
+const fn default_allow_guest_link() -> bool {
+    true
 }
 
 const fn default_bounty_none() -> BountyMode {
@@ -309,6 +325,7 @@ struct TournamentRecord {
     club_id: u64,
     creator_user_id: u64,
     name: String,
+    invite_code: String,
     status: TournamentStatus,
     config: TournamentConfig,
     blind_levels: Vec<BlindLevel>,
@@ -342,6 +359,7 @@ struct TournamentRecord {
     ws_seq: u64,
     last_hud_push_ms: u64,
     clock_task_spawned: bool,
+    starting_soon_notified: bool,
     last_tick_ms: u64,
 }
 
@@ -353,6 +371,8 @@ impl TournamentRecord {
             creator_user_id: self.creator_user_id,
             name: self.name.clone(),
             status: status_to_wire(self.status).to_owned(),
+            invite_code: self.invite_code.clone(),
+            allow_guest_link: self.config.allow_guest_link,
             config: self.config.clone(),
             blind_levels: self.blind_levels.clone(),
             payouts: self.payouts.clone(),
@@ -538,6 +558,11 @@ impl TournamentRecord {
         let cur = self.current_level_row();
         let next = self.next_playing_level();
         let paid_places = self.compute_preview_payouts().len() as u32;
+        let pending_entries = self
+            .entries
+            .values()
+            .filter(|e| e.status == "pending")
+            .count() as u32;
         TournamentWsEnvelope::new(
             self.ws_seq,
             t_ms,
@@ -576,6 +601,7 @@ impl TournamentRecord {
                 late_reg_closed: self.late_reg_closed,
                 hand_for_hand: self.status == TournamentStatus::HandForHand,
                 paid_places,
+                pending_entries,
             },
         )
     }
@@ -629,8 +655,71 @@ impl TournamentRecord {
 #[derive(Default)]
 struct ManagerState {
     tournaments: HashMap<i64, TournamentRecord>,
+    invite_codes: HashMap<String, i64>,
     /// Lobby observer sockets registered via `/ws?tournament_id=<id>`.
     observers: HashMap<u64, HashMap<ConnId, (Option<u64>, BoundedWsOutbound)>>,
+}
+
+/// Public preview fields returned for the `/tourney/{code}` HTML landing page.
+#[derive(Clone, Debug)]
+pub struct PublicTournamentPreview {
+    /// Owning club ID.
+    pub club_id: u64,
+    /// Tournament ID.
+    pub tournament_id: i64,
+    /// Normalized 8-character uppercase invite code.
+    pub invite_code: String,
+    /// Tournament display name.
+    pub name: String,
+    /// Canonical status string.
+    pub status: String,
+    /// Game variant wire label (`NLH` or `PLO4`).
+    pub variant: String,
+    /// Starting stack in tournament chips.
+    pub starting_stack: u64,
+    /// Entry buy-in in virtual play chips.
+    pub buyin_chips: u64,
+    /// Max seats per table.
+    pub table_size: u8,
+    /// Max players allowed.
+    pub max_players: u16,
+    /// Current total entries.
+    pub total_entries: u32,
+    /// Whether non-members may view/register via this invite link.
+    pub allow_guest_link: bool,
+    /// Scheduled start timestamp in Unix epoch ms (if any).
+    pub scheduled_start_ms: Option<u64>,
+}
+
+/// Compact summary item returned by `GET /v1/tournaments/mine`.
+#[derive(Clone, Debug)]
+pub struct UserTournamentSummary {
+    /// Tournament ID.
+    pub tournament_id: i64,
+    /// Owning club ID.
+    pub club_id: u64,
+    /// Display name.
+    pub name: String,
+    /// Shareable invite code.
+    pub invite_code: String,
+    /// Tournament status wire string.
+    pub status: String,
+    /// User's entry status (`pending`, `registered`, `seated`, `eliminated`, `finished`).
+    pub my_status: String,
+    /// Assigned child table ID while seated.
+    pub table_id: Option<u64>,
+    /// Variant wire string (`Nlh` / `Plo4`).
+    pub variant: String,
+    /// Current players remaining.
+    pub players_remaining: u32,
+    /// Total entries.
+    pub total_entries: u32,
+    /// Scheduled start epoch ms (if any).
+    pub scheduled_start_ms: Option<u64>,
+    /// Last updated epoch ms.
+    pub updated_at_ms: u64,
+    /// Ended epoch ms (if terminal).
+    pub ended_at_ms: Option<u64>,
 }
 
 /// Central coordinator managing all active Club Tournaments (MTT + SNG).
@@ -785,6 +874,7 @@ impl TournamentManager {
                 club_id: pt.club_id,
                 creator_user_id: pt.creator_user_id,
                 name: pt.name.clone(),
+                invite_code: pt.invite_code.clone(),
                 status,
                 config: pt.config,
                 blind_levels: pt.blind_levels,
@@ -818,6 +908,7 @@ impl TournamentManager {
                 ws_seq: 1,
                 last_hud_push_ms: now_ms(),
                 clock_task_spawned: true,
+                starting_soon_notified: false,
                 last_tick_ms: now_ms(),
             };
 
@@ -888,7 +979,17 @@ impl TournamentManager {
                 needs_post_recovery_reconcile = true;
             }
 
-            self.state.lock().await.tournaments.insert(tid, rec);
+            for entry in rec.entries.values() {
+                if entry.status != "removed" {
+                    self.handle
+                        .set_tournament_participant(tid as u64, entry.user_id, true);
+                }
+            }
+            {
+                let mut g = self.state.lock().await;
+                g.invite_codes.insert(rec.invite_code.clone(), tid);
+                g.tournaments.insert(tid, rec);
+            }
             if needs_post_recovery_reconcile {
                 let mgr = self.clone();
                 spawn_task(async move {
@@ -946,11 +1047,25 @@ impl TournamentManager {
             .map_or(600_000, |l| l.duration_secs.saturating_mul(1_000));
         let t_ms = now_ms();
 
+        let invite_code = {
+            let g = self.state.lock().await;
+            let mut candidate = generate_tournament_invite_code(t_ms ^ creator_user_id ^ club_id);
+            let mut salt = 1u64;
+            while g.invite_codes.contains_key(&candidate) {
+                candidate = generate_tournament_invite_code(
+                    t_ms ^ creator_user_id ^ club_id ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                );
+                salt = salt.wrapping_add(1);
+            }
+            candidate
+        };
+
         let mut rec = TournamentRecord {
             id: 0,
             club_id,
             creator_user_id,
             name: name.clone(),
+            invite_code,
             status: TournamentStatus::Registering,
             config,
             blind_levels,
@@ -984,6 +1099,7 @@ impl TournamentManager {
             ws_seq: 0,
             last_hud_push_ms: t_ms,
             clock_task_spawned: false,
+            starting_soon_notified: false,
             last_tick_ms: t_ms,
         };
 
@@ -1010,7 +1126,11 @@ impl TournamentManager {
             rec.clock_task_spawned = true;
         }
         let lobby = self.build_lobby_json(&rec, Some(creator_user_id), true).await;
-        self.state.lock().await.tournaments.insert(id, rec);
+        {
+            let mut g = self.state.lock().await;
+            g.invite_codes.insert(rec.invite_code.clone(), id);
+            g.tournaments.insert(id, rec);
+        }
 
         if should_spawn_clock {
             self.spawn_clock_task(id);
@@ -1025,93 +1145,146 @@ impl TournamentManager {
         club_id: u64,
         is_director: bool,
     ) -> Result<Value, TournamentApiError> {
-        // Hydrate from Postgres if not yet loaded into memory.
+        // Hydrate from Postgres if not yet loaded into memory (without holding `self.state` across I/O).
         if let Some(pg) = &self.pg_tournaments {
             let rows = pg
                 .list_club_tournaments(club_id, 100)
                 .await
                 .map_err(TournamentApiError::Internal)?;
-            let mut g = self.state.lock().await;
-            for pt in rows {
-                if let std::collections::hash_map::Entry::Vacant(slot) = g.tournaments.entry(pt.id) {
-                    let entries_raw = pg.list_entries(pt.id).await.unwrap_or_default();
-                    let entries: HashMap<u64, TournamentEntryRecord> = entries_raw
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, pe)| {
-                            let r = TournamentEntryRecord::from_persisted(pe, (idx as u64) + 1);
-                            (r.user_id, r)
-                        })
-                        .collect();
-                    let total_buyin_collected = (u64::from(pt.total_entries)
-                        .saturating_add(u64::from(pt.total_rebuys)))
-                    .saturating_mul(pt.config.buyin_chips)
-                    .saturating_add(
-                        u64::from(pt.total_addons).saturating_mul(pt.config.addon_cost_chips),
-                    );
-                    let bounty_pool_chips = entries
-                        .values()
-                        .map(|e| e.current_bounty_chips.saturating_add(e.bounties_won_chips))
-                        .sum();
-                    let tables = pg
-                        .list_tables(pt.id)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|t| {
-                            (
-                                t.table_id,
-                                TournamentTableRecord {
-                                    table_id: t.table_id,
-                                    table_number: t.table_number,
-                                    is_final_table: t.is_final_table,
-                                    status: t.status,
-                                    created_at_ms: t.created_at_ms,
-                                    broken_at_ms: t.broken_at_ms,
-                                },
-                            )
-                        })
-                        .collect();
-                    slot.insert(TournamentRecord {
-                        id: pt.id,
-                        club_id: pt.club_id,
-                        creator_user_id: pt.creator_user_id,
-                        name: pt.name,
-                        status: parse_status(&pt.status),
-                        config: pt.config,
-                        blind_levels: pt.blind_levels,
-                        current_level_idx: pt.current_level_idx as usize,
-                        level_remaining_ms: pt.level_remaining_ms,
-                        late_reg_closed: pt.late_reg_closed,
-                        prize_pool_chips: pt.prize_pool_chips,
-                        bounty_pool_chips,
-                        club_pool_chips: pt.club_pool_chips,
-                        total_entries: pt.total_entries,
-                        total_rebuys: pt.total_rebuys,
-                        total_addons: pt.total_addons,
-                        total_buyin_collected,
-                        payouts: pt.payouts,
-                        entries,
-                        tables,
-                        events: VecDeque::new(),
-                        last_moved_user_ids: Vec::new(),
-                        next_elim_seq: 1,
-                        next_event_id: 1,
-                        next_grant_id: now_ms().max(1),
-                        manual_break_active: false,
-                        manual_break_remaining_ms: 0,
-                        pending_break: false,
-                        pre_pause_status: None,
-                        pending_break_table_id: None,
-                        created_at_ms: pt.created_at_ms,
-                        started_at_ms: pt.started_at_ms,
-                        ended_at_ms: pt.ended_at_ms,
-                        updated_at_ms: pt.updated_at_ms,
-                        ws_seq: 0,
-                        last_hud_push_ms: 0,
-                        clock_task_spawned: false,
-                        last_tick_ms: now_ms(),
-                    });
+            let missing_ids: Vec<i64> = {
+                let g = self.state.lock().await;
+                rows.iter()
+                    .filter(|pt| !g.tournaments.contains_key(&pt.id))
+                    .map(|pt| pt.id)
+                    .collect()
+            };
+            if !missing_ids.is_empty() {
+                let entries_raw = pg
+                    .list_entries_for_tournaments(&missing_ids)
+                    .await
+                    .unwrap_or_default();
+                let tables_raw = pg
+                    .list_tables_for_tournaments(&missing_ids)
+                    .await
+                    .unwrap_or_default();
+                let mut entries_by_tid: HashMap<i64, Vec<PersistedTournamentEntry>> =
+                    HashMap::new();
+                for pe in entries_raw {
+                    entries_by_tid.entry(pe.tournament_id).or_default().push(pe);
+                }
+                let mut tables_by_tid: HashMap<i64, Vec<PersistedTournamentTable>> =
+                    HashMap::new();
+                for ptbl in tables_raw {
+                    tables_by_tid
+                        .entry(ptbl.tournament_id)
+                        .or_default()
+                        .push(ptbl);
+                }
+                let missing_set: HashSet<i64> = missing_ids.into_iter().collect();
+                let mut participants_to_register: Vec<(u64, u64)> = Vec::new();
+                {
+                    let mut g = self.state.lock().await;
+                    for pt in rows {
+                        if !missing_set.contains(&pt.id) {
+                            continue;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            g.tournaments.entry(pt.id)
+                        {
+                            let entries: HashMap<u64, TournamentEntryRecord> = entries_by_tid
+                                .remove(&pt.id)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, pe)| {
+                                    let r =
+                                        TournamentEntryRecord::from_persisted(pe, (idx as u64) + 1);
+                                    (r.user_id, r)
+                                })
+                                .collect();
+                            let total_buyin_collected = (u64::from(pt.total_entries)
+                                .saturating_add(u64::from(pt.total_rebuys)))
+                            .saturating_mul(pt.config.buyin_chips)
+                            .saturating_add(
+                                u64::from(pt.total_addons)
+                                    .saturating_mul(pt.config.addon_cost_chips),
+                            );
+                            let bounty_pool_chips = entries
+                                .values()
+                                .map(|e| e.current_bounty_chips.saturating_add(e.bounties_won_chips))
+                                .sum();
+                            let tables = tables_by_tid
+                                .remove(&pt.id)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|t| {
+                                    (
+                                        t.table_id,
+                                        TournamentTableRecord {
+                                            table_id: t.table_id,
+                                            table_number: t.table_number,
+                                            is_final_table: t.is_final_table,
+                                            status: t.status,
+                                            created_at_ms: t.created_at_ms,
+                                            broken_at_ms: t.broken_at_ms,
+                                        },
+                                    )
+                                })
+                                .collect();
+                            for entry in entries.values() {
+                                if entry.status != "removed" {
+                                    participants_to_register.push((pt.id as u64, entry.user_id));
+                                }
+                            }
+                            let inv_code = pt.invite_code.clone();
+                            slot.insert(TournamentRecord {
+                                id: pt.id,
+                                club_id: pt.club_id,
+                                creator_user_id: pt.creator_user_id,
+                                name: pt.name,
+                                invite_code: inv_code.clone(),
+                                status: parse_status(&pt.status),
+                                config: pt.config,
+                                blind_levels: pt.blind_levels,
+                                current_level_idx: pt.current_level_idx as usize,
+                                level_remaining_ms: pt.level_remaining_ms,
+                                late_reg_closed: pt.late_reg_closed,
+                                prize_pool_chips: pt.prize_pool_chips,
+                                bounty_pool_chips,
+                                club_pool_chips: pt.club_pool_chips,
+                                total_entries: pt.total_entries,
+                                total_rebuys: pt.total_rebuys,
+                                total_addons: pt.total_addons,
+                                total_buyin_collected,
+                                payouts: pt.payouts,
+                                entries,
+                                tables,
+                                events: VecDeque::new(),
+                                last_moved_user_ids: Vec::new(),
+                                next_elim_seq: 1,
+                                next_event_id: 1,
+                                next_grant_id: now_ms().max(1),
+                                manual_break_active: false,
+                                manual_break_remaining_ms: 0,
+                                pending_break: false,
+                                pre_pause_status: None,
+                                pending_break_table_id: None,
+                                created_at_ms: pt.created_at_ms,
+                                started_at_ms: pt.started_at_ms,
+                                ended_at_ms: pt.ended_at_ms,
+                                updated_at_ms: pt.updated_at_ms,
+                                ws_seq: 0,
+                                last_hud_push_ms: 0,
+                                clock_task_spawned: false,
+                                starting_soon_notified: false,
+                                last_tick_ms: now_ms(),
+                            });
+                            g.invite_codes.insert(inv_code, pt.id);
+                        }
+                    }
+                }
+                for (tid_u64, uid) in participants_to_register {
+                    self.handle.set_tournament_participant(tid_u64, uid, true);
                 }
             }
         }
@@ -1167,6 +1340,287 @@ impl TournamentManager {
             }
         }
         None
+    }
+
+    /// Resolve a shareable invite code into `(club_id, tournament_id, allow_guest_link)`.
+    pub async fn resolve_invite_code(&self, code: &str) -> Option<(u64, i64, bool)> {
+        let norm = code.trim().to_ascii_uppercase();
+        if norm.is_empty() {
+            return None;
+        }
+        {
+            let g = self.state.lock().await;
+            if let Some(&tid) = g.invite_codes.get(&norm) {
+                if let Some(rec) = g.tournaments.get(&tid) {
+                    return Some((rec.club_id, rec.id, rec.config.allow_guest_link));
+                }
+            }
+        }
+        if let Some(pg) = &self.pg_tournaments {
+            if let Ok(Some(pt)) = pg.get_tournament_by_invite_code(&norm).await {
+                let club_id = pt.club_id;
+                let tid = pt.id;
+                let allow_guest = pt.allow_guest_link;
+                self.hydrate_tournament_from_pg(pt).await;
+                return Some((club_id, tid, allow_guest));
+            }
+        }
+        None
+    }
+
+    async fn hydrate_tournament_from_pg(&self, pt: PersistedTournament) {
+        let Some(pg) = &self.pg_tournaments else {
+            return;
+        };
+        let tid = pt.id;
+        let entries_raw = pg.list_entries(tid).await.unwrap_or_default();
+        let entries: HashMap<u64, TournamentEntryRecord> = entries_raw
+            .into_iter()
+            .enumerate()
+            .map(|(idx, pe)| {
+                let r = TournamentEntryRecord::from_persisted(pe, (idx as u64) + 1);
+                (r.user_id, r)
+            })
+            .collect();
+        for entry in entries.values() {
+            if entry.status != "removed" {
+                self.handle
+                    .set_tournament_participant(tid as u64, entry.user_id, true);
+            }
+        }
+        let total_buyin_collected = (u64::from(pt.total_entries)
+            .saturating_add(u64::from(pt.total_rebuys)))
+        .saturating_mul(pt.config.buyin_chips)
+        .saturating_add(u64::from(pt.total_addons).saturating_mul(pt.config.addon_cost_chips));
+        let bounty_pool_chips = entries
+            .values()
+            .map(|e| e.current_bounty_chips.saturating_add(e.bounties_won_chips))
+            .sum();
+        let tables = pg
+            .list_tables(tid)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| {
+                (
+                    t.table_id,
+                    TournamentTableRecord {
+                        table_id: t.table_id,
+                        table_number: t.table_number,
+                        is_final_table: t.is_final_table,
+                        status: t.status,
+                        created_at_ms: t.created_at_ms,
+                        broken_at_ms: t.broken_at_ms,
+                    },
+                )
+            })
+            .collect();
+        let inv_code = pt.invite_code.clone();
+        let mut g = self.state.lock().await;
+        g.invite_codes.insert(inv_code.clone(), tid);
+        g.tournaments.entry(tid).or_insert_with(|| TournamentRecord {
+            id: pt.id,
+            club_id: pt.club_id,
+            creator_user_id: pt.creator_user_id,
+            name: pt.name,
+            invite_code: inv_code,
+            status: parse_status(&pt.status),
+            config: pt.config,
+            blind_levels: pt.blind_levels,
+            current_level_idx: pt.current_level_idx as usize,
+            level_remaining_ms: pt.level_remaining_ms,
+            late_reg_closed: pt.late_reg_closed,
+            prize_pool_chips: pt.prize_pool_chips,
+            bounty_pool_chips,
+            club_pool_chips: pt.club_pool_chips,
+            total_entries: pt.total_entries,
+            total_rebuys: pt.total_rebuys,
+            total_addons: pt.total_addons,
+            total_buyin_collected,
+            payouts: pt.payouts,
+            entries,
+            tables,
+            events: VecDeque::new(),
+            last_moved_user_ids: Vec::new(),
+            next_elim_seq: 1,
+            next_event_id: 1,
+            next_grant_id: now_ms().max(1),
+            manual_break_active: false,
+            manual_break_remaining_ms: 0,
+            pending_break: false,
+            pre_pause_status: None,
+            pending_break_table_id: None,
+            created_at_ms: pt.created_at_ms,
+            started_at_ms: pt.started_at_ms,
+            ended_at_ms: pt.ended_at_ms,
+            updated_at_ms: pt.updated_at_ms,
+            ws_seq: 0,
+            last_hud_push_ms: 0,
+            clock_task_spawned: false,
+            starting_soon_notified: false,
+            last_tick_ms: now_ms(),
+        });
+    }
+
+    /// Return public preview metadata for `/tourney/{code}` (never exposes Club Pool fields).
+    pub async fn get_public_invite_preview(&self, code: &str) -> Option<PublicTournamentPreview> {
+        let (_club_id, tid, _allow) = self.resolve_invite_code(code).await?;
+        let g = self.state.lock().await;
+        let rec = g.tournaments.get(&tid)?;
+        Some(PublicTournamentPreview {
+            club_id: rec.club_id,
+            tournament_id: rec.id,
+            invite_code: rec.invite_code.clone(),
+            name: rec.name.clone(),
+            status: status_to_wire(rec.status).to_owned(),
+            variant: format!("{:?}", rec.config.variant).to_ascii_uppercase(),
+            starting_stack: rec.config.starting_stack,
+            buyin_chips: rec.config.buyin_chips,
+            table_size: rec.config.table_size,
+            max_players: rec.config.max_players,
+            total_entries: rec.total_entries,
+            allow_guest_link: rec.config.allow_guest_link,
+            scheduled_start_ms: rec.config.scheduled_start_ms,
+        })
+    }
+
+    /// Verify that `code` matches the tournament's invite code and guest links are enabled.
+    pub async fn verify_invite_code_for_tournament(
+        &self,
+        club_id: u64,
+        tournament_id: i64,
+        code: &str,
+    ) -> bool {
+        let norm = code.trim().to_ascii_uppercase();
+        if norm.is_empty() {
+            return false;
+        }
+        {
+            let g = self.state.lock().await;
+            if let Some(rec) = g.tournaments.get(&tournament_id) {
+                return rec.club_id == club_id
+                    && rec.config.allow_guest_link
+                    && rec.invite_code == norm;
+            }
+        }
+        if let Some((rc, tid, allow)) = self.resolve_invite_code(&norm).await {
+            return rc == club_id && tid == tournament_id && allow;
+        }
+        false
+    }
+
+    /// Returns `true` if `user_id` holds a non-removed entry in `tournament_id`.
+    pub async fn is_tournament_participant(&self, tournament_id: i64, user_id: u64) -> bool {
+        if self.handle.is_tournament_participant(tournament_id as u64, user_id) {
+            return true;
+        }
+        let g = self.state.lock().await;
+        if let Some(rec) = g.tournaments.get(&tournament_id) {
+            if let Some(entry) = rec.entries.get(&user_id) {
+                return entry.status != "removed";
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `table_id` belongs to a tournament where `user_id` holds a non-removed entry.
+    pub async fn is_tournament_table_participant(&self, table_id: u64, user_id: u64) -> bool {
+        {
+            let g = self.state.lock().await;
+            for rec in g.tournaments.values() {
+                if rec.tables.contains_key(&table_id) {
+                    return rec
+                        .entries
+                        .get(&user_id)
+                        .is_some_and(|e| e.status != "removed");
+                }
+            }
+        }
+        if let Some(pg) = &self.pg_tournaments {
+            if let Ok(Some(tid)) = pg.get_tournament_id_for_table(table_id).await {
+                if self.handle.is_tournament_participant(tid as u64, user_id) {
+                    return true;
+                }
+                if let Ok(entries) = pg.list_entries(tid).await {
+                    return entries
+                        .into_iter()
+                        .any(|e| e.user_id == user_id && e.status != "removed");
+                }
+            }
+        }
+        false
+    }
+
+    /// List tournaments the user is registered in / playing / recently finished (including guest tournaments).
+    pub async fn list_user_tournaments(&self, user_id: u64) -> Vec<UserTournamentSummary> {
+        let mut by_id: HashMap<i64, UserTournamentSummary> = HashMap::new();
+        {
+            let g = self.state.lock().await;
+            for rec in g.tournaments.values() {
+                if let Some(entry) = rec.entries.get(&user_id) {
+                    if entry.status == "removed" {
+                        continue;
+                    }
+                    by_id.insert(
+                        rec.id,
+                        UserTournamentSummary {
+                            tournament_id: rec.id,
+                            club_id: rec.club_id,
+                            name: rec.name.clone(),
+                            invite_code: rec.invite_code.clone(),
+                            status: status_to_wire(rec.status).to_owned(),
+                            my_status: entry.status.clone(),
+                            table_id: entry.table_id,
+                            variant: format!("{:?}", rec.config.variant),
+                            players_remaining: rec.active_player_count() as u32,
+                            total_entries: rec.total_entries,
+                            scheduled_start_ms: rec.config.scheduled_start_ms,
+                            updated_at_ms: rec.updated_at_ms,
+                            ended_at_ms: rec.ended_at_ms,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(pg) = &self.pg_tournaments {
+            if let Ok(rows) = pg.list_user_tournaments(user_id, 25).await {
+                for (pt, pe) in rows {
+                    by_id.entry(pt.id).or_insert_with(|| UserTournamentSummary {
+                        tournament_id: pt.id,
+                        club_id: pt.club_id,
+                        name: pt.name,
+                        invite_code: pt.invite_code,
+                        status: pt.status,
+                        my_status: pe.status,
+                        table_id: pe.table_id,
+                        variant: format!("{:?}", pt.config.variant),
+                        players_remaining: 0,
+                        total_entries: pt.total_entries,
+                        scheduled_start_ms: pt.config.scheduled_start_ms,
+                        updated_at_ms: pt.updated_at_ms,
+                        ended_at_ms: pt.ended_at_ms,
+                    });
+                }
+            }
+        }
+        let now = now_ms();
+        let cutoff_24h = now.saturating_sub(24 * 60 * 60 * 1_000);
+        let mut list: Vec<UserTournamentSummary> = by_id
+            .into_values()
+            .filter(|t| {
+                !matches!(t.status.as_str(), "finished" | "cancelled")
+                    || t.ended_at_ms.unwrap_or(t.updated_at_ms) >= cutoff_24h
+            })
+            .collect();
+        list.sort_by_key(|t| {
+            let bucket = match t.status.as_str() {
+                "running" | "on_break" | "hand_for_hand" | "paused" => 0,
+                "registering" => 1,
+                _ => 2,
+            };
+            (bucket, std::cmp::Reverse(t.updated_at_ms), std::cmp::Reverse(t.tournament_id))
+        });
+        list
     }
 
     /// Return the full tournament lobby view for `caller_user_id`.
@@ -1277,7 +1731,7 @@ impl TournamentManager {
         is_director: bool,
     ) -> Result<Value, TournamentApiError> {
         let t_ms = now_ms();
-        let (should_auto_start, seat_on_table, hud_env, persist_rec, ev_to_persist) = {
+        let (needs_approval, clean_name, should_auto_start, seat_on_table, hud_env, persist_rec, ev_to_persist) = {
             let mut g = self.state.lock().await;
             let rec = g
                 .tournaments
@@ -1409,12 +1863,57 @@ impl TournamentManager {
                 && rec.config.start_mode == TournamentStartMode::Sng
                 && rec.registered_count() >= usize::from(rec.config.max_players);
             let hud = rec.build_hud_event(t_ms);
-            (auto_start, seat_now, hud, rec.clone(), ev)
+            (needs_approval, clean_name, auto_start, seat_now, hud, rec.clone(), ev)
         };
 
+        self.handle
+            .set_tournament_participant(tournament_id as u64, user_id, true);
         self.persist_tournament_and_entries(&persist_rec).await;
         self.persist_event(&ev_to_persist).await;
         self.broadcast_envelope(&persist_rec, &hud_env, false).await;
+        self.resolve_notifications(
+            tournament_id,
+            &["TOURNAMENT_CREATED"],
+            Some(user_id),
+            None,
+            "Registered",
+        )
+        .await;
+
+        if needs_approval {
+            if let Some(pg_club) = &self.pg_club {
+                let pg_club_bg = Arc::clone(pg_club);
+                let hub = Arc::clone(&self.notification_hub);
+                let tname = persist_rec.name.clone();
+                let applicant_name = clean_name.clone();
+                spawn_task(async move {
+                    let admins = pg_club_bg
+                        .list_club_admin_ids(poker_auth::ClubId(club_id))
+                        .await
+                        .unwrap_or_default();
+                    let recipients: Vec<u64> = admins
+                        .into_iter()
+                        .map(|u| u.0)
+                        .filter(|&uid| uid != user_id)
+                        .collect();
+                    if !recipients.is_empty() {
+                        hub.notify_users(
+                            recipients,
+                            "TOURNAMENT_ENTRY_REQUEST",
+                            Some(club_id),
+                            None,
+                            format!("Registration request • {tname}"),
+                            format!("{applicant_name} requested to register for {tname}."),
+                            json!({
+                                "tournament_id": tournament_id,
+                                "applicant_user_id": user_id,
+                            }),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
 
         if seat_on_table {
             self.seat_late_or_reentry_player(tournament_id, user_id)
@@ -1469,12 +1968,22 @@ impl TournamentManager {
             (hud, rec.clone(), ev)
         };
 
+        self.handle
+            .set_tournament_participant(tournament_id as u64, user_id, false);
         if let Some(pg) = &self.pg_tournaments {
             let _ = pg.delete_entry(tournament_id, user_id).await;
         }
         self.persist_tournament_and_entries(&persist_rec).await;
         self.persist_event(&ev_to_persist).await;
         self.broadcast_envelope(&persist_rec, &hud_env, false).await;
+        self.resolve_notifications(
+            tournament_id,
+            &["TOURNAMENT_ENTRY_REQUEST"],
+            None,
+            Some(user_id),
+            "Withdrawn",
+        )
+        .await;
 
         self.get_tournament_lobby(club_id, tournament_id, user_id, is_director)
             .await
@@ -1536,21 +2045,16 @@ impl TournamentManager {
                 rec.config.bounty_mode,
                 rec.config.bounty_chips,
             )?;
-            rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
-            rec.bounty_pool_chips = rec.bounty_pool_chips.saturating_add(bounty_share);
-            rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
-            rec.total_entries = rec.total_entries.saturating_add(1);
-            rec.total_buyin_collected = rec
-                .total_buyin_collected
-                .saturating_add(rec.config.buyin_chips);
-
+            let starting_stack = rec.config.starting_stack;
             let display_name = {
-                let entry_mut = rec.entries.get_mut(&user_id).expect("entry exists");
+                let Some(entry_mut) = rec.entries.get_mut(&user_id) else {
+                    return Err(TournamentApiError::NotFound("Entry not found.".to_owned()));
+                };
                 entry_mut.entry_count = entry_mut.entry_count.saturating_add(1);
                 entry_mut.status = "registered".to_owned();
                 entry_mut.table_id = None;
                 entry_mut.seat_idx = None;
-                entry_mut.stack_chips = rec.config.starting_stack;
+                entry_mut.stack_chips = starting_stack;
                 entry_mut.current_bounty_chips = bounty_share;
                 entry_mut.finish_rank = None;
                 entry_mut.eliminated_by.clear();
@@ -1559,6 +2063,13 @@ impl TournamentManager {
                 entry_mut.updated_at_ms = t_ms;
                 entry_mut.display_name.clone()
             };
+            rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
+            rec.bounty_pool_chips = rec.bounty_pool_chips.saturating_add(bounty_share);
+            rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
+            rec.total_entries = rec.total_entries.saturating_add(1);
+            rec.total_buyin_collected = rec
+                .total_buyin_collected
+                .saturating_add(rec.config.buyin_chips);
             rec.updated_at_ms = t_ms;
             let ev = rec.push_event(
                 "PLAYER_REENTERED",
@@ -1638,19 +2149,12 @@ impl TournamentManager {
                 * (rec.config.club_pool_entry_bps as u128)
                 / 10_000) as u64;
             let prize_share = rec.config.buyin_chips.saturating_sub(club_share);
-            rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
-            rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
-            rec.total_rebuys = rec.total_rebuys.saturating_add(1);
-            rec.total_buyin_collected = rec
-                .total_buyin_collected
-                .saturating_add(rec.config.buyin_chips);
-
             let rebuy_chips = rec.config.rebuy_chips;
-            let gid = rec.next_grant_id;
-            rec.next_grant_id += 1;
             let need_reseat = status == "eliminated";
             let display_name = {
-                let e = rec.entries.get_mut(&user_id).expect("entry exists");
+                let Some(e) = rec.entries.get_mut(&user_id) else {
+                    return Err(TournamentApiError::NotFound("Entry not found.".to_owned()));
+                };
                 e.rebuy_count = e.rebuy_count.saturating_add(1);
                 if need_reseat {
                     e.status = "registered".to_owned();
@@ -1665,6 +2169,14 @@ impl TournamentManager {
                 e.updated_at_ms = t_ms;
                 e.display_name.clone()
             };
+            rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
+            rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
+            rec.total_rebuys = rec.total_rebuys.saturating_add(1);
+            rec.total_buyin_collected = rec
+                .total_buyin_collected
+                .saturating_add(rec.config.buyin_chips);
+            let gid = rec.next_grant_id;
+            rec.next_grant_id += 1;
             rec.updated_at_ms = t_ms;
             let ev = rec.push_event(
                 "PLAYER_REBUY",
@@ -1694,6 +2206,14 @@ impl TournamentManager {
         self.persist_tournament_and_entries(&persist_rec).await;
         self.persist_event(&ev_to_persist).await;
         self.broadcast_envelope(&persist_rec, &hud_env, false).await;
+        self.resolve_notifications(
+            tournament_id,
+            &["TOURNAMENT_ENTRY_REQUEST"],
+            None,
+            Some(user_id),
+            "Withdrawn",
+        )
+        .await;
 
         self.get_tournament_lobby(club_id, tournament_id, user_id, is_director)
             .await
@@ -1764,23 +2284,24 @@ impl TournamentManager {
                 * (rec.config.club_pool_entry_bps as u128)
                 / 10_000) as u64;
             let prize_share = rec.config.addon_cost_chips.saturating_sub(club_share);
+            let addon_chips = rec.config.addon_chips;
+            let display_name = {
+                let Some(e) = rec.entries.get_mut(&user_id) else {
+                    return Err(TournamentApiError::NotFound("Entry not found.".to_owned()));
+                };
+                e.addon_taken = true;
+                e.stack_chips = e.stack_chips.saturating_add(addon_chips);
+                e.updated_at_ms = t_ms;
+                e.display_name.clone()
+            };
             rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
             rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
             rec.total_addons = rec.total_addons.saturating_add(1);
             rec.total_buyin_collected = rec
                 .total_buyin_collected
                 .saturating_add(rec.config.addon_cost_chips);
-
-            let addon_chips = rec.config.addon_chips;
             let gid = rec.next_grant_id;
             rec.next_grant_id += 1;
-            let display_name = {
-                let e = rec.entries.get_mut(&user_id).expect("entry exists");
-                e.addon_taken = true;
-                e.stack_chips = e.stack_chips.saturating_add(addon_chips);
-                e.updated_at_ms = t_ms;
-                e.display_name.clone()
-            };
             rec.updated_at_ms = t_ms;
             let ev = rec.push_event(
                 "PLAYER_ADDON",
@@ -1805,6 +2326,14 @@ impl TournamentManager {
         self.persist_tournament_and_entries(&persist_rec).await;
         self.persist_event(&ev_to_persist).await;
         self.broadcast_envelope(&persist_rec, &hud_env, false).await;
+        self.resolve_notifications(
+            tournament_id,
+            &["TOURNAMENT_ENTRY_REQUEST"],
+            None,
+            Some(user_id),
+            "Withdrawn",
+        )
+        .await;
 
         self.get_tournament_lobby(club_id, tournament_id, user_id, is_director)
             .await
@@ -1906,6 +2435,14 @@ impl TournamentManager {
                 self.persist_tournament_and_entries(&snap).await;
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &hud, true).await;
+                if snap.status != TournamentStatus::OnBreak {
+                    self.notify_seated_by_table(
+                        &snap,
+                        "TOURNAMENT_RESUMED",
+                        format!("{} resumed", snap.name),
+                        "Play has resumed — return to your seat!".to_owned(),
+                    );
+                }
             }
             "trigger_break" => {
                 let dur = input.break_duration_secs.unwrap_or(300).clamp(1, 3_600);
@@ -2017,7 +2554,7 @@ impl TournamentManager {
             }
             "cancel" => {
                 let t_ms = now_ms();
-                let (table_ids, hud, ev, snap) = {
+                let (cancel_recipients, table_ids, hud, ev, snap) = {
                     let mut g = self.state.lock().await;
                     let rec = g
                         .tournaments
@@ -2044,6 +2581,13 @@ impl TournamentManager {
                             tbl.broken_at_ms = Some(t_ms);
                         }
                     }
+                    let cancel_recipients: Vec<u64> = rec
+                        .entries
+                        .values()
+                        .filter(|e| matches!(e.status.as_str(), "pending" | "registered" | "seated"))
+                        .map(|e| e.user_id)
+                        .filter(|&uid| uid != actor_user_id)
+                        .collect();
                     for entry in rec.entries.values_mut() {
                         if matches!(entry.status.as_str(), "pending" | "registered" | "seated") {
                             entry.status = "removed".to_owned();
@@ -2060,13 +2604,39 @@ impl TournamentManager {
                         t_ms,
                     );
                     let hud = rec.build_hud_event(t_ms);
-                    (table_ids, hud, ev, rec.clone())
+                    (cancel_recipients, table_ids, hud, ev, rec.clone())
                 };
                 self.persist_tournament_and_entries(&snap).await;
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &hud, true).await;
                 for tid in table_ids {
                     self.handle.close_table_async(TableId(tid)).await;
+                }
+                self.handle.clear_tournament_participants(tournament_id as u64);
+                self.resolve_notifications(
+                    tournament_id,
+                    TOURNAMENT_LIVE_ALERT_KINDS,
+                    None,
+                    None,
+                    "Cancelled",
+                )
+                .await;
+                if !cancel_recipients.is_empty() {
+                    let hub = Arc::clone(&self.notification_hub);
+                    let tname = snap.name.clone();
+                    let cid = snap.club_id;
+                    spawn_task(async move {
+                        hub.notify_users(
+                            cancel_recipients,
+                            "TOURNAMENT_CANCELLED",
+                            Some(cid),
+                            None,
+                            format!("{tname} cancelled"),
+                            "The host cancelled this tournament.".to_owned(),
+                            json!({ "tournament_id": tournament_id }),
+                        )
+                        .await;
+                    });
                 }
             }
             "approve_entry" => {
@@ -2098,6 +2668,20 @@ impl TournamentManager {
                         rec.config.bounty_mode,
                         rec.config.bounty_chips,
                     )?;
+                    let starting_stack = rec.config.starting_stack;
+                    let display_name = {
+                        let Some(e) = rec.entries.get_mut(&target) else {
+                            return Err(TournamentApiError::NotFound(
+                                "Target entry not found.".to_owned(),
+                            ));
+                        };
+                        e.status = "registered".to_owned();
+                        e.entry_count = 1;
+                        e.stack_chips = starting_stack;
+                        e.current_bounty_chips = bounty_share;
+                        e.updated_at_ms = t_ms;
+                        e.display_name.clone()
+                    };
                     rec.club_pool_chips = rec.club_pool_chips.saturating_add(club_share);
                     rec.bounty_pool_chips = rec.bounty_pool_chips.saturating_add(bounty_share);
                     rec.prize_pool_chips = rec.prize_pool_chips.saturating_add(prize_share);
@@ -2105,15 +2689,6 @@ impl TournamentManager {
                     rec.total_buyin_collected = rec
                         .total_buyin_collected
                         .saturating_add(rec.config.buyin_chips);
-                    let display_name = {
-                        let e = rec.entries.get_mut(&target).expect("exists");
-                        e.status = "registered".to_owned();
-                        e.entry_count = 1;
-                        e.stack_chips = rec.config.starting_stack;
-                        e.current_bounty_chips = bounty_share;
-                        e.updated_at_ms = t_ms;
-                        e.display_name.clone()
-                    };
                     rec.updated_at_ms = t_ms;
                     let ev = rec.push_event(
                         "ENTRY_APPROVED",
@@ -2129,9 +2704,35 @@ impl TournamentManager {
                     let hud = rec.build_hud_event(t_ms);
                     (auto_start, seat_now, hud, ev, rec.clone())
                 };
+                self.handle
+                    .set_tournament_participant(tournament_id as u64, target, true);
                 self.persist_tournament_and_entries(&snap).await;
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &hud, false).await;
+                self.resolve_notifications(
+                    tournament_id,
+                    &["TOURNAMENT_ENTRY_REQUEST"],
+                    None,
+                    Some(target),
+                    "Approved",
+                )
+                .await;
+                {
+                    let hub = Arc::clone(&self.notification_hub);
+                    let tname = snap.name.clone();
+                    spawn_task(async move {
+                        hub.notify_users(
+                            vec![target],
+                            "TOURNAMENT_ENTRY_APPROVED",
+                            Some(club_id),
+                            None,
+                            format!("Registration approved • {tname}"),
+                            format!("You're confirmed for {tname}!"),
+                            json!({ "tournament_id": tournament_id }),
+                        )
+                        .await;
+                    });
+                }
                 if seat_now {
                     self.seat_late_or_reentry_player(tournament_id, target)
                         .await?;
@@ -2176,9 +2777,35 @@ impl TournamentManager {
                     let hud = rec.build_hud_event(t_ms);
                     (hud, ev, rec.clone())
                 };
+                self.handle
+                    .set_tournament_participant(tournament_id as u64, target, false);
                 self.persist_tournament_and_entries(&snap).await;
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &hud, false).await;
+                self.resolve_notifications(
+                    tournament_id,
+                    &["TOURNAMENT_ENTRY_REQUEST"],
+                    None,
+                    Some(target),
+                    "Rejected",
+                )
+                .await;
+                {
+                    let hub = Arc::clone(&self.notification_hub);
+                    let tname = snap.name.clone();
+                    spawn_task(async move {
+                        hub.notify_users(
+                            vec![target],
+                            "TOURNAMENT_ENTRY_REJECTED",
+                            Some(club_id),
+                            None,
+                            format!("Registration declined • {tname}"),
+                            format!("Your registration request for {tname} was declined."),
+                            json!({ "tournament_id": tournament_id }),
+                        )
+                        .await;
+                    });
+                }
             }
             "remove_entry" => {
                 let target = input.target_user_id.ok_or_else(|| {
@@ -2215,9 +2842,17 @@ impl TournamentManager {
                 }
                 let (hud, ev, snap) = {
                     let mut g = self.state.lock().await;
-                    let rec = g.tournaments.get_mut(&tournament_id).expect("exists");
+                    let Some(rec) = g.tournaments.get_mut(&tournament_id) else {
+                        return Err(TournamentApiError::NotFound(
+                            "Tournament not found.".to_owned(),
+                        ));
+                    };
                     let (was_status, entry_count, display_name) = {
-                        let e = rec.entries.get_mut(&target).expect("exists");
+                        let Some(e) = rec.entries.get_mut(&target) else {
+                            return Err(TournamentApiError::NotFound(
+                                "Target entry not found.".to_owned(),
+                            ));
+                        };
                         let prev = e.status.clone();
                         let ec = e.entry_count;
                         e.status = "removed".to_owned();
@@ -2245,9 +2880,36 @@ impl TournamentManager {
                     let hud = rec.build_hud_event(t_ms);
                     (hud, ev, rec.clone())
                 };
+                self.handle
+                    .set_tournament_participant(tournament_id as u64, target, false);
                 self.persist_tournament_and_entries(&snap).await;
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &hud, true).await;
+                self.resolve_notifications(
+                    tournament_id,
+                    &["TOURNAMENT_ENTRY_REQUEST"],
+                    None,
+                    Some(target),
+                    "Withdrawn",
+                )
+                .await;
+                {
+                    let hub = Arc::clone(&self.notification_hub);
+                    let tname = snap.name.clone();
+                    let cid = snap.club_id;
+                    spawn_task(async move {
+                        hub.notify_users(
+                            vec![target],
+                            "TOURNAMENT_ENTRY_REMOVED",
+                            Some(cid),
+                            None,
+                            format!("Removed from {tname}"),
+                            "You were removed from the tournament by the host.".to_owned(),
+                            json!({ "tournament_id": tournament_id }),
+                        )
+                        .await;
+                    });
+                }
                 if snap.status != TournamentStatus::Registering {
                     self.reconcile_post_hand(tournament_id).await;
                 }
@@ -2297,6 +2959,31 @@ impl TournamentManager {
                 };
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &env, true).await;
+                let recipients: Vec<u64> = snap
+                    .entries
+                    .values()
+                    .filter(|e| e.status != "removed")
+                    .map(|e| e.user_id)
+                    .filter(|&uid| uid != actor_user_id)
+                    .collect();
+                if !recipients.is_empty() {
+                    let hub = Arc::clone(&self.notification_hub);
+                    let tname = snap.name.clone();
+                    let cid = snap.club_id;
+                    let body = ev.message.clone();
+                    spawn_task(async move {
+                        hub.notify_users(
+                            recipients,
+                            "TOURNAMENT_ANNOUNCEMENT",
+                            Some(cid),
+                            None,
+                            format!("Host announcement • {tname}"),
+                            body,
+                            json!({ "tournament_id": tournament_id }),
+                        )
+                        .await;
+                    });
+                }
             }
             other => {
                 return Err(TournamentApiError::BadRequest(format!(
@@ -2406,7 +3093,15 @@ impl TournamentManager {
 
         let (hud_env, ev_to_persist, snap, notify_users) = {
             let mut g = self.state.lock().await;
-            let rec = g.tournaments.get_mut(&tournament_id).expect("exists");
+            let Some(rec) = g.tournaments.get_mut(&tournament_id) else {
+                drop(g);
+                for (prev_tid, _, _, _) in spawned {
+                    self.handle.close_table_async(TableId(prev_tid)).await;
+                }
+                return Err(TournamentApiError::NotFound(
+                    "Tournament not found.".to_owned(),
+                ));
+            };
             rec.status = TournamentStatus::Running;
             rec.started_at_ms = Some(t_ms);
             rec.updated_at_ms = t_ms;
@@ -2462,21 +3157,30 @@ impl TournamentManager {
             self.spawn_clock_task(tournament_id);
         }
 
-        let hub = Arc::clone(&self.notification_hub);
-        let tname = snap.name.clone();
-        let cid = snap.club_id;
-        spawn_task(async move {
-            hub.notify_users(
-                notify_users,
-                "TOURNAMENT_STARTED",
-                Some(cid),
+        self.resolve_notifications(
+            tournament_id,
+            &["TOURNAMENT_CREATED", "TOURNAMENT_STARTING_SOON"],
+            None,
+            None,
+            "Started",
+        )
+        .await;
+        for uid in &notify_users {
+            self.resolve_notifications(
+                tournament_id,
+                &["TOURNAMENT_ENTRY_APPROVED"],
+                Some(*uid),
                 None,
-                format!("{tname} has started"),
-                "Take your seat — cards are in the air!".to_owned(),
-                json!({ "tournament_id": tournament_id }),
+                "Seated",
             )
             .await;
-        });
+        }
+        self.notify_seated_by_table(
+            &snap,
+            "TOURNAMENT_STARTED",
+            format!("{} has started", snap.name),
+            "Take your seat — cards are in the air!".to_owned(),
+        );
 
         Ok(())
     }
@@ -2568,7 +3272,15 @@ impl TournamentManager {
 
         let snap = {
             let mut g = self.state.lock().await;
-            let rec = g.tournaments.get_mut(&tournament_id).expect("exists");
+            let Some(rec) = g.tournaments.get_mut(&tournament_id) else {
+                drop(g);
+                if spawned_new {
+                    self.handle.close_table_async(TableId(chosen_tid)).await;
+                }
+                return Err(TournamentApiError::NotFound(
+                    "Tournament not found.".to_owned(),
+                ));
+            };
             if spawned_new {
                 rec.tables.insert(
                     chosen_tid,
@@ -2597,6 +3309,14 @@ impl TournamentManager {
             rec.clone()
         };
         self.persist_tournament_and_entries(&snap).await;
+        self.resolve_notifications(
+            tournament_id,
+            &["TOURNAMENT_STARTED", "TOURNAMENT_ENTRY_APPROVED"],
+            Some(user_id),
+            None,
+            "Seated",
+        )
+        .await;
         Ok(())
     }
 
@@ -2707,7 +3427,9 @@ impl TournamentManager {
             let tentative_rank = remaining_after.saturating_add(1);
 
             let can_reenter = {
-                let v = rec.entries.get_mut(&victim_user_id).expect("victim exists");
+                let Some(v) = rec.entries.get_mut(&victim_user_id) else {
+                    return;
+                };
                 v.status = "eliminated".to_owned();
                 v.table_id = None;
                 v.seat_idx = None;
@@ -2847,7 +3569,9 @@ impl TournamentManager {
             if current_status == TournamentStatus::Running {
                 let (hud, ev, snap) = {
                     let mut g = self.state.lock().await;
-                    let rec = g.tournaments.get_mut(&tournament_id).expect("exists");
+                    let Some(rec) = g.tournaments.get_mut(&tournament_id) else {
+                        return;
+                    };
                     rec.status = TournamentStatus::HandForHand;
                     let ev = rec.push_event(
                         "HAND_FOR_HAND",
@@ -2871,7 +3595,9 @@ impl TournamentManager {
         } else if current_status == TournamentStatus::HandForHand {
             let (hud, ev, snap) = {
                 let mut g = self.state.lock().await;
-                let rec = g.tournaments.get_mut(&tournament_id).expect("exists");
+                let Some(rec) = g.tournaments.get_mut(&tournament_id) else {
+                    return;
+                };
                 rec.status = TournamentStatus::Running;
                 let ev = rec.push_event(
                     "IN_THE_PRIZES",
@@ -2948,7 +3674,9 @@ impl TournamentManager {
                     // Close the broken child table immediately (stops 1 credit/hr billing!).
                     let (hud, ev, snap) = {
                         let mut g = self.state.lock().await;
-                        let rec = g.tournaments.get_mut(&tournament_id).expect("exists");
+                        let Some(rec) = g.tournaments.get_mut(&tournament_id) else {
+                            return;
+                        };
                         let broken_num = rec
                             .tables
                             .get(&break_tid)
@@ -2993,6 +3721,11 @@ impl TournamentManager {
                     self.broadcast_envelope(&snap, &hud, true).await;
 
                     if snap.tables.values().filter(|t| t.status == "active" && t.is_final_table).count() == 1 {
+                        let ft_tid = snap
+                            .tables
+                            .values()
+                            .find(|t| t.status == "active" && t.is_final_table)
+                            .map(|t| t.table_id);
                         let survivors: Vec<u64> = snap
                             .entries
                             .values()
@@ -3007,7 +3740,7 @@ impl TournamentManager {
                                 survivors,
                                 "TOURNAMENT_FINAL_TABLE",
                                 Some(cid),
-                                None,
+                                ft_tid,
                                 format!("Final Table — {tname}"),
                                 "You made the Final Table! Good luck.".to_owned(),
                                 json!({ "tournament_id": tournament_id }),
@@ -3310,10 +4043,21 @@ impl TournamentManager {
         for tid in table_ids {
             self.handle.close_table_async(TableId(tid)).await;
         }
+        self.handle.clear_tournament_participants(tournament_id as u64);
+
+        self.resolve_notifications(
+            tournament_id,
+            TOURNAMENT_LIVE_ALERT_KINDS,
+            None,
+            None,
+            "Finished",
+        )
+        .await;
 
         let hub = Arc::clone(&self.notification_hub);
         let tname = snap.name.clone();
         let cid = snap.club_id;
+        let finish_body = ev.message.clone();
         spawn_task(async move {
             hub.notify_users(
                 notify_users,
@@ -3321,7 +4065,7 @@ impl TournamentManager {
                 Some(cid),
                 None,
                 format!("{tname} finished"),
-                "Final standings and chip prizes are ready.".to_owned(),
+                format!("{finish_body} View final standings and chip prizes."),
                 json!({ "tournament_id": tournament_id }),
             )
             .await;
@@ -3393,6 +4137,9 @@ impl TournamentManager {
         enum TickAction {
             None,
             StartScheduled,
+            StartingSoon {
+                snap: TournamentRecord,
+            },
             ApplyBlinds {
                 level: BlindLevel,
                 table_ids: Vec<u64>,
@@ -3466,6 +4213,12 @@ impl TournamentManager {
                                         ev,
                                     }
                                 }
+                            } else if !rec.starting_soon_notified
+                                && sched > cur_ms
+                                && sched.saturating_sub(cur_ms) <= 300_000
+                            {
+                                rec.starting_soon_notified = true;
+                                TickAction::StartingSoon { snap: rec.clone() }
                             } else {
                                 TickAction::None
                             }
@@ -3686,10 +4439,67 @@ impl TournamentManager {
             TickAction::StartScheduled => {
                 let _ = self.start_tournament_internal(tournament_id, None).await;
             }
+            TickAction::StartingSoon { snap } => {
+                let recipients: Vec<u64> = snap
+                    .entries
+                    .values()
+                    .filter(|e| matches!(e.status.as_str(), "registered" | "pending"))
+                    .map(|e| e.user_id)
+                    .collect();
+                if !recipients.is_empty() {
+                    let hub = Arc::clone(&self.notification_hub);
+                    let tname = snap.name.clone();
+                    let cid = snap.club_id;
+                    spawn_task(async move {
+                        hub.notify_users(
+                            recipients,
+                            "TOURNAMENT_STARTING_SOON",
+                            Some(cid),
+                            None,
+                            format!("{tname} starts in 5 minutes"),
+                            "Get ready — tables open soon!".to_owned(),
+                            json!({ "tournament_id": tournament_id }),
+                        )
+                        .await;
+                    });
+                }
+            }
             TickAction::CancelScheduled { snap, hud, ev } => {
                 self.persist_tournament_and_entries(&snap).await;
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &hud, true).await;
+                self.handle.clear_tournament_participants(tournament_id as u64);
+                self.resolve_notifications(
+                    tournament_id,
+                    TOURNAMENT_LIVE_ALERT_KINDS,
+                    None,
+                    None,
+                    "Cancelled",
+                )
+                .await;
+                let recipients: Vec<u64> = snap
+                    .entries
+                    .values()
+                    .filter(|e| e.status != "removed")
+                    .map(|e| e.user_id)
+                    .collect();
+                if !recipients.is_empty() {
+                    let hub = Arc::clone(&self.notification_hub);
+                    let tname = snap.name.clone();
+                    let cid = snap.club_id;
+                    spawn_task(async move {
+                        hub.notify_users(
+                            recipients,
+                            "TOURNAMENT_CANCELLED",
+                            Some(cid),
+                            None,
+                            format!("{tname} cancelled"),
+                            "Tournament was cancelled because the minimum player count was not reached.".to_owned(),
+                            json!({ "tournament_id": tournament_id }),
+                        )
+                        .await;
+                    });
+                }
                 return false;
             }
             TickAction::ApplyBlinds {
@@ -3770,6 +4580,12 @@ impl TournamentManager {
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &end_env, true).await;
                 self.broadcast_envelope(&snap, &hud, false).await;
+                self.notify_seated_by_table(
+                    &snap,
+                    "TOURNAMENT_RESUMED",
+                    format!("{} break ended", snap.name),
+                    "Play has resumed — return to your seat!".to_owned(),
+                );
             }
             TickAction::BroadcastHud { snap, hud } => {
                 self.broadcast_envelope(&snap, &hud, false).await;
@@ -3822,6 +4638,15 @@ impl TournamentManager {
         });
         let standings: Vec<Value> = players
             .iter()
+            .filter(|e| {
+                if is_director {
+                    return true;
+                }
+                match e.status.as_str() {
+                    "pending" | "removed" => caller_user_id == Some(e.user_id),
+                    _ => true,
+                }
+            })
             .map(|e| {
                 json!({
                     "user_id": e.user_id,
@@ -3929,9 +4754,16 @@ impl TournamentManager {
                 })
             });
 
+        const ADMIN_ONLY_EVENT_KINDS: &[&str] = &[
+            "ENTRY_PENDING",
+            "ENTRY_APPROVED",
+            "ENTRY_REJECTED",
+            "ENTRY_REMOVED",
+        ];
         let events_json: Vec<Value> = rec
             .events
             .iter()
+            .filter(|ev| is_director || !ADMIN_ONLY_EVENT_KINDS.contains(&ev.kind.as_str()))
             .take(50)
             .map(|ev| serde_json::to_value(ev).unwrap_or_else(|_| json!({})))
             .collect();
@@ -3941,6 +4773,8 @@ impl TournamentManager {
             "club_id": rec.club_id,
             "creator_user_id": rec.creator_user_id,
             "name": rec.name,
+            "invite_code": rec.invite_code,
+            "allow_guest_link": rec.config.allow_guest_link,
             "status": status_to_wire(rec.status),
             "config": config_json,
             "blind_levels": rec.blind_levels,
@@ -3989,6 +4823,72 @@ impl TournamentManager {
         // Suppress unused field warning if pg_club is wired for future club-wide notices.
         let _ = &self.pg_club;
         resp
+    }
+
+    async fn resolve_notifications(
+        &self,
+        tournament_id: i64,
+        kinds: &[&str],
+        user_id_filter: Option<u64>,
+        applicant_user_id: Option<u64>,
+        label: &str,
+    ) {
+        if let Err(e) = self
+            .notification_hub
+            .resolve_by_tournament(
+                tournament_id,
+                kinds,
+                user_id_filter,
+                applicant_user_id,
+                label,
+                now_secs() as i64,
+            )
+            .await
+        {
+            tracing::warn!(
+                tournament_id,
+                label,
+                error = %e,
+                "failed to resolve tournament notifications"
+            );
+        }
+    }
+
+    fn notify_seated_by_table(
+        &self,
+        snap: &TournamentRecord,
+        kind: &'static str,
+        title: String,
+        body: String,
+    ) {
+        let mut by_table: HashMap<Option<u64>, Vec<u64>> = HashMap::new();
+        for e in snap.entries.values() {
+            if e.status == "seated" {
+                by_table.entry(e.table_id).or_default().push(e.user_id);
+            }
+        }
+        let cid = snap.club_id;
+        let tid = snap.id;
+        for (table_id, uids) in by_table {
+            if uids.is_empty() {
+                continue;
+            }
+            let hub = Arc::clone(&self.notification_hub);
+            let t = title.clone();
+            let b = body.clone();
+            spawn_task(async move {
+                hub.notify_users(
+                    uids,
+                    kind,
+                    Some(cid),
+                    table_id,
+                    t,
+                    b,
+                    json!({ "tournament_id": tid }),
+                )
+                .await;
+            });
+        }
     }
 
     async fn broadcast_envelope(
@@ -4050,6 +4950,8 @@ fn build_summary_json(t: &TournamentRecord, is_director: bool) -> Value {
         "club_id": t.club_id,
         "creator_user_id": t.creator_user_id,
         "name": t.name,
+        "invite_code": t.invite_code,
+        "allow_guest_link": t.config.allow_guest_link,
         "status": status_to_wire(t.status),
         "variant": format!("{:?}", t.config.variant),
         "table_size": t.config.table_size,
@@ -4136,6 +5038,7 @@ fn build_validated_config(
         timebank_max_chips: input.timebank_max_chips,
         require_approval: input.require_approval,
         club_pool_entry_bps: input.club_pool_entry_bps,
+        allow_guest_link: input.allow_guest_link,
     };
     cfg.validate(max_players_limit.max(2), max_tables_limit.max(1))
         .map_err(|e| TournamentApiError::BadRequest(e.to_string()))?;
@@ -4217,4 +5120,25 @@ fn parse_status(raw: &str) -> TournamentStatus {
         "cancelled" => TournamentStatus::Cancelled,
         _ => TournamentStatus::Registering,
     }
+}
+
+fn generate_tournament_invite_code(seed: u64) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut state = seed
+        ^ (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0));
+    if state == 0 {
+        state = 0xD1B5_4A32_D192_ED03;
+    }
+    let mut out = String::with_capacity(8);
+    for _ in 0..8 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let idx = (state as usize) % ALPHABET.len();
+        out.push(ALPHABET[idx] as char);
+    }
+    out
 }

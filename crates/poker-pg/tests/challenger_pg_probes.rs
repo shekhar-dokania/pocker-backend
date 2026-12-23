@@ -25,9 +25,17 @@ fn unique_id(label: &str) -> String {
 }
 
 async fn setup_repo() -> Option<(PgPool, Arc<PgBillingRepo>)> {
-    let Ok(database_url) = std::env::var("DATABASE_URL") else {
-        eprintln!("skipping challenger_pg_probes: DATABASE_URL is not set");
-        return None;
+    let database_url = match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => {
+            if std::env::var("CI").is_ok() {
+                panic!(
+                    "DATABASE_URL must be set when CI is set (poker-pg challenger_pg_probes cannot skip in CI)"
+                );
+            }
+            eprintln!("skipping challenger_pg_probes: DATABASE_URL is not set");
+            return None;
+        }
     };
     let pool = connect_and_migrate(&PgPoolConfig::new(database_url))
         .await

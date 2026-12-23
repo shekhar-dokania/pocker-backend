@@ -63,6 +63,8 @@ pub struct ClubSettingsView {
     pub default_club_pool_cap_chips: u64,
     /// Default Club Pool no-flop-no-drop setting.
     pub default_club_pool_no_flop_no_drop: bool,
+    /// Whether opponent HUD & opponent scouting stats are permitted in this club.
+    pub allow_opponent_hud: bool,
 }
 
 /// Patch payload for [`PgClubRepo::update_club_settings`].
@@ -92,6 +94,8 @@ pub struct UpdateClubSettingsPatch {
     pub default_club_pool_cap_chips: Option<u64>,
     /// Optional update for default Club Pool no-flop-no-drop setting.
     pub default_club_pool_no_flop_no_drop: Option<bool>,
+    /// Optional update for permitting opponent HUD & scouting stats in this club.
+    pub allow_opponent_hud: Option<bool>,
 }
 
 /// Member or pending applicant entry returned by [`PgClubRepo::list_club_members`].
@@ -135,6 +139,21 @@ pub struct ClubInvitePreview {
     pub club_name: String,
     /// Normalized 8-character invite code.
     pub club_code: String,
+}
+
+/// Public club recruitment summary used to enrich guest tournament lobby & landing pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClubPublicRecruitmentInfo {
+    /// Club identifier.
+    pub club_id: u64,
+    /// Club display name.
+    pub club_name: String,
+    /// Count of active club members (social proof).
+    pub active_member_count: u32,
+    /// Whether join requests are automatically approved.
+    pub auto_approve_join_requests: bool,
+    /// Viewer's membership status: `"active" | "pending" | "banned" | "none"`.
+    pub viewer_status: String,
 }
 
 /// PostgreSQL-backed private Club governance and RBAC repository.
@@ -563,6 +582,7 @@ impl PgClubRepo {
             default_club_pool_bps: guardrails.default_club_pool_bps,
             default_club_pool_cap_chips: guardrails.default_club_pool_cap_chips,
             default_club_pool_no_flop_no_drop: guardrails.default_club_pool_no_flop_no_drop,
+            allow_opponent_hud: guardrails.allow_opponent_hud,
         })
     }
 
@@ -649,6 +669,7 @@ impl PgClubRepo {
             default_club_pool_bps: guardrails.default_club_pool_bps,
             default_club_pool_cap_chips: guardrails.default_club_pool_cap_chips,
             default_club_pool_no_flop_no_drop: guardrails.default_club_pool_no_flop_no_drop,
+            allow_opponent_hud: guardrails.allow_opponent_hud,
         })
     }
 
@@ -1214,6 +1235,100 @@ impl PgClubRepo {
         Ok(rows.into_iter().map(|id| UserId(id as u64)).collect())
     }
 
+    /// Fetch public recruitment metadata (club name, active member count, auto-approve flag,
+    /// and optional viewer membership status) in minimal queries.
+    pub async fn get_club_recruitment_info(
+        &self,
+        club_id: ClubId,
+        viewer_id: Option<UserId>,
+    ) -> Result<Option<ClubPublicRecruitmentInfo>, ClubError> {
+        let row = sqlx::query(
+            "SELECT c.name,
+                    c.guardrails_json,
+                    (SELECT COUNT(*)::bigint FROM club_memberships m
+                     WHERE m.club_id = c.club_id AND m.status = 'Active') AS active_count
+             FROM clubs c
+             WHERE c.club_id = $1",
+        )
+        .bind(club_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg recruitment info: {e}")))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let club_name: String = row.get("name");
+        let guardrails_val: serde_json::Value = row.get("guardrails_json");
+        let guardrails: ClubGuardrailsDto =
+            serde_json::from_value(guardrails_val).unwrap_or_else(|_| {
+                ClubGuardrailsDto::from(&ClubGuardrails::default())
+            });
+        let active_count: i64 = row.get("active_count");
+        let viewer_status = if let Some(uid) = viewer_id {
+            let status_opt: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM club_memberships WHERE club_id = $1 AND user_id = $2",
+            )
+            .bind(club_id.0 as i64)
+            .bind(uid.0 as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg viewer status: {e}")))?;
+            match status_opt.as_deref() {
+                Some("Active") => "active".to_owned(),
+                Some("Pending") => "pending".to_owned(),
+                Some("Banned") => "banned".to_owned(),
+                _ => "none".to_owned(),
+            }
+        } else {
+            "none".to_owned()
+        };
+        Ok(Some(ClubPublicRecruitmentInfo {
+            club_id: club_id.0,
+            club_name,
+            active_member_count: active_count.max(0) as u32,
+            auto_approve_join_requests: guardrails.auto_approve_join_requests,
+            viewer_status,
+        }))
+    }
+
+    /// Batch-fetch normalized membership statuses (`"active" | "pending" | "banned" | "none"`)
+    /// for a list of `user_ids` in `club_id`.
+    pub async fn list_membership_statuses_for_users(
+        &self,
+        club_id: ClubId,
+        user_ids: &[u64],
+    ) -> Result<std::collections::HashMap<u64, String>, ClubError> {
+        let mut out = std::collections::HashMap::with_capacity(user_ids.len());
+        if user_ids.is_empty() {
+            return Ok(out);
+        }
+        let ids_i64: Vec<i64> = user_ids.iter().map(|&id| id as i64).collect();
+        let rows = sqlx::query(
+            "SELECT user_id, status FROM club_memberships
+             WHERE club_id = $1 AND user_id = ANY($2)",
+        )
+        .bind(club_id.0 as i64)
+        .bind(&ids_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg batch membership statuses: {e}")))?;
+        for &uid in user_ids {
+            out.insert(uid, "none".to_owned());
+        }
+        for row in rows {
+            let uid = row.get::<i64, _>("user_id").max(0) as u64;
+            let status: String = row.get("status");
+            let norm = match status.as_str() {
+                "Active" => "active",
+                "Pending" => "pending",
+                "Banned" => "banned",
+                _ => "none",
+            };
+            out.insert(uid, norm.to_owned());
+        }
+        Ok(out)
+    }
+
     async fn fetch_membership(
         &self,
         club_id: ClubId,
@@ -1409,6 +1524,23 @@ impl ClubPort for PgClubRepo {
             check_floor_permission(&membership, perms.as_ref(), action)
         })
     }
+
+    fn is_opponent_hud_allowed<'a>(&'a self, club_id: ClubId) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Ok(Some(guardrails_val)) = sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT guardrails_json FROM clubs WHERE club_id = $1",
+            )
+            .bind(club_id.0 as i64)
+            .fetch_optional(&self.pool)
+            .await
+            else {
+                return true;
+            };
+            serde_json::from_value::<ClubGuardrailsDto>(guardrails_val)
+                .map(|dto| dto.allow_opponent_hud)
+                .unwrap_or(true)
+        })
+    }
 }
 
 fn apply_settings_patch(guardrails: &mut ClubGuardrails, patch: &UpdateClubSettingsPatch) {
@@ -1444,5 +1576,8 @@ fn apply_settings_patch(guardrails: &mut ClubGuardrails, patch: &UpdateClubSetti
     }
     if let Some(v) = patch.default_club_pool_no_flop_no_drop {
         guardrails.default_club_pool_no_flop_no_drop = v;
+    }
+    if let Some(v) = patch.allow_opponent_hud {
+        guardrails.allow_opponent_hud = v;
     }
 }

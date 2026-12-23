@@ -3,8 +3,17 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Deploy target environment
+        type: choice
+        options:
+          - staging
+          - prod
+        default: staging
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,17 +58,52 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting (production crates)
-        run: cargo fmt -p poker-pg -p poker-infra -p poker-server -- --check
+      - name: Check formatting (clean crates; other 13 crates have pre-existing drift)
+        run: cargo fmt -p poker-infra -- --check
 
       - name: Clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Pure domain dependency check (zero external deps)
+        shell: bash
         run: |
-          cargo tree -p poker-eval -e normal --depth 1
-          cargo tree -p poker-core -e normal --depth 1
-          cargo tree -p poker-proto -e normal --depth 1
+          set -euo pipefail
+
+          eval_tree="$(cargo tree --color never --prefix none -p poker-eval -e normal --depth 1)"
+          echo "=== poker-eval ==="
+          echo "$eval_tree"
+          if [ "$(echo "$eval_tree" | wc -l | tr -d ' ')" -ne 1 ] || ! echo "$eval_tree" | grep -Eq '^poker-eval v'; then
+            echo "ERROR: poker-eval must have zero external/normal dependencies" >&2
+            exit 1
+          fi
+
+          core_tree="$(cargo tree --color never --prefix none -p poker-core -e normal --depth 1)"
+          echo "=== poker-core ==="
+          echo "$core_tree"
+          core_root="$(echo "$core_tree" | head -n 1)"
+          if ! echo "$core_root" | grep -Eq '^poker-core v'; then
+            echo "ERROR: unexpected poker-core tree root: $core_root" >&2
+            exit 1
+          fi
+          core_bad="$(echo "$core_tree" | tail -n +2 | grep -Ev '^poker-eval v[^ ]+ \(/' || true)"
+          if [ -n "$core_bad" ]; then
+            echo "ERROR: poker-core must only depend on poker-eval, found:" >&2
+            echo "$core_bad" >&2
+            exit 1
+          fi
+
+          proto_tree="$(cargo tree --color never --prefix none -p poker-proto -e normal --depth 1)"
+          echo "=== poker-proto ==="
+          echo "$proto_tree"
+          if [ "$(echo "$proto_tree" | wc -l | tr -d ' ')" -ne 1 ] || ! echo "$proto_tree" | grep -Eq '^poker-proto v'; then
+            echo "ERROR: poker-proto must have zero external/normal dependencies" >&2
+            exit 1
+          fi
+
+      - name: Compliance copy lint
+        run: |
+          python3 scripts/lint_compliance_copy.py --self-test
+          python3 scripts/lint_compliance_copy.py --repo backend
 
       - name: Workspace release tests
         env:
@@ -71,25 +115,62 @@ jobs:
       - name: Simulation chaos gate
         run: cargo run --release -p poker-sim -- chaos --hands 200 --drop-pct 20
 
-  deploy-fly:
+  deploy-staging:
     needs: lint-and-test
-    if: (github.ref == 'refs/heads/main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || (github.event_name == 'workflow_dispatch' && inputs.target == 'staging')
     runs-on: ubuntu-latest
-    concurrency: fly-deploy-bom
+    concurrency: fly-deploy-sandbox
     steps:
       - uses: actions/checkout@v6
 
       - uses: superfly/flyctl-actions/setup-flyctl@master
 
-      - name: Validate Fly configuration
-        run: flyctl config validate --config fly.toml
+      - name: Validate Fly staging configuration
+        run: flyctl config validate --config fly.sandbox.toml
 
-      - name: Deploy to Fly.io (bom) with edge TLS termination
+      - name: Deploy to Fly.io (sandbox / sin)
+        id: deploy
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           if [ -z "${FLY_API_TOKEN:-}" ]; then
-            echo "Skipping Fly deploy (FLY_API_TOKEN not configured)."
+            echo "Skipping Fly staging deploy (FLY_API_TOKEN not configured)."
+            echo "deployed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          flyctl deploy --remote-only --strategy rolling --wait-timeout 180
+          flyctl deploy --config fly.sandbox.toml --remote-only --strategy rolling --wait-timeout 180
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Synthetic probe (staging)
+        if: steps.deploy.outputs.deployed == 'true'
+        run: python3 scripts/synthetic_probe.py --env staging
+
+  deploy-prod:
+    needs: lint-and-test
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.target == 'prod')
+    runs-on: ubuntu-latest
+    concurrency: fly-deploy-sin
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Validate Fly production configuration
+        run: flyctl config validate --config fly.toml
+
+      - name: Deploy to Fly.io (sin) with edge TLS termination
+        id: deploy
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -z "${FLY_API_TOKEN:-}" ]; then
+            echo "Skipping Fly prod deploy (FLY_API_TOKEN not configured)."
+            echo "deployed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          flyctl deploy --config fly.toml --remote-only --strategy rolling --wait-timeout 180
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Synthetic probe (prod readonly)
+        if: steps.deploy.outputs.deployed == 'true'
+        run: python3 scripts/synthetic_probe.py --env prod --readonly

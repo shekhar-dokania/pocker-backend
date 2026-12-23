@@ -1,0 +1,40 @@
+{
+  "archetype": {
+    "key": "calling_station",
+    "label": "Calling Station",
+    "summary": "Calls frequently preflop and postflop, often reaching showdown with marginal hands."
+  },
+  "basics": {
+    "af": 0.8,
+    "afq": 35.4,
+    "bb_per_100": 85.0,
+    "pfr": 42.5,
+    "vpip": 72.5,
+    "wsd": 66.7,
+    "wtsd": 39.1,
+    "wwsf": 47.8
+  },
+  "club_id": 7,
+  "compliance_notice": "Play Chips analytics only — No Cash Value. Virtual Chip Win Rate and BB/100 reflect historical play only.",
+  "format": "all",
+  "hands_dealt": 40,
+  "is_pro": false,
+  "pro_locked": true,
+  "sample_confidence": "reliable",
+  "scope_kind": "club",
+  "tournament_career": {
+    "avg_finish_rank": null,
+    "bounties_won_chips": 0,
+    "itm_count": 0,
+    "itm_pct": null,
+    "total_addons": 0,
+    "total_entries": 0,
+    "total_knockouts": 0,
+    "total_payout_chips": 0,
+    "total_rebuys": 0,
+    "tournaments_played": 0,
+    "wins": 0
+  },
+  "user_id": 101,
+  "variant": "all"
+}

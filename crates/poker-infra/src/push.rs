@@ -109,6 +109,8 @@ pub struct PushTarget {
 /// Push notification content + deep-link metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushMessage {
+    /// Server-assigned in-app notification ID, when persisted before push dispatch.
+    pub notification_id: Option<i64>,
     /// Notification title.
     pub title: String,
     /// Notification body text.
@@ -119,6 +121,8 @@ pub struct PushMessage {
     pub club_id: Option<u64>,
     /// Optional table ID for deep-linking.
     pub table_id: Option<u64>,
+    /// Optional tournament ID for deep-linking.
+    pub tournament_id: Option<u64>,
     /// Current unread badge count for iOS.
     pub badge: Option<u64>,
     /// Android notification channel ID (`club_games`, `club_requests`, `club_updates`).
@@ -241,6 +245,12 @@ impl ApnsFcmPushDispatcher {
         if let Some(tid) = msg.table_id {
             payload["table_id"] = serde_json::json!(tid);
         }
+        if let Some(tourney_id) = msg.tournament_id {
+            payload["tournament_id"] = serde_json::json!(tourney_id);
+        }
+        if let Some(nid) = msg.notification_id {
+            payload["notification_id"] = serde_json::json!(nid.to_string());
+        }
 
         let resp = match self
             .http
@@ -316,6 +326,18 @@ impl ApnsFcmPushDispatcher {
             data.insert(
                 "table_id".to_owned(),
                 serde_json::Value::String(tid.to_string()),
+            );
+        }
+        if let Some(tourney_id) = msg.tournament_id {
+            data.insert(
+                "tournament_id".to_owned(),
+                serde_json::Value::String(tourney_id.to_string()),
+            );
+        }
+        if let Some(nid) = msg.notification_id {
+            data.insert(
+                "notification_id".to_owned(),
+                serde_json::Value::String(nid.to_string()),
             );
         }
 
@@ -581,11 +603,13 @@ mod tests {
                 apns_environment: "sandbox".to_owned(),
             },
             &PushMessage {
+                notification_id: Some(99),
                 title: "Test".to_owned(),
                 body: "Body".to_owned(),
                 kind: "CLUB_TABLE_STARTED".to_owned(),
                 club_id: Some(1),
                 table_id: Some(2),
+                tournament_id: Some(42),
                 badge: Some(1),
                 channel_id: "club_games".to_owned(),
             },

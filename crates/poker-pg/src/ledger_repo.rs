@@ -11,6 +11,15 @@ use poker_ledger::{
 };
 use sqlx::{PgPool, Row};
 
+fn map_ledger_db_err(ctx: &str, err: sqlx::Error) -> LedgerError {
+    if matches!(err, sqlx::Error::RowNotFound) {
+        LedgerError::NotFound
+    } else {
+        log::error!("[poker-pg] {ctx}: {err}");
+        LedgerError::Storage(format!("{ctx}: {err}"))
+    }
+}
+
 /// Summary of a club settlement cycle (`Active` or `Archived`).
 #[derive(Clone, Debug)]
 pub struct ClubLedgerCycleSummary {
@@ -168,7 +177,7 @@ impl PgLedgerRepo {
                 .bind(club_id.0 as i64)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|_| LedgerError::NotFound)?;
+                .map_err(|e| map_ledger_db_err("get_club_leaderboard active_period", e))?;
 
                 let Some(period_row) = active_period else {
                     return Ok(ClubLeaderboardSummary {
@@ -181,7 +190,9 @@ impl PgLedgerRepo {
                     });
                 };
 
-                let pid = period_row.try_get::<i64, _>("period_id").map_err(|_| LedgerError::NotFound)?;
+                let pid = period_row
+                    .try_get::<i64, _>("period_id")
+                    .map_err(|e| map_ledger_db_err("get_club_leaderboard period_id", e))?;
                 window_start_ms = period_row
                     .try_get::<i64, _>("opened_at_ms")
                     .ok()
@@ -209,7 +220,7 @@ impl PgLedgerRepo {
                 .bind(pid)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(|_| LedgerError::NotFound)?
+                .map_err(|e| map_ledger_db_err("get_club_leaderboard cycle", e))?
             }
             LeaderboardWindow::Day | LeaderboardWindow::Week | LeaderboardWindow::Month => {
                 let start_ms = window_start_ms.unwrap_or(0) as i64;
@@ -235,7 +246,7 @@ impl PgLedgerRepo {
                 .bind(start_ms)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(|_| LedgerError::NotFound)?
+                .map_err(|e| map_ledger_db_err("get_club_leaderboard window", e))?
             }
             LeaderboardWindow::AllTime => {
                 sqlx::query(
@@ -259,7 +270,7 @@ impl PgLedgerRepo {
                 .bind(club_id.0 as i64)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(|_| LedgerError::NotFound)?
+                .map_err(|e| map_ledger_db_err("get_club_leaderboard all_time", e))?
             }
         };
 
@@ -312,12 +323,12 @@ impl PgLedgerRepo {
         .bind(club_id.0 as i64)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|_| LedgerError::NotFound)?;
+        .map_err(|e| map_ledger_db_err("ensure_active_period select", e))?;
 
         if let Some(row) = existing {
             let pid: i64 = row
                 .try_get("period_id")
-                .map_err(|_| LedgerError::NotFound)?;
+                .map_err(|e| map_ledger_db_err("ensure_active_period period_id", e))?;
             return Ok(PeriodId::new(pid as u64));
         }
 
@@ -327,7 +338,7 @@ impl PgLedgerRepo {
         .bind(club_id.0 as i64)
         .fetch_one(&mut **tx)
         .await
-        .map_err(|_| LedgerError::NotFound)?;
+        .map_err(|e| map_ledger_db_err("ensure_active_period max_pid", e))?;
 
         sqlx::query(
             "INSERT INTO ledger_periods (period_id, club_id, status, opened_at_ms)
@@ -338,7 +349,7 @@ impl PgLedgerRepo {
         .bind(now_ms as i64)
         .execute(&mut **tx)
         .await
-        .map_err(|_| LedgerError::NotFound)?;
+        .map_err(|e| map_ledger_db_err("ensure_active_period insert", e))?;
 
         Ok(PeriodId::new(max_pid as u64))
     }
@@ -370,7 +381,7 @@ impl PgLedgerRepo {
             .fetch_optional(&self.pool)
             .await,
         }
-        .map_err(|_| LedgerError::NotFound)?;
+        .map_err(|e| map_ledger_db_err("load_period_ledger period", e))?;
 
         let Some(row) = row else {
             if period_id.is_none() {
@@ -378,7 +389,7 @@ impl PgLedgerRepo {
                     .bind(club_id.0 as i64)
                     .fetch_optional(&self.pool)
                     .await
-                    .map_err(|_| LedgerError::NotFound)?;
+                    .map_err(|e| map_ledger_db_err("load_period_ledger club_row", e))?;
                 if let Some(c_row) = club_row {
                     let opened_at_ms = c_row
                         .try_get::<i64, _>("created_at_secs")
@@ -405,12 +416,14 @@ impl PgLedgerRepo {
 
         let pid = PeriodId::new(
             row.try_get::<i64, _>("period_id")
-                .map_err(|_| LedgerError::NotFound)? as u64,
+                .map_err(|e| map_ledger_db_err("load_period_ledger period_id", e))? as u64,
         );
-        let status_str: String = row.try_get("status").map_err(|_| LedgerError::NotFound)?;
+        let status_str: String = row
+            .try_get("status")
+            .map_err(|e| map_ledger_db_err("load_period_ledger status", e))?;
         let opened_at_ms = row
             .try_get::<i64, _>("opened_at_ms")
-            .map_err(|_| LedgerError::NotFound)? as u64;
+            .map_err(|e| map_ledger_db_err("load_period_ledger opened_at_ms", e))? as u64;
         let closed_at_ms: Option<i64> = row.try_get("closed_at_ms").ok().flatten();
         let retain_until_ms: Option<i64> = row.try_get("retain_until_ms").ok().flatten();
 
@@ -422,38 +435,38 @@ impl PgLedgerRepo {
         .bind(pid.0 as i64)
         .fetch_all(&self.pool)
         .await
-        .map_err(|_| LedgerError::NotFound)?;
+        .map_err(|e| map_ledger_db_err("load_period_ledger sessions", e))?;
 
         let mut map: BTreeMap<UserId, MemberPeriodSummary> = BTreeMap::new();
         let mut sessions = Vec::with_capacity(session_rows.len());
         for s in session_rows {
             let sid = SessionId(
                 s.try_get::<i64, _>("session_id")
-                    .map_err(|_| LedgerError::NotFound)? as u64,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger session_id", e))? as u64,
             );
             let tid = TableId(
                 s.try_get::<i64, _>("table_id")
-                    .map_err(|_| LedgerError::NotFound)? as u64,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger table_id", e))? as u64,
             );
             let uid = UserId(
                 s.try_get::<i64, _>("user_id")
-                    .map_err(|_| LedgerError::NotFound)? as u64,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger user_id", e))? as u64,
             );
             let chips_in = s
                 .try_get::<i64, _>("chips_in")
-                .map_err(|_| LedgerError::NotFound)? as u64;
+                .map_err(|e| map_ledger_db_err("load_period_ledger chips_in", e))? as u64;
             let chips_out = s
                 .try_get::<i64, _>("chips_out")
-                .map_err(|_| LedgerError::NotFound)? as u64;
+                .map_err(|e| map_ledger_db_err("load_period_ledger chips_out", e))? as u64;
             let net_delta = s
                 .try_get::<i64, _>("net_delta")
-                .map_err(|_| LedgerError::NotFound)?;
+                .map_err(|e| map_ledger_db_err("load_period_ledger net_delta", e))?;
             let hands = s
                 .try_get::<i32, _>("hands_played")
-                .map_err(|_| LedgerError::NotFound)? as u32;
+                .map_err(|e| map_ledger_db_err("load_period_ledger hands_played", e))? as u32;
             let closed_at = s
                 .try_get::<i64, _>("closed_at_ms")
-                .map_err(|_| LedgerError::NotFound)? as u64;
+                .map_err(|e| map_ledger_db_err("load_period_ledger closed_at_ms", e))? as u64;
 
             sessions.push(SessionChipRecord {
                 session_id: sid,
@@ -496,33 +509,39 @@ impl PgLedgerRepo {
         .bind(pid.0 as i64)
         .fetch_all(&self.pool)
         .await
-        .map_err(|_| LedgerError::NotFound)?;
+        .map_err(|e| map_ledger_db_err("load_period_ledger manual_adjustments", e))?;
 
         let mut manual_adjustments = Vec::with_capacity(adj_rows.len());
         for a in adj_rows {
             let adjustment_id = AdjustmentId::new(
                 a.try_get::<i64, _>("adjustment_id")
-                    .map_err(|_| LedgerError::NotFound)? as u64,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger adj_id", e))? as u64,
             );
             let transfer_id = TransferId::new(
                 a.try_get::<i64, _>("transfer_id")
-                    .map_err(|_| LedgerError::NotFound)? as u64,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger adj_transfer_id", e))?
+                    as u64,
             );
             let uid = UserId(
                 a.try_get::<i64, _>("target_user_id")
-                    .map_err(|_| LedgerError::NotFound)? as u64,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger adj_target_user_id", e))?
+                    as u64,
             );
             let actor_user_id = UserId(
                 a.try_get::<i64, _>("actor_user_id")
-                    .map_err(|_| LedgerError::NotFound)? as u64,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger adj_actor_user_id", e))?
+                    as u64,
             );
             let delta: i64 = a
                 .try_get("delta_chips")
-                .map_err(|_| LedgerError::NotFound)?;
-            let reason: String = a.try_get("reason").map_err(|_| LedgerError::NotFound)?;
+                .map_err(|e| map_ledger_db_err("load_period_ledger adj_delta_chips", e))?;
+            let reason: String = a
+                .try_get("reason")
+                .map_err(|e| map_ledger_db_err("load_period_ledger adj_reason", e))?;
             let created_at = a
                 .try_get::<i64, _>("created_at_ms")
-                .map_err(|_| LedgerError::NotFound)? as u64;
+                .map_err(|e| map_ledger_db_err("load_period_ledger adj_created_at_ms", e))?
+                as u64;
 
             manual_adjustments.push(ManualLedgerAdjustment {
                 adjustment_id,
@@ -560,43 +579,51 @@ impl PgLedgerRepo {
         .bind(pid.0 as i64)
         .fetch_all(&self.pool)
         .await
-        .map_err(|_| LedgerError::NotFound)?;
+        .map_err(|e| map_ledger_db_err("load_period_ledger stack_adjustments", e))?;
 
         let mut stack_adjustments = Vec::with_capacity(stack_rows.len());
         for r in stack_rows {
             stack_adjustments.push(StackAdjustmentRecord {
                 transfer_id: TransferId::new(
                     r.try_get::<i64, _>("transfer_id")
-                        .map_err(|_| LedgerError::NotFound)? as u64,
+                        .map_err(|e| map_ledger_db_err("load_period_ledger st_transfer_id", e))?
+                        as u64,
                 ),
                 club_id,
                 period_id: pid,
                 table_id: TableId::new(
                     r.try_get::<i64, _>("table_id")
-                        .map_err(|_| LedgerError::NotFound)? as u64,
+                        .map_err(|e| map_ledger_db_err("load_period_ledger st_table_id", e))?
+                        as u64,
                 ),
                 session_id: SessionId::new(
                     r.try_get::<i64, _>("session_id")
-                        .map_err(|_| LedgerError::NotFound)? as u64,
+                        .map_err(|e| map_ledger_db_err("load_period_ledger st_session_id", e))?
+                        as u64,
                 ),
                 target_user_id: UserId(
                     r.try_get::<i64, _>("target_user_id")
-                        .map_err(|_| LedgerError::NotFound)? as u64,
+                        .map_err(|e| map_ledger_db_err("load_period_ledger st_target_user_id", e))?
+                        as u64,
                 ),
                 actor_user_id: UserId(
                     r.try_get::<i64, _>("actor_user_id")
-                        .map_err(|_| LedgerError::NotFound)? as u64,
+                        .map_err(|e| map_ledger_db_err("load_period_ledger st_actor_user_id", e))?
+                        as u64,
                 ),
                 delta_chips: r
                     .try_get("delta_chips")
-                    .map_err(|_| LedgerError::NotFound)?,
-                reason: r.try_get("reason").map_err(|_| LedgerError::NotFound)?,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger st_delta_chips", e))?,
+                reason: r
+                    .try_get("reason")
+                    .map_err(|e| map_ledger_db_err("load_period_ledger st_reason", e))?,
                 public_notice: r
                     .try_get("public_notice")
-                    .map_err(|_| LedgerError::NotFound)?,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger st_public_notice", e))?,
                 adjusted_at: r
                     .try_get::<i64, _>("adjusted_at_ms")
-                    .map_err(|_| LedgerError::NotFound)? as u64,
+                    .map_err(|e| map_ledger_db_err("load_period_ledger st_adjusted_at_ms", e))?
+                    as u64,
             });
         }
 
@@ -813,7 +840,11 @@ impl LedgerPort for PgLedgerRepo {
             if req.amount == 0 {
                 return Err(LedgerError::InvalidAmount);
             }
-            let mut tx = self.pool.begin().await.map_err(|_| LedgerError::NotFound)?;
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| map_ledger_db_err("submit_chip_request begin", e))?;
 
             if let Some(existing) = sqlx::query(
                 "SELECT status, amount, decided_by_user_id, decided_at_ms FROM chip_requests WHERE transfer_id = $1",
@@ -821,14 +852,15 @@ impl LedgerPort for PgLedgerRepo {
             .bind(req.transfer_id.0 as i64)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|_| LedgerError::NotFound)?
+            .map_err(|e| map_ledger_db_err("submit_chip_request lookup", e))?
             {
                 let status_str: String = existing
                     .try_get("status")
-                    .map_err(|_| LedgerError::NotFound)?;
+                    .map_err(|e| map_ledger_db_err("submit_chip_request status", e))?;
                 let amount = existing
                     .try_get::<i64, _>("amount")
-                    .map_err(|_| LedgerError::NotFound)? as u64;
+                    .map_err(|e| map_ledger_db_err("submit_chip_request amount", e))?
+                    as u64;
                 if amount != req.amount {
                     return Err(LedgerError::IdempotencyConflict {
                         transfer_id: req.transfer_id,
@@ -881,7 +913,7 @@ impl LedgerPort for PgLedgerRepo {
             .bind(req.user_id.0 as i64)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|_| LedgerError::NotFound)?;
+            .map_err(|e| map_ledger_db_err("submit_chip_request limit", e))?;
 
             let auto_approved = limit_opt
                 .flatten()
@@ -913,9 +945,11 @@ impl LedgerPort for PgLedgerRepo {
             })
             .execute(&mut *tx)
             .await
-            .map_err(|_| LedgerError::NotFound)?;
+            .map_err(|e| map_ledger_db_err("submit_chip_request insert", e))?;
 
-            tx.commit().await.map_err(|_| LedgerError::NotFound)?;
+            tx.commit()
+                .await
+                .map_err(|e| map_ledger_db_err("submit_chip_request commit", e))?;
 
             Ok(if auto_approved {
                 ChipRequestStatus::AutoApproved {
@@ -956,7 +990,7 @@ impl LedgerPort for PgLedgerRepo {
             .bind(now_ms)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|_| LedgerError::NotFound)?;
+            .map_err(|e| map_ledger_db_err("decide_chip_request update", e))?;
 
             let Some(row) = row else {
                 return Err(LedgerError::RequestAlreadyDecided {
@@ -965,7 +999,7 @@ impl LedgerPort for PgLedgerRepo {
             };
             let amount = row
                 .try_get::<i64, _>("amount")
-                .map_err(|_| LedgerError::NotFound)? as u64;
+                .map_err(|e| map_ledger_db_err("decide_chip_request amount", e))? as u64;
 
             Ok(if approve {
                 ChipRequestStatus::Approved {
@@ -996,7 +1030,11 @@ impl LedgerPort for PgLedgerRepo {
             if adj.reason.trim().is_empty() {
                 return Err(LedgerError::EmptyReason);
             }
-            let mut tx = self.pool.begin().await.map_err(|_| LedgerError::NotFound)?;
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| map_ledger_db_err("record_stack_adjustment begin", e))?;
             let period_id =
                 Self::ensure_active_period(&mut tx, adj.club_id, adj.adjusted_at).await?;
             let notice = format!(
@@ -1025,9 +1063,11 @@ impl LedgerPort for PgLedgerRepo {
             .bind(adj.adjusted_at as i64)
             .execute(&mut *tx)
             .await
-            .map_err(|_| LedgerError::NotFound)?;
+            .map_err(|e| map_ledger_db_err("record_stack_adjustment insert", e))?;
 
-            tx.commit().await.map_err(|_| LedgerError::NotFound)?;
+            tx.commit()
+                .await
+                .map_err(|e| map_ledger_db_err("record_stack_adjustment commit", e))?;
             Ok(adj.transfer_id)
         })
     }
@@ -1037,7 +1077,11 @@ impl LedgerPort for PgLedgerRepo {
         summary: PlayerSessionClose,
     ) -> BoxFuture<'_, Result<(), LedgerError>> {
         Box::pin(async move {
-            let mut tx = self.pool.begin().await.map_err(|_| LedgerError::NotFound)?;
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| map_ledger_db_err("close_player_session begin", e))?;
             let period_id =
                 Self::ensure_active_period(&mut tx, summary.club_id, summary.closed_at).await?;
             let chips_in = summary.chips_in.unwrap_or(0);
@@ -1062,9 +1106,11 @@ impl LedgerPort for PgLedgerRepo {
             .bind(summary.closed_at as i64)
             .execute(&mut *tx)
             .await
-            .map_err(|_| LedgerError::NotFound)?;
+            .map_err(|e| map_ledger_db_err("close_player_session insert", e))?;
 
-            tx.commit().await.map_err(|_| LedgerError::NotFound)?;
+            tx.commit()
+                .await
+                .map_err(|e| map_ledger_db_err("close_player_session commit", e))?;
             Ok(())
         })
     }

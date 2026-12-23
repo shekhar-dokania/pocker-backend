@@ -90,6 +90,8 @@ struct TableConfigDto {
     allow_utg_straddle: bool,
     allow_mississippi_straddle: bool,
     allow_run_it_twice: bool,
+    #[serde(default)]
+    bomb_pot_rule: Option<crate::codec::BombPotRuleDto>,
     allow_rabbit_hunt: bool,
     #[serde(default)]
     require_buyin_approval: bool,
@@ -126,6 +128,20 @@ impl From<&TableConfig> for TableConfigDto {
             allow_utg_straddle: c.allow_utg_straddle,
             allow_mississippi_straddle: c.allow_mississippi_straddle,
             allow_run_it_twice: c.allow_run_it_twice,
+            bomb_pot_rule: c.bomb_pot_rule.map(|r| match r {
+                poker_core::BombPotRule::Manual { ante, double_board } => {
+                    crate::codec::BombPotRuleDto::Manual { ante, double_board }
+                }
+                poker_core::BombPotRule::EveryNHands {
+                    n,
+                    ante,
+                    double_board,
+                } => crate::codec::BombPotRuleDto::EveryNHands {
+                    every_n: n,
+                    ante,
+                    double_board,
+                },
+            }),
             allow_rabbit_hunt: c.allow_rabbit_hunt,
             require_buyin_approval: c.require_buyin_approval,
             club_pool_bps: c.club_pool_bps,
@@ -164,7 +180,20 @@ impl From<TableConfigDto> for TableConfig {
             allow_utg_straddle: d.allow_utg_straddle,
             allow_mississippi_straddle: d.allow_mississippi_straddle,
             allow_run_it_twice: d.allow_run_it_twice,
-            bomb_pot_rule: None,
+            bomb_pot_rule: d.bomb_pot_rule.map(|r| match r {
+                crate::codec::BombPotRuleDto::Manual { ante, double_board } => {
+                    poker_core::BombPotRule::Manual { ante, double_board }
+                }
+                crate::codec::BombPotRuleDto::EveryNHands {
+                    every_n,
+                    ante,
+                    double_board,
+                } => poker_core::BombPotRule::EveryNHands {
+                    n: every_n,
+                    ante,
+                    double_board,
+                },
+            }),
             allow_rabbit_hunt: d.allow_rabbit_hunt,
             require_buyin_approval: d.require_buyin_approval,
             club_pool_bps: d.club_pool_bps,

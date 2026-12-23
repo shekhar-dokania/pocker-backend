@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io::BufReader;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{
     STANDARD as B64_STANDARD, URL_SAFE_NO_PAD as B64_URL_NO_PAD,
@@ -219,6 +219,17 @@ impl JwksSlot {
     }
 }
 
+fn build_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to build reqwest client with timeouts; falling back to default");
+            Client::new()
+        })
+}
+
 /// Cryptographic JWKS & OAuth2/Graph social auth verifier for Google, Apple, and Facebook.
 pub struct JwksOidcVerifier {
     http: Client,
@@ -232,7 +243,7 @@ impl JwksOidcVerifier {
     /// Construct a new [`JwksOidcVerifier`].
     pub fn new(cfg: OidcVerifierConfig) -> Self {
         Self {
-            http: Client::new(),
+            http: build_http_client(),
             cfg,
             google_jwks_slot: JwksSlot::new(),
             apple_jwks_slot: JwksSlot::new(),
@@ -1568,7 +1579,7 @@ impl ProductionReceiptVerifier {
     /// Construct a new [`ProductionReceiptVerifier`].
     pub fn new(cfg: ReceiptVerifierConfig) -> Self {
         Self {
-            http: Client::new(),
+            http: build_http_client(),
             cfg,
             google_oauth_cache: Mutex::new(None),
             google_jwks_cache: Mutex::new(None),

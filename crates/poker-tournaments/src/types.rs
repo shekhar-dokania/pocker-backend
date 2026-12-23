@@ -181,6 +181,13 @@ pub struct TournamentConfig {
     pub require_approval: bool,
     /// Optional Club Pool entry fee rate in basis points (`0..=1000`, owner/manager-private).
     pub club_pool_entry_bps: u16,
+    /// Whether non-club members may preview and register via the tournament invite link.
+    #[serde(default = "default_allow_guest_link")]
+    pub allow_guest_link: bool,
+}
+
+const fn default_allow_guest_link() -> bool {
+    true
 }
 
 impl TournamentConfig {

@@ -1,0 +1,256 @@
+{
+  "auth": {
+    "age_gate_copy": "Ace Kicker hosts private play-chip poker games with zero real-world cash value. By continuing, you confirm you are at least 18 years old and agree to our Terms of Service and Privacy Policy, including zero tolerance for objectionable content or abusive behavior.",
+    "dev_login_enabled": false,
+    "providers": {
+      "apple": {
+        "enabled": false
+      },
+      "facebook": {
+        "enabled": false,
+        "oauth_dialog_url": "https://www.facebook.com/v21.0/dialog/oauth"
+      },
+      "google": {
+        "enabled": false
+      }
+    }
+  },
+  "billing": {
+    "beta_purchase_enabled": false,
+    "history_page_size": 30,
+    "hosting_credits_disclosure": "Hosting Credits pay for private table hosting time only; no cash value, cannot be exchanged for chips or cash",
+    "iap_enabled": {
+      "android": true,
+      "ios": true
+    },
+    "iap_unavailable_button_label": "Unavailable",
+    "iap_unavailable_copy": {
+      "android": "Google Play Billing is temporarily unavailable on this device. Please ensure you are signed in to Google Play and try refreshing.",
+      "ios": "App Store in-app purchases are temporarily unavailable. Please check your connection and pull to refresh."
+    },
+    "packs": [
+      {
+        "badge": null,
+        "centi_credits": 1000,
+        "credits": 10,
+        "currency": "USD",
+        "display_price": "$9.99",
+        "estimated_hours": 10,
+        "sku": "pack_starter_10",
+        "subtitle": "10 hosting hours at 1 cr/hr",
+        "title": "Starter Pack"
+      },
+      {
+        "badge": "Popular",
+        "centi_credits": 4500,
+        "credits": 45,
+        "currency": "USD",
+        "display_price": "$29.99",
+        "estimated_hours": 45,
+        "sku": "pack_regular_45",
+        "subtitle": "45 hosting hours at 1 cr/hr",
+        "title": "Regular Pack"
+      },
+      {
+        "badge": "Best Value",
+        "centi_credits": 12500,
+        "credits": 125,
+        "currency": "USD",
+        "display_price": "$59.99",
+        "estimated_hours": 125,
+        "sku": "pack_club_125",
+        "subtitle": "125 hosting hours at 1 cr/hr",
+        "title": "Club Pack"
+      }
+    ],
+    "promo_banner_copy": "Have a promo or voucher code? Redeem it below to add Hosting Credits.",
+    "promo_hints": [],
+    "promo_placeholder": "Enter promo code",
+    "promo_redemption_enabled": {
+      "android": false,
+      "ios": false
+    },
+    "rates": {
+      "hourly_rate_centi_credits": 100,
+      "preflight_min_centi_credits": 100,
+      "starter_grant_centi_credits": 400,
+      "tick_cost_centi_credits": 25,
+      "tick_duration_secs": 900
+    }
+  },
+  "config_version": 1,
+  "generated_at_secs": 1766500000,
+  "limits": {
+    "chat_max_length": 120,
+    "club_tables_page_size": 150,
+    "grievance_categories": [
+      {
+        "id": "Gameplay",
+        "label": "Gameplay"
+      },
+      {
+        "id": "Billing",
+        "label": "Billing"
+      },
+      {
+        "id": "Moderation",
+        "label": "Moderation"
+      },
+      {
+        "id": "Account",
+        "label": "Account"
+      },
+      {
+        "id": "Other",
+        "label": "Other"
+      }
+    ],
+    "grievance_description_max_len": 2000,
+    "grievance_subject_max_len": 120,
+    "hand_history_page_size": 50,
+    "notifications_page_size": 40,
+    "ws": {
+      "foreground_stale_ms": 12000,
+      "heartbeat_interval_ms": 5000,
+      "reconnect_max_backoff_ms": 8000,
+      "stale_timeout_ms": 20000
+    }
+  },
+  "maintenance": {
+    "allow_active_tables": true,
+    "enabled": false,
+    "message": "Ace Kicker is undergoing a brief upgrade. Please check back in a few minutes.",
+    "title": "Scheduled Maintenance"
+  },
+  "platforms": {
+    "android": {
+      "force_update_message": "Please update Ace Kicker from Google Play to continue playing.",
+      "force_update_title": "Update Required",
+      "latest_version": "1.0.37",
+      "min_supported_build": 1,
+      "min_supported_version": "1.0.37",
+      "recommended_build": 38,
+      "soft_update_message": "A newer version of Ace Kicker is available.",
+      "store_url": "https://play.google.com/store/apps/details?id=com.shekhardokania.clubpoker"
+    },
+    "ios": {
+      "force_update_message": "Please update Ace Kicker from the App Store to continue playing.",
+      "force_update_title": "Update Required",
+      "latest_version": "1.0",
+      "min_supported_build": 1,
+      "min_supported_version": "1.0",
+      "recommended_build": 46,
+      "soft_update_message": "A newer version of Ace Kicker is available.",
+      "store_url": "https://apps.apple.com/app/id6846965652"
+    }
+  },
+  "quick_seat": {
+    "allowed_seat_counts": [
+      9
+    ],
+    "big_blind": 20,
+    "default_buyin": 2000,
+    "default_max_seats": 9,
+    "default_variant": "NLH",
+    "enabled": true,
+    "lookup_max_ms": 6800,
+    "lookup_min_ms": 4000,
+    "max_buyin": 4000,
+    "min_buyin": 400,
+    "reload_amount": 2000,
+    "small_blind": 10,
+    "subtitle_copy": "Jump straight into a 10/20 table — no invite needed",
+    "variants": [
+      "NLH",
+      "PLO4",
+      "ROE"
+    ]
+  },
+  "schema_version": 1,
+  "stats": {
+    "credit_pass_24h_cost_centi": 200,
+    "credit_pass_30d_cost_centi": 1500,
+    "credit_pass_7d_cost_centi": 500,
+    "enabled": false,
+    "min_hands_for_archetype": 30,
+    "min_hands_for_reliable": 100,
+    "opponent_hud_enabled": true,
+    "pro_annual_sku": "",
+    "pro_monthly_sku": "",
+    "pro_trial_days": 7
+  },
+  "tables": {
+    "club_pool_enabled": false,
+    "limits": {
+      "club_name_max_len": 64,
+      "club_pool_max_bps": 1000,
+      "display_name_max_len": 32,
+      "max_buyin_ceiling": 2000000,
+      "max_seats": 9,
+      "min_buyin_floor": 20,
+      "min_seats": 2,
+      "table_name_max_len": 48,
+      "timebank_max_chips": 10,
+      "timebank_max_ms": 120000,
+      "timebank_replenish_hands": 10
+    },
+    "presets": {
+      "action_clock_secs": [
+        15,
+        20,
+        30,
+        0
+      ],
+      "blinds": [
+        [
+          10,
+          20
+        ],
+        [
+          25,
+          50
+        ],
+        [
+          50,
+          100
+        ]
+      ],
+      "disconnect_grace_secs": [
+        30,
+        60
+      ],
+      "seat_counts": [
+        2,
+        6,
+        9
+      ],
+      "timebank_chips": [
+        1,
+        2,
+        3,
+        5
+      ],
+      "timebank_secs": [
+        0,
+        15,
+        30,
+        60
+      ]
+    }
+  },
+  "tournaments": {
+    "enabled": false,
+    "max_players": 90,
+    "max_tables_per_tournament": 10
+  },
+  "ttl_secs": 60,
+  "urls": {
+    "connectivity_probe_url": "https://cp.cloudflare.com/generate_204",
+    "data_deletion_url": "https://acekicker.app/data-deletion",
+    "privacy_url": "https://acekicker.app/privacy",
+    "share_web_base_url": "https://acekicker.app",
+    "support_email": "support@acekicker.app",
+    "support_url": "mailto:support@acekicker.app",
+    "terms_url": "https://acekicker.app/terms"
+  }
+}

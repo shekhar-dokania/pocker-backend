@@ -1,0 +1,58 @@
+{
+  "action_required_count": 1,
+  "notifications": [
+    {
+      "action_required": false,
+      "body": "PLO4 High Society (25/50) is now running.",
+      "club_id": 7,
+      "created_at_secs": 1766499940,
+      "is_read": false,
+      "kind": "CLUB_TABLE_STARTED",
+      "notification_id": 3,
+      "payload_json": {
+        "variant": "Plo4"
+      },
+      "resolution_label": null,
+      "resolved_at_secs": null,
+      "table_id": 9001,
+      "title": "Table Open",
+      "user_id": 1
+    },
+    {
+      "action_required": true,
+      "body": "Alice requested 2,000 Play Chips at PLO4 High Society.",
+      "club_id": 7,
+      "created_at_secs": 1766499400,
+      "is_read": true,
+      "kind": "TABLE_BUYIN_REQUEST",
+      "notification_id": 2,
+      "payload_json": {
+        "amount": 2000,
+        "requester_user_id": 101
+      },
+      "resolution_label": "Approved",
+      "resolved_at_secs": 1766499880,
+      "table_id": 9001,
+      "title": "Buy-In Approval",
+      "user_id": 1
+    },
+    {
+      "action_required": true,
+      "body": "Charlie requested to join Friday Night Club.",
+      "club_id": 7,
+      "created_at_secs": 1766499700,
+      "is_read": false,
+      "kind": "CLUB_JOIN_REQUEST",
+      "notification_id": 1,
+      "payload_json": {
+        "applicant_user_id": 203
+      },
+      "resolution_label": null,
+      "resolved_at_secs": null,
+      "table_id": null,
+      "title": "Join Request",
+      "user_id": 1
+    }
+  ],
+  "unread_count": 2
+}

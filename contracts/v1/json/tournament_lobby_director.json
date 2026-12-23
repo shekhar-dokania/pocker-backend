@@ -1,0 +1,561 @@
+{
+  "allow_guest_link": true,
+  "avg_stack": 0,
+  "blind_levels": [
+    {
+      "ante": 0,
+      "big_blind": 100,
+      "big_blind_ante": false,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 1,
+      "small_blind": 50
+    },
+    {
+      "ante": 0,
+      "big_blind": 150,
+      "big_blind_ante": false,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 2,
+      "small_blind": 75
+    },
+    {
+      "ante": 200,
+      "big_blind": 200,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 3,
+      "small_blind": 100
+    },
+    {
+      "ante": 300,
+      "big_blind": 300,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 4,
+      "small_blind": 150
+    },
+    {
+      "ante": 400,
+      "big_blind": 400,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 5,
+      "small_blind": 200
+    },
+    {
+      "ante": 500,
+      "big_blind": 500,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 6,
+      "small_blind": 250
+    },
+    {
+      "ante": 0,
+      "big_blind": 0,
+      "big_blind_ante": false,
+      "duration_secs": 300,
+      "is_break": true,
+      "level": 6,
+      "small_blind": 0
+    },
+    {
+      "ante": 600,
+      "big_blind": 600,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 7,
+      "small_blind": 300
+    },
+    {
+      "ante": 800,
+      "big_blind": 800,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 8,
+      "small_blind": 400
+    },
+    {
+      "ante": 1000,
+      "big_blind": 1000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 9,
+      "small_blind": 500
+    },
+    {
+      "ante": 1200,
+      "big_blind": 1200,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 10,
+      "small_blind": 600
+    },
+    {
+      "ante": 1500,
+      "big_blind": 1500,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 11,
+      "small_blind": 750
+    },
+    {
+      "ante": 2000,
+      "big_blind": 2000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 12,
+      "small_blind": 1000
+    },
+    {
+      "ante": 0,
+      "big_blind": 0,
+      "big_blind_ante": false,
+      "duration_secs": 300,
+      "is_break": true,
+      "level": 12,
+      "small_blind": 0
+    },
+    {
+      "ante": 2500,
+      "big_blind": 2500,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 13,
+      "small_blind": 1250
+    },
+    {
+      "ante": 3000,
+      "big_blind": 3000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 14,
+      "small_blind": 1500
+    },
+    {
+      "ante": 4000,
+      "big_blind": 4000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 15,
+      "small_blind": 2000
+    },
+    {
+      "ante": 5000,
+      "big_blind": 5000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 16,
+      "small_blind": 2500
+    },
+    {
+      "ante": 6000,
+      "big_blind": 6000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 17,
+      "small_blind": 3000
+    },
+    {
+      "ante": 8000,
+      "big_blind": 8000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 18,
+      "small_blind": 4000
+    },
+    {
+      "ante": 0,
+      "big_blind": 0,
+      "big_blind_ante": false,
+      "duration_secs": 300,
+      "is_break": true,
+      "level": 18,
+      "small_blind": 0
+    },
+    {
+      "ante": 10000,
+      "big_blind": 10000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 19,
+      "small_blind": 5000
+    },
+    {
+      "ante": 12000,
+      "big_blind": 12000,
+      "big_blind_ante": true,
+      "duration_secs": 600,
+      "is_break": false,
+      "level": 20,
+      "small_blind": 6000
+    }
+  ],
+  "bounty_pool_chips": 200,
+  "club_id": 7,
+  "club_pool_chips": 50,
+  "config": {
+    "action_clock_ms": 20000,
+    "addon_chips": 0,
+    "addon_cost_chips": 0,
+    "allow_guest_link": true,
+    "blind_levels": [
+      {
+        "ante": 0,
+        "big_blind": 100,
+        "big_blind_ante": false,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 1,
+        "small_blind": 50
+      },
+      {
+        "ante": 0,
+        "big_blind": 150,
+        "big_blind_ante": false,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 2,
+        "small_blind": 75
+      },
+      {
+        "ante": 200,
+        "big_blind": 200,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 3,
+        "small_blind": 100
+      },
+      {
+        "ante": 300,
+        "big_blind": 300,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 4,
+        "small_blind": 150
+      },
+      {
+        "ante": 400,
+        "big_blind": 400,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 5,
+        "small_blind": 200
+      },
+      {
+        "ante": 500,
+        "big_blind": 500,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 6,
+        "small_blind": 250
+      },
+      {
+        "ante": 0,
+        "big_blind": 0,
+        "big_blind_ante": false,
+        "duration_secs": 300,
+        "is_break": true,
+        "level": 6,
+        "small_blind": 0
+      },
+      {
+        "ante": 600,
+        "big_blind": 600,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 7,
+        "small_blind": 300
+      },
+      {
+        "ante": 800,
+        "big_blind": 800,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 8,
+        "small_blind": 400
+      },
+      {
+        "ante": 1000,
+        "big_blind": 1000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 9,
+        "small_blind": 500
+      },
+      {
+        "ante": 1200,
+        "big_blind": 1200,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 10,
+        "small_blind": 600
+      },
+      {
+        "ante": 1500,
+        "big_blind": 1500,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 11,
+        "small_blind": 750
+      },
+      {
+        "ante": 2000,
+        "big_blind": 2000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 12,
+        "small_blind": 1000
+      },
+      {
+        "ante": 0,
+        "big_blind": 0,
+        "big_blind_ante": false,
+        "duration_secs": 300,
+        "is_break": true,
+        "level": 12,
+        "small_blind": 0
+      },
+      {
+        "ante": 2500,
+        "big_blind": 2500,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 13,
+        "small_blind": 1250
+      },
+      {
+        "ante": 3000,
+        "big_blind": 3000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 14,
+        "small_blind": 1500
+      },
+      {
+        "ante": 4000,
+        "big_blind": 4000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 15,
+        "small_blind": 2000
+      },
+      {
+        "ante": 5000,
+        "big_blind": 5000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 16,
+        "small_blind": 2500
+      },
+      {
+        "ante": 6000,
+        "big_blind": 6000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 17,
+        "small_blind": 3000
+      },
+      {
+        "ante": 8000,
+        "big_blind": 8000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 18,
+        "small_blind": 4000
+      },
+      {
+        "ante": 0,
+        "big_blind": 0,
+        "big_blind_ante": false,
+        "duration_secs": 300,
+        "is_break": true,
+        "level": 18,
+        "small_blind": 0
+      },
+      {
+        "ante": 10000,
+        "big_blind": 10000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 19,
+        "small_blind": 5000
+      },
+      {
+        "ante": 12000,
+        "big_blind": 12000,
+        "big_blind_ante": true,
+        "duration_secs": 600,
+        "is_break": false,
+        "level": 20,
+        "small_blind": 6000
+      }
+    ],
+    "blind_speed": "Regular",
+    "bounty_chips": 200,
+    "bounty_mode": "Progressive",
+    "buyin_chips": 1000,
+    "club_pool_entry_bps": 500,
+    "entry_mode": "Reentry",
+    "late_reg_levels": 4,
+    "max_players": 18,
+    "max_reentries": 2,
+    "min_players": 2,
+    "payout_scheme": "Top3",
+    "rebuy_chips": 0,
+    "rebuy_levels": 0,
+    "require_approval": true,
+    "scheduled_start_ms": null,
+    "start_mode": "Sng",
+    "starting_stack": 10000,
+    "table_size": 9,
+    "timebank_initial_ms": 15000,
+    "timebank_max_chips": 3,
+    "variant": "Nlh"
+  },
+  "created_at_ms": 1766500000000,
+  "creator_user_id": 1,
+  "current_blinds": {
+    "ante": 0,
+    "big_blind": 100,
+    "big_blind_ante": false,
+    "is_break": false,
+    "level": 1,
+    "small_blind": 50
+  },
+  "current_level_idx": 0,
+  "ended_at_ms": null,
+  "events": [
+    {
+      "actor_user_id": 102,
+      "created_at_ms": 1766500002000,
+      "id": 3,
+      "kind": "ENTRY_PENDING",
+      "message": "Bob requested registration.",
+      "payload": {
+        "user_id": 102
+      }
+    },
+    {
+      "actor_user_id": 101,
+      "created_at_ms": 1766500001000,
+      "id": 2,
+      "kind": "PLAYER_REGISTERED",
+      "message": "Alice registered.",
+      "payload": {
+        "user_id": 101
+      }
+    },
+    {
+      "actor_user_id": 1,
+      "created_at_ms": 1766500000000,
+      "id": 1,
+      "kind": "CREATED",
+      "message": "Tournament \"Friday Night PKO Championship\" created.",
+      "payload": {}
+    }
+  ],
+  "id": 1,
+  "invite_code": "ACEKICK1",
+  "is_director": true,
+  "late_reg_closed": false,
+  "level_remaining_ms": 600000,
+  "my_entry": null,
+  "name": "Friday Night PKO Championship",
+  "next_blinds": {
+    "ante": 0,
+    "big_blind": 150,
+    "big_blind_ante": false,
+    "level": 2,
+    "small_blind": 75
+  },
+  "payouts": [
+    750
+  ],
+  "players_remaining": 1,
+  "prize_pool_chips": 750,
+  "standings": [
+    {
+      "addon_taken": false,
+      "bounties_won_chips": 0,
+      "can_reenter": false,
+      "current_bounty_chips": 200,
+      "display_name": "Alice",
+      "eliminated_at_ms": null,
+      "eliminated_by": [],
+      "entry_count": 1,
+      "finish_rank": null,
+      "knockouts": 0,
+      "payout_chips": 0,
+      "rebuy_count": 0,
+      "seat_idx": null,
+      "stack_chips": 10000,
+      "status": "registered",
+      "table_id": null,
+      "user_id": 101
+    },
+    {
+      "addon_taken": false,
+      "bounties_won_chips": 0,
+      "can_reenter": false,
+      "current_bounty_chips": 0,
+      "display_name": "Bob",
+      "eliminated_at_ms": null,
+      "eliminated_by": [],
+      "entry_count": 0,
+      "finish_rank": null,
+      "knockouts": 0,
+      "payout_chips": 0,
+      "rebuy_count": 0,
+      "seat_idx": null,
+      "stack_chips": 0,
+      "status": "pending",
+      "table_id": null,
+      "user_id": 102
+    }
+  ],
+  "started_at_ms": null,
+  "status": "registering",
+  "tables": [],
+  "total_addons": 0,
+  "total_buyin_collected": 1000,
+  "total_entries": 1,
+  "total_rebuys": 0,
+  "updated_at_ms": 1766500000000
+}

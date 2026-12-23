@@ -1,0 +1,118 @@
+[
+  {
+    "payload": {
+      "active_tables": 2,
+      "ante": 200,
+      "avg_stack": 12857,
+      "big_blind": 200,
+      "big_blind_ante": true,
+      "current_level": 3,
+      "current_level_idx": 2,
+      "hand_for_hand": false,
+      "is_break": false,
+      "late_reg_closed": false,
+      "level_remaining_ms": 420000,
+      "next_ante": 300,
+      "next_big_blind": 300,
+      "next_big_blind_ante": true,
+      "next_small_blind": 150,
+      "paid_places": 3,
+      "pending_entries": 2,
+      "players_remaining": 14,
+      "prize_pool_chips": 13500,
+      "small_blind": 100,
+      "status": "running",
+      "total_entries": 18
+    },
+    "server_seq": 1,
+    "server_time_ms": 1766500000000,
+    "tournament_id": 42,
+    "type": "TournamentHudUpdate"
+  },
+  {
+    "payload": {
+      "from_seat": 5,
+      "from_table_id": 9102,
+      "is_final_table": false,
+      "reason": "balance",
+      "stack_chips": 9450,
+      "to_seat": 7,
+      "to_table_id": 9101,
+      "to_table_number": 1,
+      "user_id": 104
+    },
+    "server_seq": 2,
+    "server_time_ms": 1766500001000,
+    "tournament_id": 42,
+    "type": "TournamentTableMoved"
+  },
+  {
+    "payload": {
+      "duration_secs": 300,
+      "manual": false,
+      "message": "5-minute break.",
+      "remaining_ms": 300000
+    },
+    "server_seq": 3,
+    "server_time_ms": 1766500002000,
+    "tournament_id": 42,
+    "type": "TournamentBreakStarted"
+  },
+  {
+    "payload": {
+      "ante": 300,
+      "big_blind": 300,
+      "big_blind_ante": true,
+      "current_level": 4,
+      "small_blind": 150
+    },
+    "server_seq": 4,
+    "server_time_ms": 1766500003000,
+    "tournament_id": 42,
+    "type": "TournamentBreakEnded"
+  },
+  {
+    "payload": {
+      "actor_user_id": 1,
+      "message": "Final table starts in 2 minutes."
+    },
+    "server_seq": 5,
+    "server_time_ms": 1766500004000,
+    "tournament_id": 42,
+    "type": "TournamentAnnouncement"
+  },
+  {
+    "payload": {
+      "bounty_head_added_chips": 100,
+      "bounty_locked_chips": 100,
+      "can_reenter": false,
+      "display_name": "Dave",
+      "eliminated_by": [
+        101
+      ],
+      "finish_rank": 4,
+      "players_remaining": 3,
+      "seat": 3,
+      "table_id": 9101,
+      "user_id": 109
+    },
+    "server_seq": 6,
+    "server_time_ms": 1766500005000,
+    "tournament_id": 42,
+    "type": "TournamentEliminated"
+  },
+  {
+    "payload": {
+      "prize_pool_chips": 13500,
+      "total_entries": 18,
+      "winner_bounties_won_chips": 1100,
+      "winner_display_name": "Alice",
+      "winner_payout_chips": 6750,
+      "winner_user_id": 101
+    },
+    "server_seq": 7,
+    "server_time_ms": 1766500006000,
+    "tournament_id": 42,
+    "type": "TournamentFinished"
+  }
+]

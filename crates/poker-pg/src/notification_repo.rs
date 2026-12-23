@@ -1,7 +1,55 @@
 //! PostgreSQL persistence for user notifications, notification preferences, and push device tokens.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
+
+/// Duration (24 hours) after which ephemeral FYI notifications stop counting toward the unread badge.
+pub const EPHEMERAL_FYI_BADGE_TTL_SECS: i64 = 86_400;
+
+/// Event kinds classified as ephemeral FYI notifications for badge expiry.
+pub const EPHEMERAL_FYI_KINDS: &[&str] = &[
+    "CLUB_TABLE_STARTED",
+    "TABLE_RESUMED",
+    "TABLE_RECOVERED",
+    "TOURNAMENT_STARTING_SOON",
+    "TOURNAMENT_TABLE_MOVED",
+    "TOURNAMENT_ANNOUNCEMENT",
+];
+
+/// Return `true` when `kind` represents an actionable request or alert requiring follow-up.
+#[must_use]
+pub fn is_action_required_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "CLUB_JOIN_REQUEST"
+            | "TOURNAMENT_ENTRY_REQUEST"
+            | "TABLE_BUYIN_REQUEST"
+            | "LOW_HOSTING_CREDITS"
+    )
+}
+
+/// Return `true` when `kind` is an ephemeral informational alert that expires from the unread badge after 24h.
+#[must_use]
+pub fn is_ephemeral_fyi_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "CLUB_TABLE_STARTED"
+            | "TABLE_RESUMED"
+            | "TABLE_RECOVERED"
+            | "TOURNAMENT_STARTING_SOON"
+            | "TOURNAMENT_TABLE_MOVED"
+            | "TOURNAMENT_ANNOUNCEMENT"
+    )
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
 
 /// Stored user notification entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +72,12 @@ pub struct NotificationRecord {
     pub payload_json: serde_json::Value,
     /// Whether the recipient has read this notification.
     pub is_read: bool,
+    /// Whether this notification represents an action item for the recipient.
+    pub action_required: bool,
+    /// Unix timestamp in seconds when the notification auto-resolved, if applicable.
+    pub resolved_at_secs: Option<i64>,
+    /// Short resolution status label (e.g. `"Approved"`, `"Rejected"`, `"Started"`, `"Ended"`).
+    pub resolution_label: Option<String>,
     /// Unix timestamp in seconds when created.
     pub created_at_secs: i64,
 }
@@ -109,11 +163,12 @@ impl PgNotificationRepo {
         &self,
         n: &NewNotification,
     ) -> Result<NotificationRecord, String> {
+        let action_required = is_action_required_kind(&n.kind);
         let row = sqlx::query(
             "INSERT INTO user_notifications
-                (user_id, kind, club_id, table_id, title, body, payload_json, is_read, created_at_secs)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8)
-             RETURNING notification_id, is_read",
+                (user_id, kind, club_id, table_id, title, body, payload_json, is_read, action_required, created_at_secs)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8, $9)
+             RETURNING notification_id, is_read, action_required, resolved_at_secs, resolution_label",
         )
         .bind(n.user_id as i64)
         .bind(&n.kind)
@@ -122,6 +177,7 @@ impl PgNotificationRepo {
         .bind(&n.title)
         .bind(&n.body)
         .bind(&n.payload_json)
+        .bind(action_required)
         .bind(n.created_at_secs)
         .fetch_one(&self.pool)
         .await
@@ -133,6 +189,15 @@ impl PgNotificationRepo {
         let is_read: bool = row
             .try_get("is_read")
             .map_err(|e| format!("is_read col: {e}"))?;
+        let stored_action_required: bool = row
+            .try_get("action_required")
+            .map_err(|e| format!("action_required col: {e}"))?;
+        let resolved_at_secs: Option<i64> = row
+            .try_get("resolved_at_secs")
+            .map_err(|e| format!("resolved_at_secs col: {e}"))?;
+        let resolution_label: Option<String> = row
+            .try_get("resolution_label")
+            .map_err(|e| format!("resolution_label col: {e}"))?;
 
         Ok(NotificationRecord {
             notification_id,
@@ -144,19 +209,59 @@ impl PgNotificationRepo {
             body: n.body.clone(),
             payload_json: n.payload_json.clone(),
             is_read,
+            action_required: stored_action_required,
+            resolved_at_secs,
+            resolution_label,
             created_at_secs: n.created_at_secs,
         })
     }
 
-    /// Fetch the most recent notifications for `user_id` along with the unread count.
-    pub async fn list_notifications(
+    /// Return `(unread_count, action_required_count)` for `user_id`.
+    ///
+    /// Ephemeral FYI rows older than [`EPHEMERAL_FYI_BADGE_TTL_SECS`] are excluded from
+    /// `unread_count` while remaining visible in inbox listings.
+    pub async fn badge_counts(&self, user_id: u64) -> Result<(u64, u64), String> {
+        let ephemeral_cutoff = current_unix_secs().saturating_sub(EPHEMERAL_FYI_BADGE_TTL_SECS);
+        let row = sqlx::query(
+            "SELECT
+                COUNT(*) FILTER (
+                    WHERE resolved_at_secs IS NULL
+                      AND (NOT (kind = ANY($2)) OR created_at_secs >= $3)
+                ) AS unread_count,
+                COUNT(*) FILTER (
+                    WHERE resolved_at_secs IS NULL
+                      AND action_required = TRUE
+                ) AS action_required_count
+             FROM user_notifications
+             WHERE user_id = $1 AND is_read = FALSE",
+        )
+        .bind(user_id as i64)
+        .bind(EPHEMERAL_FYI_KINDS)
+        .bind(ephemeral_cutoff)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("pg count notification badges: {e}"))?;
+
+        let unread: i64 = row
+            .try_get("unread_count")
+            .map_err(|e| format!("unread_count col: {e}"))?;
+        let action_required: i64 = row
+            .try_get("action_required_count")
+            .map_err(|e| format!("action_required_count col: {e}"))?;
+        Ok((unread.max(0) as u64, action_required.max(0) as u64))
+    }
+
+    /// Fetch the most recent notifications for `user_id` along with `(unread_count, action_required_count)`.
+    pub async fn list_notifications_with_counts(
         &self,
         user_id: u64,
         limit: i64,
-    ) -> Result<(Vec<NotificationRecord>, u64), String> {
+    ) -> Result<(Vec<NotificationRecord>, u64, u64), String> {
         let clamped_limit = limit.clamp(1, 100);
         let rows = sqlx::query(
-            "SELECT notification_id, user_id, kind, club_id, table_id, title, body, payload_json, is_read, created_at_secs
+            "SELECT notification_id, user_id, kind, club_id, table_id, title, body,
+                    payload_json, is_read, action_required, resolved_at_secs, resolution_label,
+                    created_at_secs
              FROM user_notifications
              WHERE user_id = $1
              ORDER BY created_at_secs DESC, notification_id DESC
@@ -168,13 +273,7 @@ impl PgNotificationRepo {
         .await
         .map_err(|e| format!("pg list notifications: {e}"))?;
 
-        let unread: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM user_notifications WHERE user_id = $1 AND is_read = FALSE",
-        )
-        .bind(user_id as i64)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| format!("pg count unread notifications: {e}"))?;
+        let (unread_count, action_required_count) = self.badge_counts(user_id).await?;
 
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
@@ -201,6 +300,15 @@ impl PgNotificationRepo {
             let is_read: bool = row
                 .try_get("is_read")
                 .map_err(|e| format!("is_read col: {e}"))?;
+            let action_required: bool = row
+                .try_get("action_required")
+                .map_err(|e| format!("action_required col: {e}"))?;
+            let resolved_at_secs: Option<i64> = row
+                .try_get("resolved_at_secs")
+                .map_err(|e| format!("resolved_at_secs col: {e}"))?;
+            let resolution_label: Option<String> = row
+                .try_get("resolution_label")
+                .map_err(|e| format!("resolution_label col: {e}"))?;
             let created_at_secs: i64 = row
                 .try_get("created_at_secs")
                 .map_err(|e| format!("created_at_secs col: {e}"))?;
@@ -214,10 +322,23 @@ impl PgNotificationRepo {
                 body,
                 payload_json,
                 is_read,
+                action_required,
+                resolved_at_secs,
+                resolution_label,
                 created_at_secs,
             });
         }
-        Ok((items, unread.max(0) as u64))
+        Ok((items, unread_count, action_required_count))
+    }
+
+    /// Fetch the most recent notifications for `user_id` along with the unread count.
+    pub async fn list_notifications(
+        &self,
+        user_id: u64,
+        limit: i64,
+    ) -> Result<(Vec<NotificationRecord>, u64), String> {
+        let (items, unread_count, _) = self.list_notifications_with_counts(user_id, limit).await?;
+        Ok((items, unread_count))
     }
 
     /// Mark notifications read (`all = true` or explicit IDs) and return remaining unread count.
@@ -248,14 +369,197 @@ impl PgNotificationRepo {
             .map_err(|e| format!("pg mark ids read: {e}"))?;
         }
 
-        let unread: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM user_notifications WHERE user_id = $1 AND is_read = FALSE",
+        self.badge_counts(user_id).await.map(|(u, _)| u)
+    }
+
+    /// Mark all unread non-action-required notifications read for `user_id`.
+    pub async fn mark_fyi_read(&self, user_id: u64) -> Result<u64, String> {
+        sqlx::query(
+            "UPDATE user_notifications
+             SET is_read = TRUE
+             WHERE user_id = $1 AND is_read = FALSE AND action_required = FALSE",
         )
         .bind(user_id as i64)
-        .fetch_one(&self.pool)
+        .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg unread count: {e}"))?;
-        Ok(unread.max(0) as u64)
+        .map_err(|e| format!("pg mark fyi read: {e}"))?;
+        self.badge_counts(user_id).await.map(|(u, _)| u)
+    }
+
+    /// Mark unread non-action-required notifications matching the supplied context read for `user_id`.
+    pub async fn mark_context_read(
+        &self,
+        user_id: u64,
+        club_id: Option<u64>,
+        table_id: Option<u64>,
+        tournament_id: Option<i64>,
+    ) -> Result<u64, String> {
+        if club_id.is_some() || table_id.is_some() || tournament_id.is_some() {
+            sqlx::query(
+                "UPDATE user_notifications
+                 SET is_read = TRUE
+                 WHERE user_id = $1
+                   AND is_read = FALSE
+                   AND action_required = FALSE
+                   AND ($2::bigint IS NULL OR club_id = $2)
+                   AND ($3::bigint IS NULL OR table_id = $3)
+                   AND ($4::text IS NULL OR payload_json->>'tournament_id' = $4)",
+            )
+            .bind(user_id as i64)
+            .bind(club_id.map(|id| id as i64))
+            .bind(table_id.map(|id| id as i64))
+            .bind(tournament_id.map(|id| id.to_string()))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("pg mark context read: {e}"))?;
+        }
+        self.badge_counts(user_id).await.map(|(u, _)| u)
+    }
+
+    /// Resolve matching unread club notifications across all recipients.
+    pub async fn resolve_by_club_kind(
+        &self,
+        club_id: u64,
+        kinds: &[&str],
+        applicant_user_id: Option<u64>,
+        resolution_label: &str,
+        now_secs: i64,
+    ) -> Result<u64, String> {
+        if kinds.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query(
+            "UPDATE user_notifications
+             SET is_read = TRUE,
+                 resolved_at_secs = $4,
+                 resolution_label = $3
+             WHERE club_id = $1
+               AND kind = ANY($2)
+               AND is_read = FALSE
+               AND resolved_at_secs IS NULL
+               AND (
+                   $5::text IS NULL
+                   OR payload_json->>'applicant_user_id' = $5
+                   OR payload_json->>'requester_user_id' = $5
+                   OR payload_json->>'user_id' = $5
+               )",
+        )
+        .bind(club_id as i64)
+        .bind(kinds)
+        .bind(resolution_label)
+        .bind(now_secs)
+        .bind(applicant_user_id.map(|id| id.to_string()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg resolve notifications by club: {e}"))?;
+        Ok(res.rows_affected())
+    }
+
+    /// Resolve matching unread tournament notifications (optionally filtered by recipient or applicant).
+    pub async fn resolve_by_tournament(
+        &self,
+        tournament_id: i64,
+        kinds: &[&str],
+        user_id_filter: Option<u64>,
+        applicant_user_id: Option<u64>,
+        resolution_label: &str,
+        now_secs: i64,
+    ) -> Result<u64, String> {
+        if kinds.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query(
+            "UPDATE user_notifications
+             SET is_read = TRUE,
+                 resolved_at_secs = $4,
+                 resolution_label = $3
+             WHERE payload_json->>'tournament_id' = $1
+               AND kind = ANY($2)
+               AND is_read = FALSE
+               AND resolved_at_secs IS NULL
+               AND ($5::bigint IS NULL OR user_id = $5)
+               AND (
+                   $6::text IS NULL
+                   OR payload_json->>'applicant_user_id' = $6
+                   OR payload_json->>'requester_user_id' = $6
+                   OR payload_json->>'user_id' = $6
+               )",
+        )
+        .bind(tournament_id.to_string())
+        .bind(kinds)
+        .bind(resolution_label)
+        .bind(now_secs)
+        .bind(user_id_filter.map(|id| id as i64))
+        .bind(applicant_user_id.map(|id| id.to_string()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg resolve notifications by tournament: {e}"))?;
+        Ok(res.rows_affected())
+    }
+
+    /// Resolve matching unread table notifications (optionally filtered to one recipient).
+    pub async fn resolve_by_table(
+        &self,
+        table_id: u64,
+        kinds: &[&str],
+        user_id_filter: Option<u64>,
+        resolution_label: &str,
+        now_secs: i64,
+    ) -> Result<u64, String> {
+        if kinds.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query(
+            "UPDATE user_notifications
+             SET is_read = TRUE,
+                 resolved_at_secs = $4,
+                 resolution_label = $3
+             WHERE table_id = $1
+               AND kind = ANY($2)
+               AND is_read = FALSE
+               AND resolved_at_secs IS NULL
+               AND ($5::bigint IS NULL OR user_id = $5)",
+        )
+        .bind(table_id as i64)
+        .bind(kinds)
+        .bind(resolution_label)
+        .bind(now_secs)
+        .bind(user_id_filter.map(|id| id as i64))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg resolve notifications by table: {e}"))?;
+        Ok(res.rows_affected())
+    }
+
+    /// Resolve matching unread notifications of the given kinds for a single user.
+    pub async fn resolve_for_user_kind(
+        &self,
+        user_id: u64,
+        kinds: &[&str],
+        resolution_label: &str,
+        now_secs: i64,
+    ) -> Result<u64, String> {
+        if kinds.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query(
+            "UPDATE user_notifications
+             SET is_read = TRUE,
+                 resolved_at_secs = $4,
+                 resolution_label = $3
+             WHERE user_id = $1
+               AND kind = ANY($2)
+               AND is_read = FALSE
+               AND resolved_at_secs IS NULL",
+        )
+        .bind(user_id as i64)
+        .bind(kinds)
+        .bind(resolution_label)
+        .bind(now_secs)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg resolve notifications for user: {e}"))?;
+        Ok(res.rows_affected())
     }
 
     /// Retrieve notification preferences for `user_id` (defaults all enabled).

@@ -227,6 +227,26 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "club_tournaments",
                     include_str!("../../../migrations/0027_club_tournaments.sql"),
                 ),
+                (
+                    28,
+                    "tournament_invite_codes",
+                    include_str!("../../../migrations/0028_tournament_invite_codes.sql"),
+                ),
+                (
+                    29,
+                    "player_stats",
+                    include_str!("../../../migrations/0029_player_stats.sql"),
+                ),
+                (
+                    30,
+                    "smart_notifications",
+                    include_str!("../../../migrations/0030_smart_notifications.sql"),
+                ),
+                (
+                    31,
+                    "perf_indexes_and_fixes",
+                    include_str!("../../../migrations/0031_perf_indexes_and_fixes.sql"),
+                ),
             ];
             Ok(files
                 .iter()

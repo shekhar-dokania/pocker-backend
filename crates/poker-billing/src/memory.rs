@@ -1802,6 +1802,47 @@ impl BillingPort for InMemoryBillingService {
             })
         })
     }
+
+    fn debit_credits(
+        &self,
+        owner_id: UserId,
+        amount: CentiCredits,
+        reason: String,
+        idempotency_key: String,
+        now_secs: u64,
+    ) -> BoxFuture<'_, Result<(CentiCredits, bool), BillingError>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().map_err(|_| BillingError::InternalError {
+                reason: "billing state lock poisoned".to_owned(),
+            })?;
+            if guard.ledger_idempotency_keys.contains(&idempotency_key) {
+                let bal = guard.wallets.get(&owner_id).map_or(0, |w| w.balance);
+                return Ok((bal, true));
+            }
+            let current_bal = guard.wallets.get(&owner_id).map_or(0, |w| w.balance);
+            if current_bal < amount {
+                return Err(BillingError::InsufficientCredits {
+                    available: current_bal,
+                    required: amount,
+                });
+            }
+            let new_balance = current_bal - amount;
+            let wallet = guard.wallets.entry(owner_id.clone()).or_default();
+            wallet.balance = new_balance;
+            let delta = -(i64::try_from(amount).unwrap_or(i64::MAX));
+            record_ledger_entry_locked(
+                &mut guard,
+                owner_id,
+                delta,
+                new_balance,
+                idempotency_key,
+                reason,
+                None,
+                now_secs,
+            );
+            Ok((new_balance, false))
+        })
+    }
 }
 
 /// Test-friendly mock wrapper around [`InMemoryBillingService`] supporting fault injection.
@@ -2023,5 +2064,20 @@ impl BillingPort for MockBillingPort {
             return Box::pin(async move { Err(err) });
         }
         self.inner.revoke_receipt(req)
+    }
+
+    fn debit_credits(
+        &self,
+        owner_id: UserId,
+        amount: CentiCredits,
+        reason: String,
+        idempotency_key: String,
+        now_secs: u64,
+    ) -> BoxFuture<'_, Result<(CentiCredits, bool), BillingError>> {
+        if let Some(err) = self.take_injected_error() {
+            return Box::pin(async move { Err(err) });
+        }
+        self.inner
+            .debit_credits(owner_id, amount, reason, idempotency_key, now_secs)
     }
 }

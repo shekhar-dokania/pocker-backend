@@ -270,6 +270,15 @@ impl RegionDirectory {
             .cloned()
     }
 
+    /// Remove any active lease for `table_id` (e.g. after table termination).
+    pub fn remove_lease(&self, table_id: TableId) -> Option<TableLease> {
+        self.state
+            .write()
+            .expect("directory rwlock poisoned")
+            .leases
+            .remove(&table_id)
+    }
+
     /// Register a room code -> `table_id` mapping in the regional directory.
     pub fn register_room_code(&self, code: &str, table_id: TableId) {
         let normalized = code.trim().trim_start_matches("/t/").to_ascii_uppercase();
@@ -291,6 +300,18 @@ impl RegionDirectory {
             .room_codes
             .get(&normalized)
             .copied()
+    }
+
+    /// Remove a room code mapping if it still points to `table_id`.
+    pub fn unregister_room_code(&self, code: &str, table_id: TableId) {
+        let normalized = code.trim().trim_start_matches("/t/").to_ascii_uppercase();
+        if normalized.is_empty() {
+            return;
+        }
+        let mut guard = self.state.write().expect("directory rwlock poisoned");
+        if guard.room_codes.get(&normalized).copied() == Some(table_id) {
+            guard.room_codes.remove(&normalized);
+        }
     }
 
     /// Return all registered engine nodes.

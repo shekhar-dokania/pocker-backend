@@ -18,6 +18,7 @@ pub mod ledger_repo;
 pub mod notification_repo;
 pub mod pool;
 pub mod remote_config_repo;
+pub mod stats_repo;
 pub mod table_repo;
 pub mod tournament_repo;
 pub mod wal_repo;
@@ -34,11 +35,17 @@ pub use ledger_repo::{
     LeaderboardWindow, PgLedgerRepo,
 };
 pub use notification_repo::{
-    DeviceTokenRecord, NewNotification, NotificationPreferences, NotificationRecord,
-    PgNotificationRepo,
+    is_action_required_kind, is_ephemeral_fyi_kind, DeviceTokenRecord, NewNotification,
+    NotificationPreferences, NotificationRecord, PgNotificationRepo, EPHEMERAL_FYI_BADGE_TTL_SECS,
+    EPHEMERAL_FYI_KINDS,
 };
 pub use pool::{connect_and_migrate, run_migrations, PgPoolConfig};
 pub use remote_config_repo::PgRemoteConfigRepo;
+pub use stats_repo::{
+    PgStatsRepo, PlayerBucketRow, PlayerNoteRecord, RedeemCreditPassOutcome,
+    StatsEntitlementRecord, StatsRepoError, TournamentCareerSummary,
+    MAX_SHOWDOWN_SAMPLES_PER_USER_CLUB,
+};
 pub use table_repo::{
     ClubTableStatsRow, PersistedTableRecord, PgTableRepo, TableLedgerSessionRecord,
 };

@@ -45,6 +45,49 @@ impl Default for RemoteTournamentsConfig {
     }
 }
 
+/// Remote feature gate and pricing configuration for Player & Opponent Stats ("Table Intel & Smart HUD").
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RemoteStatsConfig {
+    /// Master enable flag for Player & Opponent Stats (`false` by default).
+    pub enabled: bool,
+    /// Global switch for opponent HUD & opponent scouting (`true` by default; club guardrails may disable).
+    pub opponent_hud_enabled: bool,
+    /// Minimum hands required before classifying an archetype or emitting tips/leaks (`30` by default).
+    pub min_hands_for_archetype: u64,
+    /// Minimum hands required for `reliable` sample confidence (`100` by default).
+    pub min_hands_for_reliable: u64,
+    /// One-time free Pro trial length in days (`7` by default).
+    pub pro_trial_days: u64,
+    /// Hosting Credit cost in centi-credits for a 24-hour Pro pass (`200` by default).
+    pub credit_pass_24h_cost_centi: u64,
+    /// Hosting Credit cost in centi-credits for a 7-day Pro pass (`500` by default).
+    pub credit_pass_7d_cost_centi: u64,
+    /// Hosting Credit cost in centi-credits for a 30-day Pro pass (`1500` by default).
+    pub credit_pass_30d_cost_centi: u64,
+    /// Reserved store SKU for monthly Pro subscription.
+    pub pro_monthly_sku: String,
+    /// Reserved store SKU for annual Pro subscription.
+    pub pro_annual_sku: String,
+}
+
+impl Default for RemoteStatsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            opponent_hud_enabled: true,
+            min_hands_for_archetype: 30,
+            min_hands_for_reliable: 100,
+            pro_trial_days: 7,
+            credit_pass_24h_cost_centi: 200,
+            credit_pass_7d_cost_centi: 500,
+            credit_pass_30d_cost_centi: 1_500,
+            pro_monthly_sku: String::new(),
+            pro_annual_sku: String::new(),
+        }
+    }
+}
+
 /// Materialized remote configuration response snapshot.
 #[derive(Debug, Clone)]
 pub struct CachedRemoteConfig {
@@ -105,6 +148,18 @@ impl RemoteConfigService {
         };
         serde_json::from_value::<RemoteTournamentsConfig>(t_val.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the effective [`RemoteStatsConfig`] from the cached remote configuration.
+    pub async fn stats_config(&self, config: &ServerConfig) -> RemoteStatsConfig {
+        let cached = self.get_cached(config).await;
+        let Ok(doc) = serde_json::from_slice::<Value>(&cached.json_bytes) else {
+            return RemoteStatsConfig::default();
+        };
+        let Some(s_val) = doc.get("stats") else {
+            return RemoteStatsConfig::default();
+        };
+        serde_json::from_value::<RemoteStatsConfig>(s_val.clone()).unwrap_or_default()
     }
 
     /// Persists a new JSON merge-patch object and immediately refreshes the cache.
@@ -429,6 +484,18 @@ pub fn build_base_remote_config_json(
             "enabled": false,
             "max_players": 90,
             "max_tables_per_tournament": 10
+        },
+        "stats": {
+            "enabled": false,
+            "opponent_hud_enabled": true,
+            "min_hands_for_archetype": 30,
+            "min_hands_for_reliable": 100,
+            "pro_trial_days": 7,
+            "credit_pass_24h_cost_centi": 200,
+            "credit_pass_7d_cost_centi": 500,
+            "credit_pass_30d_cost_centi": 1500,
+            "pro_monthly_sku": "",
+            "pro_annual_sku": ""
         },
         "limits": {
             "hand_history_page_size": 50,

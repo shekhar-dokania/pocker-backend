@@ -19,6 +19,10 @@ pub struct PersistedTournament {
     /// Canonical lowercase snake_case status (`registering`, `running`, `on_break`,
     /// `hand_for_hand`, `paused`, `finished`, `cancelled`).
     pub status: String,
+    /// Unique 8-character uppercase shareable invite code for `/tourney/{code}` links.
+    pub invite_code: String,
+    /// Whether non-club members may view and register via the invite link.
+    pub allow_guest_link: bool,
     /// Full tournament configuration.
     pub config: TournamentConfig,
     /// Ordered blind and break schedule.
@@ -157,16 +161,18 @@ impl PgTournamentRepo {
 
         let row = sqlx::query(
             "INSERT INTO club_tournaments
-             (club_id, creator_user_id, name, status, config_json, blind_levels_json, payout_json,
+             (club_id, creator_user_id, name, status, invite_code, allow_guest_link, config_json, blind_levels_json, payout_json,
               current_level_idx, level_remaining_ms, late_reg_closed, prize_pool_chips, club_pool_chips,
               total_entries, total_rebuys, total_addons, created_at_ms, started_at_ms, ended_at_ms, updated_at_ms)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
              RETURNING id",
         )
         .bind(rec.club_id as i64)
         .bind(rec.creator_user_id as i64)
         .bind(&rec.name)
         .bind(&rec.status)
+        .bind(&rec.invite_code)
+        .bind(rec.allow_guest_link)
         .bind(config_json)
         .bind(blind_levels_json)
         .bind(payout_json)
@@ -200,13 +206,15 @@ impl PgTournamentRepo {
 
         sqlx::query(
             "INSERT INTO club_tournaments
-             (id, club_id, creator_user_id, name, status, config_json, blind_levels_json, payout_json,
+             (id, club_id, creator_user_id, name, status, invite_code, allow_guest_link, config_json, blind_levels_json, payout_json,
               current_level_idx, level_remaining_ms, late_reg_closed, prize_pool_chips, club_pool_chips,
               total_entries, total_rebuys, total_addons, created_at_ms, started_at_ms, ended_at_ms, updated_at_ms)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
              ON CONFLICT (id) DO UPDATE SET
               name = EXCLUDED.name,
               status = EXCLUDED.status,
+              invite_code = EXCLUDED.invite_code,
+              allow_guest_link = EXCLUDED.allow_guest_link,
               config_json = EXCLUDED.config_json,
               blind_levels_json = EXCLUDED.blind_levels_json,
               payout_json = EXCLUDED.payout_json,
@@ -227,6 +235,8 @@ impl PgTournamentRepo {
         .bind(rec.creator_user_id as i64)
         .bind(&rec.name)
         .bind(&rec.status)
+        .bind(&rec.invite_code)
+        .bind(rec.allow_guest_link)
         .bind(config_json)
         .bind(blind_levels_json)
         .bind(payout_json)
@@ -255,7 +265,7 @@ impl PgTournamentRepo {
         tournament_id: i64,
     ) -> Result<Option<PersistedTournament>, String> {
         let row = sqlx::query(
-            "SELECT id, club_id, creator_user_id, name, status, config_json, blind_levels_json, payout_json,
+            "SELECT id, club_id, creator_user_id, name, status, invite_code, allow_guest_link, config_json, blind_levels_json, payout_json,
                     current_level_idx, level_remaining_ms, late_reg_closed, prize_pool_chips, club_pool_chips,
                     total_entries, total_rebuys, total_addons, created_at_ms, started_at_ms, ended_at_ms, updated_at_ms
              FROM club_tournaments WHERE id = $1",
@@ -268,6 +278,29 @@ impl PgTournamentRepo {
         row.map(decode_tournament_row).transpose()
     }
 
+    /// Load a single tournament by its shareable invite code (case-insensitive).
+    pub async fn get_tournament_by_invite_code(
+        &self,
+        code: &str,
+    ) -> Result<Option<PersistedTournament>, String> {
+        let normalized = code.trim().to_ascii_uppercase();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT id, club_id, creator_user_id, name, status, invite_code, allow_guest_link, config_json, blind_levels_json, payout_json,
+                    current_level_idx, level_remaining_ms, late_reg_closed, prize_pool_chips, club_pool_chips,
+                    total_entries, total_rebuys, total_addons, created_at_ms, started_at_ms, ended_at_ms, updated_at_ms
+             FROM club_tournaments WHERE invite_code = $1",
+        )
+        .bind(&normalized)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("pg get_tournament_by_invite_code: {e}"))?;
+
+        row.map(decode_tournament_row).transpose()
+    }
+
     /// List tournaments for a club ordered by newest first.
     pub async fn list_club_tournaments(
         &self,
@@ -275,7 +308,7 @@ impl PgTournamentRepo {
         limit: i64,
     ) -> Result<Vec<PersistedTournament>, String> {
         let rows = sqlx::query(
-            "SELECT id, club_id, creator_user_id, name, status, config_json, blind_levels_json, payout_json,
+            "SELECT id, club_id, creator_user_id, name, status, invite_code, allow_guest_link, config_json, blind_levels_json, payout_json,
                     current_level_idx, level_remaining_ms, late_reg_closed, prize_pool_chips, club_pool_chips,
                     total_entries, total_rebuys, total_addons, created_at_ms, started_at_ms, ended_at_ms, updated_at_ms
              FROM club_tournaments
@@ -292,10 +325,85 @@ impl PgTournamentRepo {
         rows.into_iter().map(decode_tournament_row).collect()
     }
 
+    /// List tournaments a user has an entry in (across all clubs, including guest entries).
+    pub async fn list_user_tournaments(
+        &self,
+        user_id: u64,
+        limit: i64,
+    ) -> Result<Vec<(PersistedTournament, PersistedTournamentEntry)>, String> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.club_id, t.creator_user_id, t.name, t.status, t.invite_code, t.allow_guest_link,
+                    t.config_json, t.blind_levels_json, t.payout_json, t.current_level_idx, t.level_remaining_ms,
+                    t.late_reg_closed, t.prize_pool_chips, t.club_pool_chips, t.total_entries, t.total_rebuys,
+                    t.total_addons, t.created_at_ms, t.started_at_ms, t.ended_at_ms, t.updated_at_ms,
+                    e.id AS e_id, e.tournament_id AS e_tournament_id, e.user_id AS e_user_id,
+                    e.display_name AS e_display_name, e.status AS e_status, e.entry_count AS e_entry_count,
+                    e.rebuy_count AS e_rebuy_count, e.addon_taken AS e_addon_taken, e.table_id AS e_table_id,
+                    e.seat_idx AS e_seat_idx, e.stack_chips AS e_stack_chips,
+                    e.current_bounty_chips AS e_current_bounty_chips, e.bounties_won_chips AS e_bounties_won_chips,
+                    e.knockouts AS e_knockouts, e.finish_rank AS e_finish_rank, e.payout_chips AS e_payout_chips,
+                    e.eliminated_by_json AS e_eliminated_by_json, e.eliminated_at_ms AS e_eliminated_at_ms,
+                    e.created_at_ms AS e_created_at_ms, e.updated_at_ms AS e_updated_at_ms
+             FROM tournament_entries e
+             JOIN club_tournaments t ON t.id = e.tournament_id
+             WHERE e.user_id = $1 AND e.status <> 'removed'
+             ORDER BY
+               CASE WHEN t.status IN ('running', 'on_break', 'hand_for_hand', 'paused') THEN 0
+                    WHEN t.status = 'registering' THEN 1
+                    ELSE 2 END ASC,
+               t.updated_at_ms DESC, t.id DESC
+             LIMIT $2",
+        )
+        .bind(user_id as i64)
+        .bind(limit.clamp(1, 50))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list_user_tournaments: {e}"))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let t = decode_tournament_row_ref(&r)?;
+            let elim_val: Value = r.get("e_eliminated_by_json");
+            let eliminated_by: Vec<u64> = serde_json::from_value(elim_val).unwrap_or_default();
+            let entry = PersistedTournamentEntry {
+                id: r.get::<i64, _>("e_id"),
+                tournament_id: r.get::<i64, _>("e_tournament_id"),
+                user_id: r.get::<i64, _>("e_user_id").max(0) as u64,
+                display_name: r.get::<String, _>("e_display_name"),
+                status: r.get::<String, _>("e_status"),
+                entry_count: r.get::<i32, _>("e_entry_count").max(0) as u32,
+                rebuy_count: r.get::<i32, _>("e_rebuy_count").max(0) as u32,
+                addon_taken: r.get::<bool, _>("e_addon_taken"),
+                table_id: r
+                    .get::<Option<i64>, _>("e_table_id")
+                    .map(|v| v.max(0) as u64),
+                seat_idx: r
+                    .get::<Option<i32>, _>("e_seat_idx")
+                    .map(|v| v.max(0) as u8),
+                stack_chips: r.get::<i64, _>("e_stack_chips").max(0) as u64,
+                current_bounty_chips: r.get::<i64, _>("e_current_bounty_chips").max(0) as u64,
+                bounties_won_chips: r.get::<i64, _>("e_bounties_won_chips").max(0) as u64,
+                knockouts: r.get::<i32, _>("e_knockouts").max(0) as u32,
+                finish_rank: r
+                    .get::<Option<i32>, _>("e_finish_rank")
+                    .map(|v| v.max(0) as u32),
+                payout_chips: r.get::<i64, _>("e_payout_chips").max(0) as u64,
+                eliminated_by,
+                eliminated_at_ms: r
+                    .get::<Option<i64>, _>("e_eliminated_at_ms")
+                    .map(|v| v.max(0) as u64),
+                created_at_ms: r.get::<i64, _>("e_created_at_ms").max(0) as u64,
+                updated_at_ms: r.get::<i64, _>("e_updated_at_ms").max(0) as u64,
+            };
+            out.push((t, entry));
+        }
+        Ok(out)
+    }
+
     /// List all non-terminal tournaments for crash recovery on server startup.
     pub async fn list_active_tournaments(&self) -> Result<Vec<PersistedTournament>, String> {
         let rows = sqlx::query(
-            "SELECT id, club_id, creator_user_id, name, status, config_json, blind_levels_json, payout_json,
+            "SELECT id, club_id, creator_user_id, name, status, invite_code, allow_guest_link, config_json, blind_levels_json, payout_json,
                     current_level_idx, level_remaining_ms, late_reg_closed, prize_pool_chips, club_pool_chips,
                     total_entries, total_rebuys, total_addons, created_at_ms, started_at_ms, ended_at_ms, updated_at_ms
              FROM club_tournaments
@@ -396,6 +504,30 @@ impl PgTournamentRepo {
         rows.into_iter().map(decode_entry_row).collect()
     }
 
+    /// Batch-fetch all entries for the given tournament IDs (`WHERE tournament_id = ANY($1)`).
+    pub async fn list_entries_for_tournaments(
+        &self,
+        tournament_ids: &[i64],
+    ) -> Result<Vec<PersistedTournamentEntry>, String> {
+        if tournament_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, tournament_id, user_id, display_name, status, entry_count, rebuy_count, addon_taken,
+                    table_id, seat_idx, stack_chips, current_bounty_chips, bounties_won_chips, knockouts,
+                    finish_rank, payout_chips, eliminated_by_json, eliminated_at_ms, created_at_ms, updated_at_ms
+             FROM tournament_entries
+             WHERE tournament_id = ANY($1)
+             ORDER BY tournament_id ASC, id ASC",
+        )
+        .bind(tournament_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list_entries_for_tournaments: {e}"))?;
+
+        rows.into_iter().map(decode_entry_row).collect()
+    }
+
     /// Atomically upsert a tournament child table record.
     pub async fn upsert_table(&self, tbl: &PersistedTournamentTable) -> Result<(), String> {
         sqlx::query(
@@ -452,6 +584,51 @@ impl PgTournamentRepo {
                     .map(|v| v.max(0) as u64),
             })
             .collect())
+    }
+
+    /// Batch-fetch all child tables for the given tournament IDs (`WHERE tournament_id = ANY($1)`).
+    pub async fn list_tables_for_tournaments(
+        &self,
+        tournament_ids: &[i64],
+    ) -> Result<Vec<PersistedTournamentTable>, String> {
+        if tournament_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT tournament_id, table_id, table_number, is_final_table, status, created_at_ms, broken_at_ms
+             FROM tournament_tables
+             WHERE tournament_id = ANY($1)
+             ORDER BY tournament_id ASC, table_number ASC",
+        )
+        .bind(tournament_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list_tables_for_tournaments: {e}"))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| PersistedTournamentTable {
+                tournament_id: r.get::<i64, _>("tournament_id"),
+                table_id: r.get::<i64, _>("table_id").max(0) as u64,
+                table_number: r.get::<i32, _>("table_number").max(0) as u32,
+                is_final_table: r.get::<bool, _>("is_final_table"),
+                status: r.get::<String, _>("status"),
+                created_at_ms: r.get::<i64, _>("created_at_ms").max(0) as u64,
+                broken_at_ms: r
+                    .get::<Option<i64>, _>("broken_at_ms")
+                    .map(|v| v.max(0) as u64),
+            })
+            .collect())
+    }
+
+    /// Look up the parent tournament ID for a child table ID, if any.
+    pub async fn get_tournament_id_for_table(&self, table_id: u64) -> Result<Option<i64>, String> {
+        let row = sqlx::query("SELECT tournament_id FROM tournament_tables WHERE table_id = $1")
+            .bind(table_id as i64)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("pg get_tournament_id_for_table: {e}"))?;
+        Ok(row.map(|r| r.get::<i64, _>("tournament_id")))
     }
 
     /// Append a tournament activity log event and return its ID.
@@ -532,13 +709,15 @@ impl PgTournamentRepo {
 
         sqlx::query(
             "INSERT INTO club_tournaments
-             (id, club_id, creator_user_id, name, status, config_json, blind_levels_json, payout_json,
+             (id, club_id, creator_user_id, name, status, invite_code, allow_guest_link, config_json, blind_levels_json, payout_json,
               current_level_idx, level_remaining_ms, late_reg_closed, prize_pool_chips, club_pool_chips,
               total_entries, total_rebuys, total_addons, created_at_ms, started_at_ms, ended_at_ms, updated_at_ms)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
              ON CONFLICT (id) DO UPDATE SET
               name = EXCLUDED.name,
               status = EXCLUDED.status,
+              invite_code = EXCLUDED.invite_code,
+              allow_guest_link = EXCLUDED.allow_guest_link,
               config_json = EXCLUDED.config_json,
               blind_levels_json = EXCLUDED.blind_levels_json,
               payout_json = EXCLUDED.payout_json,
@@ -559,6 +738,8 @@ impl PgTournamentRepo {
         .bind(rec.creator_user_id as i64)
         .bind(&rec.name)
         .bind(&rec.status)
+        .bind(&rec.invite_code)
+        .bind(rec.allow_guest_link)
         .bind(config_json)
         .bind(blind_levels_json)
         .bind(payout_json)
@@ -660,6 +841,10 @@ impl PgTournamentRepo {
 }
 
 fn decode_tournament_row(r: PgRow) -> Result<PersistedTournament, String> {
+    decode_tournament_row_ref(&r)
+}
+
+fn decode_tournament_row_ref(r: &PgRow) -> Result<PersistedTournament, String> {
     let config_val: Value = r.get("config_json");
     let config: TournamentConfig =
         serde_json::from_value(config_val).map_err(|e| format!("decode config_json: {e}"))?;
@@ -676,6 +861,8 @@ fn decode_tournament_row(r: PgRow) -> Result<PersistedTournament, String> {
         creator_user_id: r.get::<i64, _>("creator_user_id").max(0) as u64,
         name: r.get::<String, _>("name"),
         status: r.get::<String, _>("status"),
+        invite_code: r.get::<String, _>("invite_code"),
+        allow_guest_link: r.get::<bool, _>("allow_guest_link"),
         config,
         blind_levels,
         payouts,

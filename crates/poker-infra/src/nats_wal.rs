@@ -152,6 +152,13 @@ impl NatsWalStore {
     fn snapshot_key(table_id: TableId) -> String {
         format!("table-{}", table_id.0)
     }
+
+    /// Evict cached JetStream stream sequence tracking for a terminated table.
+    pub fn evict_table(&self, table_id: TableId) {
+        if let Ok(mut g) = self.last_stream_seq.lock() {
+            g.remove(&table_id);
+        }
+    }
 }
 
 impl WalStore for NatsWalStore {

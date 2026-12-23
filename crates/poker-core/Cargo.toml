@@ -8,5 +8,8 @@ description = "Pure deterministic poker table finite state machine (NLH/PLO4, st
 [dependencies]
 poker-eval = { path = "../poker-eval" }
 
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true

@@ -1,0 +1,91 @@
+{
+  "files": [
+    {
+      "bytes": 1481,
+      "path": "json/notifications_inbox.json",
+      "sha256": "4ac5c316d3cdaf85cbbe2fe700c898a63842fd576ef284e572067294a20a0263"
+    },
+    {
+      "bytes": 6991,
+      "path": "json/remote_config_default.json",
+      "sha256": "d4ee3c21a760811d3889aff0ae40bf9eb391560a5e352b3279d14a6b0043797b"
+    },
+    {
+      "bytes": 975,
+      "path": "json/stats_me_free.json",
+      "sha256": "a86a701932ca3186a455041df5c29bc4c4d3b44b6d44fc6064e24e51943dbddd"
+    },
+    {
+      "bytes": 6444,
+      "path": "json/stats_me_pro.json",
+      "sha256": "53a688bdf4213dc79a0b3dfcbb78aac4af05eed03ae398732b8c14ad3720258c"
+    },
+    {
+      "bytes": 12187,
+      "path": "json/tournament_lobby_director.json",
+      "sha256": "ae7d57280e75ef1eeb7c3ced670ae36b0dcc958c470a1c2bce42fc7b6b8578fa"
+    },
+    {
+      "bytes": 11412,
+      "path": "json/tournament_lobby_member.json",
+      "sha256": "8e36c854c6122604859ec4b6f19f7b8cfb4db73b074ea7f32625fbc58bc7c76d"
+    },
+    {
+      "bytes": 2723,
+      "path": "json/tournament_ws_events.json",
+      "sha256": "d59266e19937f246cd9480d2dc3abf22335a868fb29a6ae5076ca3772b822ac0"
+    },
+    {
+      "bytes": 8,
+      "path": "proto/client_chat_command.bin",
+      "sha256": "c1920d82c49a22064fcdd8de72df7c6d29d66357a072515e189762d3968ab5dc"
+    },
+    {
+      "bytes": 39,
+      "path": "proto/client_join_or_resume.bin",
+      "sha256": "819cbc1410b5c141ae07e23a4229885083588aeb0eeba16ed579ae2f14bb9bd9"
+    },
+    {
+      "bytes": 14,
+      "path": "proto/client_player_action.bin",
+      "sha256": "1c6fda888079fe083688a8a9e408ef22c4342b10028678923a4ea47338fa94cc"
+    },
+    {
+      "bytes": 20,
+      "path": "proto/server_action_ack.bin",
+      "sha256": "d732c5807ae5210af6565d9ba30658eea03f68a98db941176ec883150333df6e"
+    },
+    {
+      "bytes": 35,
+      "path": "proto/server_delta_action_applied.bin",
+      "sha256": "44627127ba54e87787bc33b557806ba02feacbd251d5e1a99807959afb1d7988"
+    },
+    {
+      "bytes": 103,
+      "path": "proto/server_delta_deal_event.bin",
+      "sha256": "8f96bfb176b7f8a80ad52273f6d6a26e237df98e2fa3d1cc303dbb8a6a197cd5"
+    },
+    {
+      "bytes": 124,
+      "path": "proto/server_delta_double_board_award.bin",
+      "sha256": "466bbbabce90a23af828c284228226a88885e8b28b3f01dc7b0a1feb95ed1a46"
+    },
+    {
+      "bytes": 37,
+      "path": "proto/server_delta_rit_offer.bin",
+      "sha256": "e196f3f1ca5d4c2464ce64e825aed12db80c2238ae4ccd76ff7da11b2cb925ce"
+    },
+    {
+      "bytes": 124,
+      "path": "proto/server_seed_ceremony.bin",
+      "sha256": "0723d3bafe9b9fdb6437e4f90cd2f92be06d9ab67d1ec0778f540f0c1cadd4c4"
+    },
+    {
+      "bytes": 325,
+      "path": "proto/server_table_snapshot_plo4_rit.bin",
+      "sha256": "a4e0c90e544dccac0eb3c04d026e8b90e9aa2d34378e3f0461f59474a61a60cf"
+    }
+  ],
+  "generated_at_secs": 1766500000,
+  "schema_version": 1
+}

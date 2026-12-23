@@ -305,6 +305,10 @@ message TableSnapshot {
   uint32 timebank_chip_ms = 36;
   PreActionKind viewer_pre_action = 37;
   uint64 viewer_pre_action_amount = 38;
+  string fairness_hash = 39;
+  uint64 viewer_rathole_min_buyin = 40;
+  uint64 viewer_rathole_expires_at_ms = 41;
+  uint64 table_created_at_ms = 42;
   repeated RitSeatChoice rit_choices = 43;
   RitDecisionKind rit_decision = 44;
 }
@@ -371,6 +375,7 @@ message DealEvent {
   bool is_bomb_pot = 9;
   bool is_double_board = 10;
   uint64 pot_total = 11;
+  string fairness_hash = 12;
 }
 
 // Per-seat Run-It-Twice vote status.

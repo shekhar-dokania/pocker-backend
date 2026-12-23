@@ -56,6 +56,8 @@ pub struct ClubGuardrails {
     pub default_club_pool_cap_chips: u64,
     /// Default Club Pool no-flop-no-drop setting.
     pub default_club_pool_no_flop_no_drop: bool,
+    /// Whether opponent HUD & opponent scouting stats are permitted in this club.
+    pub allow_opponent_hud: bool,
 }
 
 impl Default for ClubGuardrails {
@@ -84,6 +86,7 @@ impl Default for ClubGuardrails {
             default_club_pool_bps: 0,
             default_club_pool_cap_chips: 0,
             default_club_pool_no_flop_no_drop: true,
+            allow_opponent_hud: true,
         }
     }
 }

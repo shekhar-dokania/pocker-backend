@@ -46,6 +46,11 @@ pub trait ClubPort: Send + Sync {
         actor: UserId,
         action: FloorPermission,
     ) -> BoxFuture<'a, Result<(), ClubError>>;
+
+    /// Returns whether opponent HUD & scouting stats are enabled by `club_id`'s guardrails.
+    fn is_opponent_hud_allowed<'a>(&'a self, _club_id: ClubId) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
 }
 
 /// Public snapshot of Club metadata returned after creation or lookup by an active member.
@@ -1227,6 +1232,18 @@ impl<A: AuthPort> ClubPort for InMemoryClubService<A> {
                 .ok_or(ClubError::ClubNotFound(club_id))?;
             club.check_permission(actor, action)?;
             Ok(())
+        })
+    }
+
+    fn is_opponent_hud_allowed<'a>(&'a self, club_id: ClubId) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Ok(guard) = self.lock_state() else {
+                return true;
+            };
+            guard
+                .clubs
+                .get(&club_id)
+                .map_or(true, |c| c.guardrails.allow_opponent_hud)
         })
     }
 }

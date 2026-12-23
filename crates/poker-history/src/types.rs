@@ -271,6 +271,8 @@ pub enum HistoryError {
     },
     /// Invalid or malformed share slug format.
     InvalidShareSlug,
+    /// Unexpected storage or serialization failure.
+    Storage(String),
 }
 
 impl fmt::Display for HistoryError {
@@ -284,6 +286,7 @@ impl fmt::Display for HistoryError {
                 write!(f, "bookmark limit of {limit} hands reached")
             }
             Self::InvalidShareSlug => write!(f, "invalid share link slug"),
+            Self::Storage(msg) => write!(f, "hand history storage error: {msg}"),
         }
     }
 }

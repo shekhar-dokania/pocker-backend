@@ -282,6 +282,8 @@ pub struct TerminatedTableRecord {
     pub club_pool_collected: u64,
 }
 
+const MAX_TERMINATED_TABLES_IN_MEMORY: usize = 100;
+
 #[derive(Default)]
 struct ServerRegistry {
     tables: HashMap<TableId, TableActorHandle>,
@@ -342,9 +344,11 @@ pub struct ServerHandle {
     services: ServerServices,
     redis_leases: Option<Arc<RedisLeaseCoordinator>>,
     pg_tables: Option<Arc<poker_pg::PgTableRepo>>,
+    notification_hub: Option<Arc<crate::notifications::NotificationHub>>,
     registry: Arc<RwLock<ServerRegistry>>,
     next_table_id: Arc<AtomicU64>,
     next_conn_id: Arc<AtomicU64>,
+    tournament_participants: Arc<RwLock<HashMap<u64, std::collections::HashSet<u64>>>>,
     running: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -372,9 +376,11 @@ impl PokerServer {
             services: services.clone(),
             redis_leases: None,
             pg_tables: None,
+            notification_hub: None,
             registry: Arc::clone(&registry),
             next_table_id,
             next_conn_id: Arc::clone(&next_conn_id),
+            tournament_participants: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::clone(&running),
             shutdown_tx,
         };
@@ -415,8 +421,8 @@ impl PokerServer {
     /// before opening the listening socket).
     pub fn prepare_production(
         config: crate::config::ServerConfig,
-        services: ServerServices,
-        extras: crate::http_api::ProductionExtras,
+        mut services: ServerServices,
+        mut extras: crate::http_api::ProductionExtras,
     ) -> Result<(ServerHandle, ProductionServerRunner), ServerError> {
         config
             .validate()
@@ -440,6 +446,25 @@ impl PokerServer {
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
 
         let registry = Arc::new(RwLock::new(ServerRegistry::default()));
+        let stats_service = extras
+            .stats_service
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::stats::StatsService::new(extras.pg_stats.clone())));
+        if extras.pg_stats.is_none() {
+            let inner_sink = Arc::clone(&services.history_sink);
+            services.history_sink = Arc::new(StatsTapHistorySink {
+                inner: inner_sink,
+                stats: Arc::clone(&stats_service),
+                registry: Arc::clone(&registry),
+            });
+        }
+        extras.stats_service = Some(stats_service);
+        let notification_hub = extras
+            .notification_hub
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::notifications::NotificationHub::in_memory()));
+        extras.notification_hub = Some(Arc::clone(&notification_hub));
+
         let running = Arc::new(AtomicBool::new(true));
         // Seed table IDs from epoch ms so restarts never collide with prior WAL subjects.
         let next_table_id = Arc::new(AtomicU64::new(now_ms().max(1)));
@@ -452,9 +477,11 @@ impl PokerServer {
             services,
             redis_leases: extras.redis_leases.clone(),
             pg_tables: extras.pg_tables.clone(),
+            notification_hub: Some(notification_hub),
             registry,
             next_table_id,
             next_conn_id,
+            tournament_participants: Arc::new(RwLock::new(HashMap::new())),
             running,
             shutdown_tx,
         };
@@ -485,6 +512,37 @@ impl ServerHandle {
     /// Socket address this server is listening on.
     pub const fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Record or clear whether `user_id` is an authorized participant of `tournament_id`.
+    /// Used to allow registered guest (non-club-member) players to join child tables via WS.
+    pub fn set_tournament_participant(&self, tournament_id: u64, user_id: u64, active: bool) {
+        if let Ok(mut guard) = self.tournament_participants.write() {
+            if active {
+                guard.entry(tournament_id).or_default().insert(user_id);
+            } else if let Some(set) = guard.get_mut(&tournament_id) {
+                set.remove(&user_id);
+                if set.is_empty() {
+                    guard.remove(&tournament_id);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `user_id` is registered/participating in `tournament_id`.
+    pub fn is_tournament_participant(&self, tournament_id: u64, user_id: u64) -> bool {
+        self.tournament_participants
+            .read()
+            .ok()
+            .and_then(|g| g.get(&tournament_id).map(|s| s.contains(&user_id)))
+            .unwrap_or(false)
+    }
+
+    /// Clear cached participant entries for a finished or cancelled tournament.
+    pub fn clear_tournament_participants(&self, tournament_id: u64) {
+        if let Ok(mut guard) = self.tournament_participants.write() {
+            guard.remove(&tournament_id);
+        }
     }
 
     /// Base HTTP URL (`http://...` or `https://...` when TLS is active).
@@ -1087,6 +1145,7 @@ impl ServerHandle {
     fn build_quick_seat_expiry_hook(&self) -> Arc<dyn Fn(TableId) + Send + Sync> {
         let cleanup_registry = Arc::clone(&self.registry);
         let cleanup_pg = self.pg_tables.clone();
+        let cleanup_hub = self.notification_hub.clone();
         Arc::new(move |tid| {
             let remaining_qs = {
                 let mut guard = cleanup_registry.write().expect("registry rwlock poisoned");
@@ -1102,6 +1161,11 @@ impl ServerHandle {
                 let ts = now_ms();
                 spawn_task(async move {
                     let _ = pg.mark_table_terminated(tid, ts).await;
+                });
+            }
+            if let Some(hub) = cleanup_hub.clone() {
+                spawn_task(async move {
+                    resolve_ended_table_alerts(&hub, tid).await;
                 });
             }
             crate::telemetry::record_quick_seat_tables_active(remaining_qs);
@@ -1140,6 +1204,9 @@ impl ServerHandle {
         }
         if let Some(pg) = &self.pg_tables {
             let _ = pg.mark_table_terminated(table_id, now_ms()).await;
+        }
+        if let Some(hub) = &self.notification_hub {
+            resolve_ended_table_alerts(hub, table_id).await;
         }
         crate::telemetry::record_quick_seat_tables_active(self.quick_seat_table_count());
         Ok(true)
@@ -1377,23 +1444,30 @@ impl ServerHandle {
             .ok_or_else(|| ServerError::NotFound(format!("table {}", table_id.0)))?;
 
         let registry = Arc::clone(&self.registry);
+        let directory = Arc::clone(&self.services.directory);
         let billing = Arc::clone(&self.services.billing);
         let pg_tables = self.pg_tables.clone();
+        let notification_hub = self.notification_hub.clone();
         let on_finalized: TableFinalizedHook = Arc::new(
             move |tid, newly_flushed, all_sessions, terminated_at_ms, club_pool_collected| {
                 let registry = Arc::clone(&registry);
+                let directory = Arc::clone(&directory);
                 let billing = Arc::clone(&billing);
                 let pg_tables = pg_tables.clone();
+                let notification_hub = notification_hub.clone();
                 let meta = meta.clone();
                 let config = config.clone();
                 Box::pin(async move {
-                    let remaining = {
+                    let (remaining, removed_room_code) = {
                         let mut guard = registry.write().expect("registry rwlock poisoned");
-                        if let Some(m) = guard.table_meta.remove(&tid) {
+                        let removed_code = guard.table_meta.remove(&tid).and_then(|m| {
                             if let Some(code) = m.room_code {
                                 guard.room_codes.remove(&code);
+                                Some(code)
+                            } else {
+                                None
                             }
-                        }
+                        });
                         guard.tables.remove(&tid);
                         guard.terminated_tables.insert(
                             tid,
@@ -1405,8 +1479,24 @@ impl ServerHandle {
                                 club_pool_collected,
                             },
                         );
-                        guard.tables.len()
+                        while guard.terminated_tables.len() > MAX_TERMINATED_TABLES_IN_MEMORY {
+                            let oldest_id = guard
+                                .terminated_tables
+                                .iter()
+                                .min_by_key(|(id, rec)| (rec.terminated_at_ms, id.0))
+                                .map(|(id, _)| *id);
+                            if let Some(evict_id) = oldest_id {
+                                guard.terminated_tables.remove(&evict_id);
+                            } else {
+                                break;
+                            }
+                        }
+                        (guard.tables.len(), removed_code)
                     };
+                    directory.remove_lease(tid);
+                    if let Some(code) = removed_room_code {
+                        directory.unregister_room_code(&code, tid);
+                    }
                     crate::telemetry::record_tables_active(remaining);
                     let _ = billing
                         .close_table_billing(poker_billing::TableId::from(tid.0.to_string()))
@@ -1427,24 +1517,31 @@ impl ServerHandle {
                                 })
                                 .await
                             {
-                                eprintln!(
-                                    "[poker-server] failed to persist terminated table session table={} user={}: {}",
-                                    tid.0, entry.user_id.0, err
+                                tracing::error!(
+                                    table_id = tid.0,
+                                    user_id = entry.user_id.0,
+                                    error = %err,
+                                    "failed to persist terminated table session"
                                 );
                             }
                         }
                         if let Err(err) = pg.update_club_pool_collected(tid, club_pool_collected).await {
-                            eprintln!(
-                                "[poker-server] failed to persist club_pool_collected for table {}: {}",
-                                tid.0, err
+                            tracing::error!(
+                                table_id = tid.0,
+                                error = %err,
+                                "failed to persist club_pool_collected"
                             );
                         }
                         if let Err(err) = pg.mark_table_terminated(tid, terminated_at_ms).await {
-                            eprintln!(
-                                "[poker-server] failed to mark table {} terminated in PG: {}",
-                                tid.0, err
+                            tracing::error!(
+                                table_id = tid.0,
+                                error = %err,
+                                "failed to mark table terminated in PG"
                             );
                         }
+                    }
+                    if let Some(hub) = notification_hub {
+                        resolve_ended_table_alerts(&hub, tid).await;
                     }
                 })
             },
@@ -1490,6 +1587,9 @@ impl ServerHandle {
                 .await;
             if let Some(pg) = &self.pg_tables {
                 let _ = pg.mark_table_terminated(table_id, now_ms()).await;
+            }
+            if let Some(hub) = &self.notification_hub {
+                resolve_ended_table_alerts(hub, table_id).await;
             }
         }
         existed
@@ -1538,6 +1638,9 @@ impl ServerHandle {
                     .await;
                 if let Some(pg) = &self.pg_tables {
                     let _ = pg.mark_table_terminated(*tid, terminated_at_ms).await;
+                }
+                if let Some(hub) = &self.notification_hub {
+                    resolve_ended_table_alerts(hub, *tid).await;
                 }
             }
         }
@@ -1940,9 +2043,11 @@ impl ServerHandle {
                             })
                             .await
                         {
-                            eprintln!(
-                                "[poker-server] failed to persist closed table session table={} user={}: {}",
-                                tid.0, entry.user_id.0, err
+                            tracing::error!(
+                                table_id = tid.0,
+                                user_id = entry.user_id.0,
+                                error = %err,
+                                "failed to persist closed table session"
                             );
                         }
                     })
@@ -1967,9 +2072,10 @@ impl ServerHandle {
                                 )
                                 .await
                             {
-                                eprintln!(
-                                    "[poker-server] failed to persist table runtime state table={}: {}",
-                                    tid.0, err
+                                tracing::error!(
+                                    table_id = tid.0,
+                                    error = %err,
+                                    "failed to persist table runtime state"
                                 );
                             }
                         })
@@ -2110,12 +2216,23 @@ async fn authenticate_and_join(
     let actor = handle.get_actor(table_id)?;
 
     if let Some(club_id) = actor.metadata.club_id {
-        handle
+        match handle
             .services
             .clubs
             .verify_table_join_eligible(poker_auth::ClubId(club_id.0), claims.sub)
             .await
-            .map_err(|e| ServerError::Club(format!("{e:?}")))?;
+        {
+            Ok(_) => {}
+            Err(poker_clubs::ClubError::NotAMember(_))
+                if actor
+                    .metadata
+                    .tournament_id
+                    .is_some_and(|tid| handle.is_tournament_participant(tid, claims.sub.0)) =>
+            {
+                // Registered guest participant of this tournament is permitted on its child tables.
+            }
+            Err(e) => return Err(ServerError::Club(format!("{e:?}"))),
+        }
     }
 
     let _prior_conn = handle
@@ -2323,6 +2440,56 @@ fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
         }
     }
     None
+}
+
+struct StatsTapHistorySink {
+    inner: Arc<dyn HistorySink>,
+    stats: Arc<crate::stats::StatsService>,
+    registry: Arc<RwLock<ServerRegistry>>,
+}
+
+impl HistorySink for StatsTapHistorySink {
+    fn enqueue_hand_record(&self, record: poker_core::CompletedHandRecord) {
+        let format = self
+            .registry
+            .read()
+            .ok()
+            .and_then(|r| {
+                r.table_meta
+                    .get(&record.table_id)
+                    .map(|m| m.tournament_id.is_some())
+            })
+            .map_or("cash", |is_t| if is_t { "tournament" } else { "cash" });
+        self.stats.ingest_hand_in_memory(&record, format);
+        self.inner.enqueue_hand_record(record);
+    }
+}
+
+async fn resolve_ended_table_alerts(
+    hub: &crate::notifications::NotificationHub,
+    table_id: TableId,
+) {
+    if let Err(e) = hub
+        .resolve_by_table(
+            table_id.0,
+            &[
+                "CLUB_TABLE_STARTED",
+                "TABLE_RESUMED",
+                "TABLE_RECOVERED",
+                "TABLE_BUYIN_REQUEST",
+            ],
+            None,
+            "Ended",
+            now_secs() as i64,
+        )
+        .await
+    {
+        tracing::warn!(
+            table_id = table_id.0,
+            error = %e,
+            "failed to resolve ended table notifications"
+        );
+    }
 }
 
 fn generate_room_code(table_id: u64) -> String {

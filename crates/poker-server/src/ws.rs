@@ -989,6 +989,9 @@ pub enum TournamentWsEvent {
         hand_for_hand: bool,
         /// Paid position count.
         paid_places: u32,
+        /// Number of entries currently pending director approval.
+        #[serde(default)]
+        pending_entries: u32,
     },
     /// Player was moved to a new table/seat during balancing or table break.
     TournamentTableMoved {

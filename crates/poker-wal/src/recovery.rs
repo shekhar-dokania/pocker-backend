@@ -46,6 +46,7 @@ fn rehydrate_inner(
     let mut hand_commands: Vec<EngineCommand> = Vec::new();
     let mut wal_seq: u64 = 0;
     let mut last_ts: u64 = 0;
+    let mut has_snapshot = false;
     let mut applied_billing_ticks = BTreeSet::new();
     let mut applied_ledger_grants = BTreeSet::new();
     let mut seed_proofs = std::collections::BTreeMap::new();
@@ -62,7 +63,11 @@ fn rehydrate_inner(
         applied_ledger_grants = snap_data.applied_ledger_grants;
         seed_proofs = snap_data.seed_proofs;
         wal_seq = snap.wal_seq;
-        last_ts = snap.timestamp_ms.max(snap_data.timestamp_ms);
+        // Trust the snapshot payload's authoritative WAL timestamp rather than the outer
+        // store record timestamp (which PG/NATS populate with wall-clock `saved_at_ms`),
+        // so repeated crash recoveries do not lose prior deadline extensions.
+        last_ts = snap_data.timestamp_ms;
+        has_snapshot = true;
         state_opt = Some(materialized);
     }
 
@@ -133,7 +138,11 @@ fn rehydrate_inner(
 
     let mut state = state_opt.ok_or(WalError::MissingBaseState)?;
     let pre_hand = pre_hand_state.ok_or(WalError::MissingBaseState)?;
-    let last_wal_timestamp_ms = last_ts.max(bundle.last_wal_timestamp_ms);
+    let last_wal_timestamp_ms = if has_snapshot {
+        last_ts
+    } else {
+        last_ts.max(bundle.last_wal_timestamp_ms)
+    };
     let downtime_ms = now_ms.saturating_sub(last_wal_timestamp_ms);
     state.shift_deadlines(downtime_ms);
 
@@ -166,6 +175,9 @@ pub struct WalTableSession<S: WalStore> {
     applied_billing_ticks: BTreeSet<u64>,
     applied_ledger_grants: BTreeSet<TransferId>,
     seed_proofs: std::collections::BTreeMap<poker_core::HandId, poker_core::HandSeedProof>,
+    /// Tracks `(shift_ms, recovered_at_ms)` when `self.state` carries a deadline shift not yet
+    /// reflected in un-shifted `pre_hand_state`/`current_hand_commands`.
+    unpersisted_deadline_shift: Option<(u64, u64)>,
 }
 
 impl<S: WalStore> WalTableSession<S> {
@@ -202,6 +214,7 @@ impl<S: WalStore> WalTableSession<S> {
             applied_billing_ticks: BTreeSet::new(),
             applied_ledger_grants: BTreeSet::new(),
             seed_proofs: std::collections::BTreeMap::new(),
+            unpersisted_deadline_shift: None,
         })
     }
 
@@ -234,6 +247,7 @@ impl<S: WalStore> WalTableSession<S> {
             applied_billing_ticks: recovered.applied_billing_ticks,
             applied_ledger_grants: recovered.applied_ledger_grants,
             seed_proofs: recovered.seed_proofs,
+            unpersisted_deadline_shift: (downtime_ms > 0).then_some((downtime_ms, now_ms)),
         };
         Ok((session, downtime_ms))
     }
@@ -361,11 +375,13 @@ impl<S: WalStore> WalTableSession<S> {
             self.pre_hand_state = pre;
             self.current_hand_commands.clear();
             self.current_hand_commands.push(cmd);
+            self.unpersisted_deadline_shift = None;
         } else if candidate.hand.is_some() || candidate.last_hand.is_some() {
             self.current_hand_commands.push(cmd);
         } else {
             self.pre_hand_state = candidate.clone();
             self.current_hand_commands.clear();
+            self.unpersisted_deadline_shift = None;
         }
 
         self.state = candidate;
@@ -431,14 +447,25 @@ impl<S: WalStore> WalTableSession<S> {
     }
 
     /// Persists a compressed (and optionally encrypted) snapshot at the current `wal_seq`.
+    ///
+    /// Adjusts [`WalSnapshotData::timestamp_ms`] backward by any unpersisted post-recovery
+    /// deadline shift (when `timestamp_ms >= recovered_at_ms`) so the snapshot timestamp stays
+    /// aligned with its un-shifted `base_state`/`hand_commands` and subsequent crash recoveries
+    /// preserve prior deadline extensions, while live non-recovered sessions retain `timestamp_ms`.
     pub async fn save_snapshot(
         &mut self,
         timestamp_ms: u64,
         cipher: Option<&dyn WalCipher>,
     ) -> Result<(), WalError> {
+        let snapshot_timestamp_ms = match self.unpersisted_deadline_shift {
+            Some((shift_ms, recovered_at_ms)) if timestamp_ms >= recovered_at_ms => {
+                timestamp_ms.saturating_sub(shift_ms)
+            }
+            _ => timestamp_ms,
+        };
         let data = WalSnapshotData {
             wal_seq: self.wal_seq,
-            timestamp_ms,
+            timestamp_ms: snapshot_timestamp_ms,
             base_state: self.pre_hand_state.clone(),
             hand_commands: self.current_hand_commands.clone(),
             applied_billing_ticks: self.applied_billing_ticks.clone(),

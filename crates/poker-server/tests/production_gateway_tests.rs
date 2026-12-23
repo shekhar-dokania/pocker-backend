@@ -210,6 +210,8 @@ fn production_http_gateway_health_metrics_age_gate_and_rate_limit() {
         pg_remote_config: None,
         pg_tournaments: None,
         tournament_manager: None,
+        pg_stats: None,
+        stats_service: None,
         readiness_probe: Some(Arc::new(move || {
             let v = ready_clone.load(Ordering::SeqCst);
             Box::pin(async move { v })

@@ -686,9 +686,9 @@ fn acceptance_manifest_crate_dependency_guardrail() {
                 continue;
             }
             if trimmed.starts_with('[') {
-                in_deps = trimmed == "[dependencies]"
-                    || trimmed == "[dev-dependencies]"
-                    || trimmed == "[build-dependencies]";
+                // Pure domain crates must keep zero external runtime/build dependencies;
+                // test-only `[dev-dependencies]` (e.g. `proptest`) do not affect shipped binaries.
+                in_deps = trimmed == "[dependencies]" || trimmed == "[build-dependencies]";
                 continue;
             }
             if in_deps {

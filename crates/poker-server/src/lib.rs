@@ -16,6 +16,7 @@ pub mod quick_seat_llm;
 pub mod remote_config;
 pub mod routing;
 pub mod server;
+pub mod stats;
 pub mod telemetry;
 pub mod tls;
 pub mod tournament;
@@ -31,8 +32,9 @@ pub use config::{ConfigError, ServerConfig, TlsMode};
 pub use executor::{block_on, now_ms, now_secs, runtime_handle, spawn_task};
 pub use http_api::{build_router, PgPoolStatsProbe, ProductionExtras, ReadinessProbe};
 pub use notifications::{
-    channel_id_for_kind, should_deliver_notification, InMemoryNotificationStore, NotificationHub,
-    NotificationStore, PgNotificationStore,
+    channel_id_for_kind, is_action_required_kind, is_ephemeral_fyi_kind,
+    should_deliver_notification, InMemoryNotificationStore, NotificationHub, NotificationStore,
+    PgNotificationStore, EPHEMERAL_FYI_BADGE_TTL_SECS, EPHEMERAL_FYI_KINDS,
 };
 pub use routing::{
     EngineNodeInfo, RegionDirectory, RoutingError, TableLease, DEFAULT_LEASE_HEARTBEAT_MS,
@@ -42,6 +44,11 @@ pub use routing::{
 pub use server::{
     LaunchClubTableRequest, LaunchQuickSeatRequest, LaunchStandaloneTableRequest, PokerServer,
     ProductionServerRunner, ServerError, ServerHandle, ServerServices,
+};
+pub use stats::{
+    CreditPassOption, EntitlementView, RedeemPassResponse, SelfStatsResponse, StatsService,
+    StatsServiceError, TableHudPlayerView, TableHudResponse, TrialActivationResponse,
+    UpsertNoteResponse, STATS_COMPLIANCE_NOTICE,
 };
 pub use telemetry::{init_prometheus, init_tracing, render_metrics};
 pub use tls::{load_tls_acceptor, load_tls_acceptor_from_pem_bytes, TlsError};

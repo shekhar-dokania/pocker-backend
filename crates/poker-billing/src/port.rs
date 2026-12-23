@@ -120,4 +120,24 @@ pub trait BillingPort: Send + Sync {
         &self,
         req: RevokeReceiptRequest,
     ) -> BoxFuture<'_, Result<RevokeReceiptOutcome, BillingError>>;
+
+    /// Atomically debits `amount` CentiCredits from `owner_id`'s wallet with an idempotency key
+    /// and ledger reason (used for credit-wallet passes such as Table Intel Pro passes).
+    ///
+    /// Returns the wallet balance after the debit.
+    fn debit_credits(
+        &self,
+        owner_id: UserId,
+        amount: CentiCredits,
+        reason: String,
+        idempotency_key: String,
+        now_secs: u64,
+    ) -> BoxFuture<'_, Result<(CentiCredits, bool), BillingError>> {
+        let _ = (owner_id, amount, reason, idempotency_key, now_secs);
+        Box::pin(async {
+            Err(BillingError::InternalError {
+                reason: "debit_credits not implemented for this BillingPort".to_owned(),
+            })
+        })
+    }
 }

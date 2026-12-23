@@ -37,6 +37,7 @@ fn base_config() -> TournamentConfig {
         timebank_max_chips: 3,
         require_approval: false,
         club_pool_entry_bps: 0,
+        allow_guest_link: true,
     }
 }
 

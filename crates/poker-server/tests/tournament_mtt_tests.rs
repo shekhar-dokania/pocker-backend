@@ -1107,3 +1107,715 @@ fn sng_2_player_all_in_sweat_runout_finishes_and_blocks_manual_seat() {
     );
     std::env::remove_var("POKER_ALLIN_RUNOUT_STEP_MS");
 }
+
+#[test]
+fn guest_tournament_invite_link_access_and_isolation() {
+    let env = TestEnv::start();
+    env.enable_tournaments();
+    let (owner_uid, owner_tok) = env.login("+15559991001", "Owner", "10.10.0.1");
+    let (_guest_uid, guest_tok) = env.login("+15559991002", "GuestPlayer", "10.10.0.2");
+    let (banned_uid, banned_tok) = env.login("+15559991003", "BannedUser", "10.10.0.3");
+    env.fund_host(owner_uid);
+    let (club_id, invite) = env.create_club(owner_uid, "Invite Club");
+    env.add_member(&invite, banned_uid, "Banned");
+    env.clubs
+        .ban_member(
+            poker_auth::ClubId(club_id),
+            poker_auth::UserId(owner_uid),
+            poker_auth::UserId(banned_uid),
+            "test ban",
+        )
+        .unwrap();
+
+    // Create an invite-enabled tournament with non-zero Club Pool fee to verify privacy.
+    let (st, created) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "Open Sunday Turbo",
+            "config": {
+                "variant": "Nlh",
+                "table_size": 9,
+                "min_players": 2,
+                "max_players": 18,
+                "starting_stack": 5000,
+                "buyin_chips": 1000,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Turbo",
+                "late_reg_levels": 2,
+                "payout_scheme": "Top3",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": false,
+                "club_pool_entry_bps": 500,
+                "allow_guest_link": true
+            }
+        })),
+    );
+    assert_eq!(st, 201, "create failed: {created}");
+    let tid = created["id"].as_i64().unwrap();
+    let invite_code = created["invite_code"].as_str().unwrap().to_owned();
+    assert_eq!(invite_code.len(), 8);
+    assert!(
+        created["invite_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/tourney/{invite_code}")),
+        "unexpected invite_url: {created}"
+    );
+    assert_eq!(
+        created["deep_link"].as_str().unwrap(),
+        format!("clubpoker://tourney/{invite_code}")
+    );
+
+    // 1. Public HTML landing page returns 200 OK with OG tags & clubpoker:// deep link and NO club pool leak.
+    let mut stream = std::net::TcpStream::connect(env.addr).unwrap();
+    std::io::Write::write_all(
+        &mut stream,
+        format!("GET /tourney/{invite_code} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut raw_html = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut raw_html).unwrap();
+    assert!(raw_html.starts_with("HTTP/1.1 200"), "landing page failed: {raw_html}");
+    assert!(raw_html.contains("og:title"), "missing og:title");
+    assert!(raw_html.contains(&format!("clubpoker://tourney/{invite_code}")));
+    assert!(!raw_html.contains("club_pool_chips"));
+    assert!(!raw_html.contains("club_pool_entry_bps"));
+
+    // 2. Guest cannot list club tournaments or inspect tournament without invite code.
+    let (st, _) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 403, "guest should not browse club tournaments list");
+
+    let (st, _) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 403, "guest should not access tournament without invite_code");
+
+    // 3. Banned club member is rejected even with valid invite_code.
+    let (st, _) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/tournaments/invite/{invite_code}"),
+        Some(&banned_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 403, "banned member must be blocked even with valid invite_code");
+
+    // 4. Guest resolves invite code and receives lobby without Club Pool fields.
+    let (st, guest_lobby) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/tournaments/invite/{invite_code}"),
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "guest resolve failed: {guest_lobby}");
+    assert_eq!(guest_lobby["club_membership_status"], "none");
+    assert!(guest_lobby.get("club_pool_chips").is_none());
+    assert!(guest_lobby["config"].get("club_pool_entry_bps").is_none());
+
+    // 5. Guest registers using ?invite_code= query param.
+    let (st, reg_lobby) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/register?invite_code={invite_code}"),
+        Some(&guest_tok),
+        &[],
+        Some(json!({})),
+    );
+    assert_eq!(st, 200, "guest register failed: {reg_lobby}");
+    assert_eq!(reg_lobby["my_entry"]["status"], "registered");
+
+    // 6. Registered guest can now fetch lobby & results without invite_code, and sees it in /v1/tournaments/mine.
+    let (st, _) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+
+    let (st, mine) = http_json(
+        env.addr,
+        "GET",
+        "/v1/tournaments/mine",
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "mine failed: {mine}");
+    assert!(
+        mine["tournaments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["tournament_id"].as_i64() == Some(tid)),
+        "registered guest tournament missing from /v1/tournaments/mine: {mine}"
+    );
+
+    // 7. Registered guest STILL cannot browse club tables, other tournaments, or call director actions.
+    let (st, _) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tables"),
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 403);
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&guest_tok),
+        &[],
+        Some(json!({ "action": "pause" })),
+    );
+    assert_eq!(st, 403);
+
+    // 8. Start tournament with owner also registered; guest must be able to access their assigned child table ledger.
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/register"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({})),
+    );
+    assert_eq!(st, 200);
+    let (st, started) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "start_now" })),
+    );
+    assert_eq!(st, 200, "start_now failed: {started}");
+    let table_id = started["tables"][0]["table_id"].as_u64().unwrap();
+    let (st, ledger) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/tables/{table_id}/ledger"),
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200, "registered guest must be able to access child table ledger: {ledger}");
+
+    // 9. Tournament with allow_guest_link = false rejects non-members even with its invite_code.
+    let (st, private_t) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "Members Only SNG",
+            "config": {
+                "variant": "Nlh",
+                "table_size": 9,
+                "min_players": 2,
+                "max_players": 9,
+                "starting_stack": 5000,
+                "buyin_chips": 1000,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Turbo",
+                "late_reg_levels": 0,
+                "payout_scheme": "WinnerTakeAll",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": false,
+                "club_pool_entry_bps": 0,
+                "allow_guest_link": false
+            }
+        })),
+    );
+    assert_eq!(st, 201);
+    let priv_code = private_t["invite_code"].as_str().unwrap();
+    let (st, _) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/tournaments/invite/{priv_code}"),
+        Some(&guest_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 403, "members-only tournament must reject non-members");
+}
+
+#[test]
+fn tournament_entry_approve_and_reject_send_notifications() {
+    let env = TestEnv::start();
+    env.enable_tournaments();
+    let (owner_uid, owner_tok) = env.login("+15559992001", "Director", "10.11.0.1");
+    let (p1_uid, p1_tok) = env.login("+15559992002", "ApprovedPlayer", "10.11.0.2");
+    let (p2_uid, p2_tok) = env.login("+15559992003", "DeclinedPlayer", "10.11.0.3");
+    env.fund_host(owner_uid);
+    let (club_id, invite) = env.create_club(owner_uid, "Approval Club");
+    env.add_member(&invite, p1_uid, "ApprovedPlayer");
+    env.add_member(&invite, p2_uid, "DeclinedPlayer");
+
+    let (st, created) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "Approval Test SNG",
+            "config": {
+                "variant": "Nlh",
+                "table_size": 9,
+                "min_players": 2,
+                "max_players": 9,
+                "starting_stack": 5000,
+                "buyin_chips": 1000,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Turbo",
+                "late_reg_levels": 0,
+                "payout_scheme": "WinnerTakeAll",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": true,
+                "club_pool_entry_bps": 0,
+                "allow_guest_link": true
+            }
+        })),
+    );
+    assert_eq!(st, 201, "create failed: {created}");
+    let tid = created["id"].as_i64().unwrap();
+
+    // Both players request registration -> Pending.
+    for tok in [&p1_tok, &p2_tok] {
+        let (st, doc) = http_json(
+            env.addr,
+            "POST",
+            &format!("/v1/clubs/{club_id}/tournaments/{tid}/register"),
+            Some(tok),
+            &[],
+            Some(json!({})),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(doc["my_entry"]["status"], "pending");
+    }
+
+    // Director approves p1 and rejects p2.
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "approve_entry", "target_user_id": p1_uid })),
+    );
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "reject_entry", "target_user_id": p2_uid })),
+    );
+    assert_eq!(st, 200);
+
+    // Give spawned notification tasks a moment to persist into the in-memory inbox.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (st1, n1) = http_json(env.addr, "GET", "/v1/notifications", Some(&p1_tok), &[], None);
+        let (st2, n2) = http_json(env.addr, "GET", "/v1/notifications", Some(&p2_tok), &[], None);
+        assert_eq!(st1, 200);
+        assert_eq!(st2, 200);
+        let got_approved = n1["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "TOURNAMENT_ENTRY_APPROVED" && n["payload_json"]["tournament_id"].as_i64() == Some(tid));
+        let got_rejected = n2["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "TOURNAMENT_ENTRY_REJECTED" && n["payload_json"]["tournament_id"].as_i64() == Some(tid));
+        if got_approved && got_rejected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing approval/rejection notifications: p1={n1}, p2={n2}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Director sends announcement -> p1 gets TOURNAMENT_ANNOUNCEMENT.
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "announce", "message": "Starting in 1 min!" })),
+    );
+    assert_eq!(st, 200);
+
+    // Director registers & starts tournament -> p1 gets TOURNAMENT_STARTED WITH table_id set!
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/register"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({})),
+    );
+    assert_eq!(st, 200);
+    let (st, started) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "start_now" })),
+    );
+    assert_eq!(st, 200);
+    let table_id = started["tables"][0]["table_id"].as_u64().unwrap();
+
+    // Pause then resume -> p1 gets TOURNAMENT_RESUMED with table_id set.
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "pause" })),
+    );
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "resume" })),
+    );
+    assert_eq!(st, 200);
+
+    // Cancel -> p1 gets TOURNAMENT_CANCELLED.
+    let (st, _) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "cancel" })),
+    );
+    assert_eq!(st, 200);
+
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (_, n1) = http_json(env.addr, "GET", "/v1/notifications", Some(&p1_tok), &[], None);
+        let arr = n1["notifications"].as_array().unwrap();
+        let got_ann = arr.iter().any(|n| n["kind"] == "TOURNAMENT_ANNOUNCEMENT");
+        let got_start = arr.iter().any(|n| n["kind"] == "TOURNAMENT_STARTED" && n["table_id"].as_u64() == Some(table_id));
+        let got_resumed = arr.iter().any(|n| n["kind"] == "TOURNAMENT_RESUMED" && n["table_id"].as_u64() == Some(table_id));
+        let got_cancelled = arr.iter().any(|n| n["kind"] == "TOURNAMENT_CANCELLED");
+        if got_ann && got_start && got_resumed && got_cancelled {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "missing lifecycle notifications for p1: {n1}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn tournament_non_director_lobby_isolation_and_disabled_guest_landing_html() {
+    let env = TestEnv::start();
+    env.enable_tournaments();
+
+    let (owner_uid, owner_tok) = env.login("+14155551101", "Director", "10.9.0.1");
+    let (p1_uid, p1_tok) = env.login("+14155551102", "PendingOne", "10.9.0.2");
+    let (p2_uid, p2_tok) = env.login("+14155551103", "PendingTwo", "10.9.0.3");
+    let (p3_uid, p3_tok) = env.login("+14155551104", "ApprovedThree", "10.9.0.4");
+    let (p4_uid, p4_tok) = env.login("+14155551105", "RejectedFour", "10.9.0.5");
+    let (p5_uid, p5_tok) = env.login("+14155551106", "RemovedFive", "10.9.0.6");
+    let (viewer_uid, viewer_tok) = env.login("+14155551107", "Bystander", "10.9.0.7");
+
+    env.fund_host(owner_uid);
+    let (club_id, invite_code_club) = env.create_club(owner_uid, "Privacy Club");
+    for (uid, name) in [
+        (p1_uid, "PendingOne"),
+        (p2_uid, "PendingTwo"),
+        (p3_uid, "ApprovedThree"),
+        (p4_uid, "RejectedFour"),
+        (p5_uid, "RemovedFive"),
+        (viewer_uid, "Bystander"),
+    ] {
+        env.add_member(&invite_code_club, uid, name);
+    }
+
+    // Create a tournament with require_approval: true and allow_guest_link: true.
+    let (st, created) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "Approval Isolation Cup",
+            "config": {
+                "variant": "Nlh",
+                "table_size": 9,
+                "min_players": 2,
+                "max_players": 9,
+                "starting_stack": 5000,
+                "buyin_chips": 1000,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Turbo",
+                "late_reg_levels": 0,
+                "payout_scheme": "WinnerTakeAll",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": true,
+                "club_pool_entry_bps": 0,
+                "allow_guest_link": true
+            }
+        })),
+    );
+    assert_eq!(st, 201, "create failed: {created}");
+    let tid = created["id"].as_i64().unwrap();
+    let tourney_invite = created["invite_code"].as_str().unwrap().to_owned();
+
+    // Enabled guest landing page includes OG image, store CTAs, and copy-code button.
+    let mut stream = std::net::TcpStream::connect(env.addr).unwrap();
+    std::io::Write::write_all(
+        &mut stream,
+        format!("GET /tourney/{tourney_invite} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut enabled_html = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut enabled_html).unwrap();
+    assert!(enabled_html.starts_with("HTTP/1.1 200"), "{enabled_html}");
+    assert!(enabled_html.contains("og:image"));
+    assert!(enabled_html.contains("https://acekicker.app/assets/feature-banner.png"));
+    assert!(enabled_html.contains("https://apps.apple.com/app/id6846965652"));
+    assert!(enabled_html.contains("https://play.google.com/store/apps/details?id=com.shekhardokania.clubpoker"));
+    assert!(enabled_html.contains("Copy Code"));
+
+    // All 5 players request registration -> pending.
+    for tok in [&p1_tok, &p2_tok, &p3_tok, &p4_tok, &p5_tok] {
+        let (st, doc) = http_json(
+            env.addr,
+            "POST",
+            &format!("/v1/clubs/{club_id}/tournaments/{tid}/register"),
+            Some(tok),
+            &[],
+            Some(json!({})),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(doc["my_entry"]["status"], "pending");
+    }
+
+    // Approve p3 & p5, reject p4, then remove p5, and post a public announcement.
+    for payload in [
+        json!({ "action": "approve_entry", "target_user_id": p3_uid }),
+        json!({ "action": "approve_entry", "target_user_id": p5_uid }),
+        json!({ "action": "reject_entry", "target_user_id": p4_uid }),
+        json!({ "action": "remove_entry", "target_user_id": p5_uid }),
+        json!({ "action": "announce", "message": "Shuffle up soon!" }),
+    ] {
+        let (st, resp) = http_json(
+            env.addr,
+            "POST",
+            &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+            Some(&owner_tok),
+            &[],
+            Some(payload),
+        );
+        assert_eq!(st, 200, "director action failed: {resp}");
+    }
+
+    let admin_kinds = ["ENTRY_PENDING", "ENTRY_APPROVED", "ENTRY_REJECTED", "ENTRY_REMOVED"];
+
+    // 1. Pending applicant p1 sees own pending row + confirmed p3 only, and zero admin-only events.
+    let (st, p1_lobby) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+        Some(&p1_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    let p1_standing_ids: Vec<u64> = p1_lobby["standings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["user_id"].as_u64().unwrap())
+        .collect();
+    assert!(p1_standing_ids.contains(&p1_uid));
+    assert!(p1_standing_ids.contains(&p3_uid));
+    assert!(!p1_standing_ids.contains(&p2_uid), "leaked other pending user: {p1_lobby}");
+    assert!(!p1_standing_ids.contains(&p4_uid), "leaked rejected user: {p1_lobby}");
+    assert!(!p1_standing_ids.contains(&p5_uid), "leaked removed user: {p1_lobby}");
+    assert!(p1_lobby.get("pending_entries").is_none());
+
+    let p1_events = p1_lobby["events"].as_array().unwrap();
+    for ev in p1_events {
+        let kind = ev["kind"].as_str().unwrap_or("");
+        assert!(
+            !admin_kinds.contains(&kind),
+            "non-director p1 leaked admin event: {ev}"
+        );
+        let msg = ev["message"].as_str().unwrap_or("");
+        for hidden_name in ["PendingTwo", "RejectedFour", "RemovedFive"] {
+            assert!(
+                !msg.contains(hidden_name),
+                "non-director p1 leaked applicant name in event: {ev}"
+            );
+        }
+    }
+    assert!(p1_events.iter().any(|ev| ev["kind"] == "ANNOUNCEMENT"));
+
+    // 2. Non-applicant club member sees only confirmed p3 and zero admin-only events.
+    let (st, viewer_lobby) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+        Some(&viewer_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    let viewer_standing_ids: Vec<u64> = viewer_lobby["standings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["user_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(viewer_standing_ids, vec![p3_uid]);
+    let viewer_events = viewer_lobby["events"].as_array().unwrap();
+    assert!(viewer_events
+        .iter()
+        .all(|ev| !admin_kinds.contains(&ev["kind"].as_str().unwrap_or(""))));
+    assert!(viewer_events.iter().any(|ev| ev["kind"] == "ANNOUNCEMENT"));
+
+    // 3. Director still sees every standing row and every admin-only event.
+    let (st, dir_lobby) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+        Some(&owner_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    let dir_standing_ids: Vec<u64> = dir_lobby["standings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["user_id"].as_u64().unwrap())
+        .collect();
+    for uid in [p1_uid, p2_uid, p3_uid, p4_uid, p5_uid] {
+        assert!(dir_standing_ids.contains(&uid), "director missing user {uid}");
+    }
+    let dir_kinds: Vec<&str> = dir_lobby["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| ev["kind"].as_str())
+        .collect();
+    for expected in admin_kinds {
+        assert!(
+            dir_kinds.contains(&expected),
+            "director missing event kind {expected}: {dir_kinds:?}"
+        );
+    }
+    assert!(dir_kinds.contains(&"ANNOUNCEMENT"));
+
+    // 4. Tournament with allow_guest_link: false returns styled 403 HTML notice (not raw JSON).
+    let (st, created_priv) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "Members Only Secret Cup",
+            "config": {
+                "variant": "Nlh",
+                "table_size": 9,
+                "min_players": 2,
+                "max_players": 9,
+                "starting_stack": 5000,
+                "buyin_chips": 1000,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Turbo",
+                "late_reg_levels": 0,
+                "payout_scheme": "WinnerTakeAll",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": false,
+                "club_pool_entry_bps": 0,
+                "allow_guest_link": false
+            }
+        })),
+    );
+    assert_eq!(st, 201, "create private failed: {created_priv}");
+    let priv_invite = created_priv["invite_code"].as_str().unwrap();
+
+    let mut stream = std::net::TcpStream::connect(env.addr).unwrap();
+    std::io::Write::write_all(
+        &mut stream,
+        format!("GET /tourney/{priv_invite} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut disabled_html = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut disabled_html).unwrap();
+    assert!(disabled_html.starts_with("HTTP/1.1 403"), "{disabled_html}");
+    assert!(disabled_html.to_ascii_lowercase().contains("text/html"), "{disabled_html}");
+    assert!(disabled_html.contains("<!DOCTYPE html>"), "{disabled_html}");
+    assert!(disabled_html.contains("Guest Invite Link Disabled"));
+    assert!(!disabled_html.contains("Members Only Secret Cup"));
+    assert!(disabled_html.contains("https://apps.apple.com/app/id6846965652"));
+    assert!(disabled_html.contains("https://play.google.com/store/apps/details?id=com.shekhardokania.clubpoker"));
+}

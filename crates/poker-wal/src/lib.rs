@@ -1561,4 +1561,79 @@ mod tests {
         assert_eq!(dec_v1.base_state.pending_blinds, None);
         assert!(!dec_v1.base_state.pause_after_hand);
     }
+
+    #[test]
+    fn double_recovery_with_snapshot_preserves_both_deadline_extensions() {
+        let store = FaultInjectingWalStore::new();
+        let mut session =
+            setup_two_player_session(store.clone(), false, SnapshotPolicy::default());
+
+        let t0 = 2_000u64;
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0x5A; 32],
+                force_bomb_pot: false,
+                now_ms: t0,
+            },
+            t0,
+        ))
+        .unwrap();
+        let pre_crash_state = session.state().clone();
+        let initial_deadline = pre_crash_state
+            .hand
+            .as_ref()
+            .unwrap()
+            .timers
+            .action_deadline_ms
+            .expect("active action deadline");
+
+        // Crash #1 -> recover at T1 -> save snapshot at wall-clock T1.
+        let dt1 = 3_000u64;
+        let t1 = t0 + dt1;
+        let (mut rec1, observed_dt1) = block_on(WalTableSession::recover(
+            store.clone(),
+            TableId(42),
+            t1,
+            SnapshotPolicy::default(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(observed_dt1, dt1);
+        assert_eq!(
+            rec1.state().hand.as_ref().unwrap().timers.action_deadline_ms,
+            Some(initial_deadline + dt1)
+        );
+        block_on(rec1.save_snapshot(t1, None)).unwrap();
+
+        // Crash #2 -> recover at T2 from the snapshot saved at T1.
+        let dt2 = 4_000u64;
+        let t2 = t1 + dt2;
+        let (rec2, observed_dt2) = block_on(WalTableSession::recover(
+            store.clone(),
+            TableId(42),
+            t2,
+            SnapshotPolicy::default(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(observed_dt2, dt1 + dt2);
+        let mut expected_double = pre_crash_state.clone();
+        expected_double.shift_deadlines(dt1 + dt2);
+        assert_eq!(rec2.state(), &expected_double);
+        assert_eq!(
+            rec2.state().hand.as_ref().unwrap().timers.action_deadline_ms,
+            Some(initial_deadline + dt1 + dt2)
+        );
+        assert_recovered_conservation(rec2.state()).unwrap();
+
+        // Also simulate PG/NATS-style stores where outer WalSnapshotRecord.timestamp_ms and
+        // RecoveryBundle.last_wal_timestamp_ms are populated with wall-clock saved_at_ms = T1.
+        let mut pg_style_bundle = block_on(store.load_recovery_stream(TableId(42))).unwrap();
+        pg_style_bundle.snapshot.as_mut().unwrap().timestamp_ms = t1;
+        pg_style_bundle.last_wal_timestamp_ms = t1;
+        let pg_rec2 = rehydrate(&pg_style_bundle, t2).unwrap();
+        assert_eq!(pg_rec2.downtime_ms, dt1 + dt2);
+        assert_eq!(pg_rec2.last_wal_timestamp_ms, t0);
+        assert_eq!(pg_rec2.state, expected_double);
+    }
 }
