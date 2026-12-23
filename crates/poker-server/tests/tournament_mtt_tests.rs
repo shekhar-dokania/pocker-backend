@@ -809,6 +809,10 @@ fn mtt_27_player_3_table_pko_balancing_breaking_and_conservation() {
     assert!(saw_two_tables, "expected table break from 3 -> 2 tables");
     assert!(saw_final_table, "expected table break from 2 -> 1 Final Table");
     assert_eq!(final_lobby["status"], "finished", "tournament did not finish");
+    let close_deadline = Instant::now() + Duration::from_secs(2);
+    while env.handle.active_table_count() > 0 && Instant::now() < close_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(env.handle.active_table_count(), 0, "final table must be closed to stop billing");
 
     // Verify results + Club Pool privacy + exact chip conservation!
@@ -892,4 +896,200 @@ fn mtt_27_player_3_table_pko_balancing_breaking_and_conservation() {
         ws_events.iter().any(|e| e["type"] == "TournamentFinished"),
         "expected TournamentFinished WS frame"
     );
+}
+
+#[test]
+fn sng_2_player_all_in_sweat_runout_finishes_and_blocks_manual_seat() {
+    // Enable fast staged all-in runout ("sweat mode") so the bustout goes through
+    // PendingAllInRunout -> finalize_pending_runout (the exact prod code path).
+    std::env::set_var("POKER_ALLIN_RUNOUT_STEP_MS", "25");
+    let env = TestEnv::start();
+    env.enable_tournaments();
+
+    let (owner_uid, owner_tok) = env.login("+15559990001", "Director", "10.9.0.1");
+    let (p2_uid, p2_tok) = env.login("+15559990002", "Challenger", "10.9.0.2");
+    env.fund_host(owner_uid);
+    let (club_id, invite) = env.create_club(owner_uid, "HU SNG Club");
+    env.add_member(&invite, p2_uid, "Challenger");
+
+    let (st, created) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "Heads Up SNG",
+            "config": {
+                "variant": "Nlh",
+                "table_size": 9,
+                "min_players": 2,
+                "max_players": 9,
+                "starting_stack": 5000,
+                "buyin_chips": 1000,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Turbo",
+                "late_reg_levels": 2,
+                "payout_scheme": "WinnerTakeAll",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": false,
+                "club_pool_entry_bps": 0
+            }
+        })),
+    );
+    assert_eq!(st, 201, "create failed: {created}");
+    let tid = created["id"].as_i64().unwrap();
+
+    // Register both players (Director is also playing, matching the real bug scenario).
+    for tok in [&owner_tok, &p2_tok] {
+        let (st, doc) = http_json(
+            env.addr,
+            "POST",
+            &format!("/v1/clubs/{club_id}/tournaments/{tid}/register"),
+            Some(tok),
+            &[],
+            Some(json!({})),
+        );
+        assert_eq!(st, 200, "register failed: {doc}");
+    }
+
+    // Start the tournament and close late registration immediately.
+    let (st, doc) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "start_now" })),
+    );
+    assert_eq!(st, 200, "start_now failed: {doc}");
+    let (st, doc) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/director"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "action": "close_late_reg" })),
+    );
+    assert_eq!(st, 200, "close_late_reg failed: {doc}");
+
+    let mut ws = connect_tournament_ws(env.addr, tid, &owner_tok);
+
+    let (st, lobby) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+        Some(&owner_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    let table_id = lobby["tables"][0]["table_id"].as_u64().unwrap();
+
+    // Tournament tables MUST be isolated from the club's cash-game tables list and active tables list.
+    let (ct_st, club_tables) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tables"),
+        Some(&owner_tok),
+        &[],
+        None,
+    );
+    assert_eq!(ct_st, 200);
+    let ct_arr = club_tables["tables"].as_array().unwrap();
+    assert!(
+        !ct_arr.iter().any(|t| t["table_id"].as_u64() == Some(table_id)),
+        "tournament table leaked into /v1/clubs/{{id}}/tables: {club_tables}"
+    );
+    let (at_st, active_tables) = http_json(
+        env.addr,
+        "GET",
+        "/v1/tables/active",
+        Some(&owner_tok),
+        &[],
+        None,
+    );
+    assert_eq!(at_st, 200);
+    let at_arr = active_tables["tables"].as_array().unwrap();
+    assert!(
+        !at_arr.iter().any(|t| t["table_id"].as_u64() == Some(table_id)),
+        "tournament table leaked into /v1/tables/active: {active_tables}"
+    );
+
+    // Manual cash seating MUST be blocked on tournament tables.
+    let (seat_st, seat_err) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/tables/{table_id}/seat"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({ "seat": 5, "buyin": 5000 })),
+    );
+    assert_eq!(seat_st, 400, "expected 400, got {seat_st}: {seat_err}");
+    assert_eq!(seat_err["error"], "tournament_seating_managed", "unexpected error body: {seat_err}");
+
+    // Push all-in and call preflop so the hand runs through staged all-in sweat runout.
+    let mut seed_counter = 100u64;
+    play_single_all_in_hand(&env.handle, TableId(table_id), &mut seed_counter);
+
+    // Wait for staged all-in runout finalization -> elimination -> tournament finished.
+    let finish_deadline = Instant::now() + Duration::from_secs(8);
+    let mut final_lobby = json!({});
+    loop {
+        let (st, doc) = http_json(
+            env.addr,
+            "GET",
+            &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+            Some(&owner_tok),
+            &[],
+            None,
+        );
+        assert_eq!(st, 200);
+        if doc["status"] == "finished" {
+            final_lobby = doc;
+            break;
+        }
+        assert!(
+            Instant::now() < finish_deadline,
+            "tournament did not finish after staged all-in bustout! last lobby={doc}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(final_lobby["status"], "finished");
+    assert_eq!(final_lobby["players_remaining"], 0);
+    let (st, results) = http_json(
+        env.addr,
+        "GET",
+        &format!("/v1/clubs/{club_id}/tournaments/{tid}/results"),
+        Some(&owner_tok),
+        &[],
+        None,
+    );
+    assert_eq!(st, 200);
+    let rankings = results["rankings"].as_array().unwrap();
+    assert_eq!(rankings.len(), 2);
+    assert_eq!(rankings[0]["finish_rank"], 1);
+    assert_eq!(rankings[0]["payout_chips"], 2000);
+    assert_eq!(rankings[1]["finish_rank"], 2);
+    assert_eq!(rankings[1]["payout_chips"], 0);
+
+    // Table must be closed cleanly (after brief WS flush grace).
+    let close_deadline = Instant::now() + Duration::from_secs(2);
+    while env.handle.table_metadata(TableId(table_id)).is_some() && Instant::now() < close_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(env.handle.table_metadata(TableId(table_id)).is_none());
+
+    // WS observer must have received TournamentFinished.
+    let ws_events = drain_ws_json_events(&mut ws, 500);
+    assert!(
+        ws_events.iter().any(|e| e["type"] == "TournamentFinished"),
+        "expected TournamentFinished WS frame after staged runout, got: {ws_events:?}"
+    );
+    std::env::remove_var("POKER_ALLIN_RUNOUT_STEP_MS");
 }

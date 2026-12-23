@@ -6316,7 +6316,7 @@ async fn list_club_tables_handler(
     let mut seen_ids = std::collections::HashSet::new();
 
     for m in state.handle.list_active_tables() {
-        if m.club_id != Some(ClubId(club_id)) || m.is_quick_seat {
+        if m.club_id != Some(ClubId(club_id)) || m.is_quick_seat || m.tournament_id.is_some() {
             continue;
         }
         seen_ids.insert(m.table_id.0);
@@ -6428,7 +6428,10 @@ async fn list_club_tables_handler(
     if let Some(pg_tables) = &state.pg_tables {
         if let Ok(records) = pg_tables.list_club_tables(ClubId(club_id), limit).await {
             for (rec, stats) in records {
-                if seen_ids.contains(&rec.table_id.0) || rec.status != "Terminated" {
+                if seen_ids.contains(&rec.table_id.0)
+                    || rec.status != "Terminated"
+                    || rec.config.tournament_mode
+                {
                     continue;
                 }
                 seen_ids.insert(rec.table_id.0);
@@ -6466,6 +6469,8 @@ async fn list_club_tables_handler(
     for rec in state.handle.list_terminated_tables_in_memory() {
         if rec.meta.club_id != Some(ClubId(club_id))
             || rec.meta.is_quick_seat
+            || rec.meta.tournament_id.is_some()
+            || rec.config.tournament_mode
             || seen_ids.contains(&rec.meta.table_id.0)
         {
             continue;
@@ -6882,6 +6887,9 @@ async fn list_active_tables_handler(
     let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
 
     for m in metas {
+        if m.tournament_id.is_some() {
+            continue;
+        }
         let mut preloaded_summary: Option<&UserClubSummary> = None;
         if let Some(cid) = m.club_id {
             if let Some((eligible, clubs)) = &preloaded_clubs {
@@ -7076,6 +7084,13 @@ async fn seat_player_handler(
     let mut club_nickname: Option<String> = None;
     let meta = state.handle.table_metadata(tid);
     if let Some(meta) = &meta {
+        if meta.tournament_id.is_some() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "tournament_seating_managed",
+                "Tournament seats are assigned automatically. Register or re-enter from the Tournament Lobby.",
+            ));
+        }
         if let Some(cid) = meta.club_id {
             let profile = state
                 .handle

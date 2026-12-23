@@ -4643,12 +4643,22 @@ impl TableActor {
             }
         }
 
+        self.emit_tournament_events(&events, set_pause_after_hand_val);
+
+        Ok(events)
+    }
+
+    fn emit_tournament_events(
+        &self,
+        events: &[EngineEvent],
+        set_pause_after_hand_val: Option<bool>,
+    ) {
         if let (Some(tournament_id), Some(hook)) = (
             self.metadata.tournament_id,
             self.ports.on_tournament_event.clone(),
         ) {
             let mut completed_hand_id: Option<u64> = None;
-            for ev in &events {
+            for ev in events {
                 match ev {
                     EngineEvent::PlayerEliminated {
                         player_id,
@@ -4704,8 +4714,6 @@ impl TableActor {
                 });
             }
         }
-
-        Ok(events)
     }
 
     async fn pause_with_notice(&mut self, reason: String, zero_balance: bool, t_ms: u64) {
@@ -7444,6 +7452,7 @@ impl TableActor {
             self.process_engine_event(ev, &[], false, cur_ms).await;
         }
         self.broadcast_snapshots_to_all(cur_ms);
+        self.emit_tournament_events(&runout.post_events, None);
 
         let funded = self
             .wal

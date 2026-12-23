@@ -821,17 +821,55 @@ impl TournamentManager {
                 last_tick_ms: now_ms(),
             };
 
+            let mut needs_post_recovery_reconcile = false;
             let hook = self.build_table_hook();
+            let now_rec_ms = now_ms();
             for tbl_id in rec.active_table_ids() {
                 if let Ok(actor) = self.handle.get_table_actor(TableId(tbl_id)) {
                     actor.attach_tournament(tid as u64, pt.name.clone(), Arc::clone(&hook));
                     if let Ok(live) = actor.inspect_tournament_table_state_async().await {
-                        for (_seat, uid, name, stack) in live.seats {
+                        let mut present_uids = std::collections::HashSet::new();
+                        for (seat, uid, name, stack) in live.seats {
+                            present_uids.insert(uid.0);
                             if let Some(entry) = rec.entries.get_mut(&uid.0) {
                                 entry.table_id = Some(tbl_id);
+                                entry.seat_idx = Some(seat);
                                 entry.stack_chips = stack;
                                 if !name.is_empty() {
                                     entry.display_name = name;
+                                }
+                            }
+                        }
+                        if matches!(
+                            rec.status,
+                            TournamentStatus::Running
+                                | TournamentStatus::OnBreak
+                                | TournamentStatus::HandForHand
+                                | TournamentStatus::Paused
+                        ) && !live.hand_in_progress
+                        {
+                            let missing_uids: Vec<u64> = rec
+                                .entries
+                                .values()
+                                .filter(|e| {
+                                    e.status == "seated"
+                                        && e.table_id == Some(tbl_id)
+                                        && !present_uids.contains(&e.user_id)
+                                })
+                                .map(|e| e.user_id)
+                                .collect();
+                            for uid in missing_uids {
+                                let seq = rec.next_elim_seq;
+                                rec.next_elim_seq += 1;
+                                if let Some(entry) = rec.entries.get_mut(&uid) {
+                                    entry.status = "eliminated".to_owned();
+                                    entry.table_id = None;
+                                    entry.seat_idx = None;
+                                    entry.stack_chips = 0;
+                                    entry.eliminated_at_ms = Some(now_rec_ms);
+                                    entry.elimination_seq = Some(seq);
+                                    entry.updated_at_ms = now_rec_ms;
+                                    needs_post_recovery_reconcile = true;
                                 }
                             }
                         }
@@ -839,7 +877,24 @@ impl TournamentManager {
                 }
             }
 
+            if matches!(
+                rec.status,
+                TournamentStatus::Running
+                    | TournamentStatus::OnBreak
+                    | TournamentStatus::HandForHand
+                    | TournamentStatus::Paused
+            ) && rec.active_player_count() <= 1
+            {
+                needs_post_recovery_reconcile = true;
+            }
+
             self.state.lock().await.tournaments.insert(tid, rec);
+            if needs_post_recovery_reconcile {
+                let mgr = self.clone();
+                spawn_task(async move {
+                    mgr.reconcile_post_hand(tid).await;
+                });
+            }
             self.spawn_clock_task(tid);
             recovered += 1;
         }
@@ -1950,6 +2005,15 @@ impl TournamentManager {
                 self.persist_tournament_and_entries(&snap).await;
                 self.persist_event(&ev).await;
                 self.broadcast_envelope(&snap, &hud, true).await;
+                if matches!(
+                    snap.status,
+                    TournamentStatus::Running
+                        | TournamentStatus::OnBreak
+                        | TournamentStatus::HandForHand
+                        | TournamentStatus::Paused
+                ) {
+                    self.reconcile_post_hand(tournament_id).await;
+                }
             }
             "cancel" => {
                 let t_ms = now_ms();
@@ -3221,8 +3285,27 @@ impl TournamentManager {
 
         self.persist_tournament_and_entries(&snap).await;
         self.persist_event(&ev).await;
-        self.broadcast_envelope(&snap, &finish_env, true).await;
-        self.broadcast_envelope(&snap, &hud_env, false).await;
+        let finish_json = finish_env.to_json_string();
+        let hud_json = hud_env.to_json_string();
+        for tid in &table_ids {
+            if let Ok(actor) = self.handle.get_table_actor(TableId(*tid)) {
+                let _ = actor.set_pause_after_hand_async(true, t_ms).await;
+                actor.broadcast_tournament_text(finish_json.clone(), None, true);
+                actor.broadcast_tournament_text(hud_json.clone(), None, false);
+            }
+        }
+        {
+            let g = self.state.lock().await;
+            if let Some(obs) = g.observers.get(&(snap.id as u64)) {
+                for (_uid, outbound) in obs.values() {
+                    outbound.push_text(&finish_json, true);
+                    outbound.push_text(&hud_json, false);
+                }
+            }
+        }
+        if !table_ids.is_empty() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
 
         for tid in table_ids {
             self.handle.close_table_async(TableId(tid)).await;
