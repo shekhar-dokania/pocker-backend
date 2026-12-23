@@ -81,7 +81,7 @@ pub struct CreateTournamentInput {
 /// JSON-friendly tournament configuration input allowing `blind_levels` auto-generation.
 #[derive(Clone, Debug, Deserialize)]
 pub struct TournamentConfigInput {
-    /// Game variant (`"Nlh"`, `"Plo4"`, `"Roe"`, case-insensitive).
+    /// Game variant (`"Nlh"` or `"Plo4"`, case-insensitive).
     pub variant: String,
     /// Maximum seats per child table (`2`, `6`, `8`, or `9`).
     pub table_size: u8,
@@ -4094,10 +4094,14 @@ fn build_validated_config(
     let variant = match input.variant.trim().to_ascii_lowercase().as_str() {
         "nlh" => Variant::Nlh,
         "plo4" => Variant::Plo4,
-        "roe" => Variant::Roe,
+        "roe" => {
+            return Err(TournamentApiError::BadRequest(
+                "ROE is not supported for tournaments. Use NLH or PLO4.".to_owned(),
+            ));
+        }
         other => {
             return Err(TournamentApiError::BadRequest(format!(
-                "Unsupported variant '{other}'. Use Nlh, Plo4, or Roe."
+                "Unsupported variant '{other}'. Use Nlh or Plo4."
             )));
         }
     };

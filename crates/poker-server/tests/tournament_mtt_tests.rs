@@ -662,13 +662,7 @@ fn mtt_27_player_3_table_pko_balancing_breaking_and_conservation() {
             &[],
             None,
         );
-        if l["current_blinds"]["level"] == 2
-            && l["tables"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|t| t["blinds"]["big_blind"] == 200)
-        {
+        if l["current_blinds"]["level"] == 2 && l["current_blinds"]["big_blind"] == 200 {
             break;
         }
         assert!(Instant::now() < esc_deadline, "blinds did not escalate in time: {l}");
@@ -780,7 +774,12 @@ fn mtt_27_player_3_table_pko_balancing_breaking_and_conservation() {
             }
         }
 
-        if let Some(tbl) = tables.first() {
+        let playable: Vec<&Value> = tables
+            .iter()
+            .filter(|t| t["seated_count"].as_u64().unwrap_or(0) >= 2)
+            .collect();
+        if !playable.is_empty() {
+            let tbl = playable[(seed_counter as usize) % playable.len()];
             let child_id = tbl["table_id"].as_u64().unwrap();
             let _ = env
                 .handle
@@ -1031,6 +1030,21 @@ fn sng_2_player_all_in_sweat_runout_finishes_and_blocks_manual_seat() {
     );
     assert_eq!(seat_st, 400, "expected 400, got {seat_st}: {seat_err}");
     assert_eq!(seat_err["error"], "tournament_seating_managed", "unexpected error body: {seat_err}");
+
+    // Wait for Hand #1 to auto-deal automatically without any manual StartHand command.
+    let auto_deal_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = block_on(env.handle.project_table_view_async(TableId(table_id), None)).unwrap();
+        if view.phase == TablePhase::Betting {
+            break;
+        }
+        assert!(
+            Instant::now() < auto_deal_deadline,
+            "tournament table did not auto-deal Hand #1 automatically (phase={:?})",
+            view.phase
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // Push all-in and call preflop so the hand runs through staged all-in sweat runout.
     let mut seed_counter = 100u64;

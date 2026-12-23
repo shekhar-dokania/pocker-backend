@@ -130,7 +130,7 @@ pub enum TournamentEntryStatus {
 /// Complete configuration for a Club Tournament (MTT or Sit & Go).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TournamentConfig {
-    /// Game variant (`Nlh`, `Plo4`, or `Roe`).
+    /// Game variant (`Nlh` or `Plo4`).
     #[serde(with = "variant_serde")]
     pub variant: Variant,
     /// Maximum seats per child table (`2`, `6`, `8`, or `9`).
@@ -190,6 +190,11 @@ impl TournamentConfig {
         max_players_limit: u16,
         max_tables_limit: u16,
     ) -> Result<(), TournamentError> {
+        if self.variant == Variant::Roe {
+            return Err(TournamentError::InvalidConfig(
+                "ROE is not supported for tournaments; use NLH or PLO4",
+            ));
+        }
         if !matches!(self.table_size, 2 | 6 | 8 | 9) {
             return Err(TournamentError::InvalidConfig(
                 "table_size must be 2, 6, 8, or 9",

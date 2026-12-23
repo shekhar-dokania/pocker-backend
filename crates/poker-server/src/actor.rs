@@ -1943,7 +1943,7 @@ impl TableActor {
         if self.pending_runout.is_none()
             && self.pending_seed_ceremony.is_none()
             && self.auto_deal_deadline_ms.is_none()
-            && self.wal.state().hand_counter > 0
+            && (self.wal.state().hand_counter > 0 || self.metadata.tournament_id.is_some())
             && self.wal.state().hand.is_none()
             && !self.wal.state().paused
             && !self.wal.state().pause_after_hand
@@ -1951,7 +1951,12 @@ impl TableActor {
             && self.eligible_non_leaving_count() >= 2
         {
             self.post_hand_cleanup_deadline_ms = None;
-            self.auto_deal_deadline_ms = Some(t_ms.saturating_add(AUTO_DEAL_DELAY_MS));
+            let delay = if self.wal.state().hand_counter == 0 {
+                AUTO_DEAL_AFTER_SIT_BACK_MS
+            } else {
+                AUTO_DEAL_DELAY_MS
+            };
+            self.auto_deal_deadline_ms = Some(t_ms.saturating_add(delay));
         }
     }
 
@@ -1970,8 +1975,9 @@ impl TableActor {
         if self.wal.state().hand.is_none()
             && self.pending_runout.is_none()
             && !self.wal.state().paused
+            && !self.wal.state().pause_after_hand
             && !self.pending_terminate
-            && self.wal.state().hand_counter > 0
+            && (self.wal.state().hand_counter > 0 || self.metadata.tournament_id.is_some())
             && self.eligible_non_leaving_count() >= 2
         {
             let prev_cleanup = self.post_hand_cleanup_deadline_ms.take();
