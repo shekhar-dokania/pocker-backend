@@ -19,8 +19,8 @@ pub use codec::{
     decompress_bytes, encode_sealed_snapshot, encode_snapshot, encode_wal_frame, WalSnapshotData,
 };
 pub use crypto::{
-    is_sensitive_entry, scrub_entry, ChaCha20HmacCipher, InMemoryKmsKeyProvider, KeyId,
-    KmsKeyProvider, WalCipher,
+    is_sealed_envelope, is_sensitive_entry, scrub_entry, ChaCha20HmacCipher,
+    InMemoryKmsKeyProvider, KeyId, KmsKeyProvider, WalCipher,
 };
 pub use recovery::{assert_recovered_conservation, rehydrate, rehydrate_encrypted, WalTableSession};
 pub use store::{FaultInjectingWalStore, InMemoryWalStore, WalFault, WalStore};
@@ -1635,5 +1635,89 @@ mod tests {
         assert_eq!(pg_rec2.downtime_ms, dt1 + dt2);
         assert_eq!(pg_rec2.last_wal_timestamp_ms, t0);
         assert_eq!(pg_rec2.state, expected_double);
+    }
+
+    #[test]
+    fn plaintext_snapshot_fallback_and_sealed_snapshot_wrong_key_rejected() {
+        let store = FaultInjectingWalStore::new();
+        let policy = SnapshotPolicy {
+            every_n_hands: 0,
+            interval_ms: 0,
+        };
+        let mut session = setup_two_player_session(store.clone(), false, policy);
+        let cipher = ChaCha20HmacCipher::new(InMemoryKmsKeyProvider::new(KeyId(1), [0x42; 32]));
+        let wrong_cipher =
+            ChaCha20HmacCipher::new(InMemoryKmsKeyProvider::new(KeyId(1), [0x77; 32]));
+
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0xCD; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+            2_000,
+        ))
+        .unwrap();
+
+        // 1. Save plaintext snapshot (cipher: None) -> recover with cipher: Some(&cipher).
+        block_on(session.save_snapshot(2_000, None)).unwrap();
+        let plaintext_bundle = block_on(store.load_recovery_stream(TableId(42))).unwrap();
+        assert!(!is_sealed_envelope(
+            &plaintext_bundle.snapshot.as_ref().unwrap().data
+        ));
+
+        let pre_plain_state = session.state().clone();
+        let (rec_from_plain, dt_plain) = block_on(WalTableSession::recover(
+            store.clone(),
+            TableId(42),
+            3_000,
+            policy,
+            Some(&cipher),
+        ))
+        .unwrap();
+        assert_eq!(dt_plain, 1_000);
+        let mut expected_plain = pre_plain_state;
+        expected_plain.shift_deadlines(1_000);
+        assert_eq!(rec_from_plain.state(), &expected_plain);
+        assert_recovered_conservation(rec_from_plain.state()).unwrap();
+
+        // 2. Advance WAL and save sealed snapshot (cipher: Some(&cipher)) -> recover with same key.
+        block_on(session.apply_command_with_cipher(
+            EngineCommand::PauseTable {
+                reason: "seal upgrade".into(),
+                now_ms: 2_100,
+            },
+            2_100,
+            Some(&cipher),
+        ))
+        .unwrap();
+        block_on(session.save_snapshot(2_100, Some(&cipher))).unwrap();
+        let sealed_bundle = block_on(store.load_recovery_stream(TableId(42))).unwrap();
+        let sealed_snap = sealed_bundle.snapshot.as_ref().unwrap();
+        assert!(is_sealed_envelope(&sealed_snap.data));
+        assert!(decode_snapshot(&sealed_snap.data).is_err());
+
+        let (rec_from_sealed, dt_sealed) = block_on(WalTableSession::recover(
+            store.clone(),
+            TableId(42),
+            3_600,
+            policy,
+            Some(&cipher),
+        ))
+        .unwrap();
+        let mut expected_sealed = session.state().clone();
+        expected_sealed.shift_deadlines(dt_sealed);
+        assert_eq!(rec_from_sealed.state(), &expected_sealed);
+        assert_recovered_conservation(rec_from_sealed.state()).unwrap();
+
+        // 3. Recover sealed snapshot with wrong key -> fails cleanly with WalError::Encryption.
+        let wrong_res = block_on(WalTableSession::recover(
+            store,
+            TableId(42),
+            3_600,
+            policy,
+            Some(&wrong_cipher),
+        ));
+        assert!(matches!(wrong_res, Err(WalError::Encryption(_))));
     }
 }

@@ -1810,4 +1810,154 @@ impl BillingPort for PgBillingRepo {
             })
         })
     }
+
+    fn debit_credits(
+        &self,
+        owner_id: UserId,
+        amount: CentiCredits,
+        reason: String,
+        idempotency_key: String,
+        now_secs: u64,
+    ) -> BoxFuture<'_, Result<(CentiCredits, bool), BillingError>> {
+        Box::pin(async move {
+            if owner_id.as_str().trim().is_empty() {
+                return Err(BillingError::InvalidInput {
+                    reason: "owner_id must be non-empty".to_owned(),
+                });
+            }
+            if idempotency_key.trim().is_empty() {
+                return Err(BillingError::InvalidInput {
+                    reason: "idempotency_key must be non-empty".to_owned(),
+                });
+            }
+            let amount_i64 = i64::try_from(amount).map_err(|_| BillingError::InvalidInput {
+                reason: "debit amount overflows i64".to_owned(),
+            })?;
+
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| BillingError::InternalError {
+                    reason: format!("pg begin: {e}"),
+                })?;
+
+            Self::ensure_wallet_tx(&mut tx, owner_id.as_str(), now_secs).await?;
+
+            // Lock wallet row before checking idempotency so concurrent retries serialize cleanly.
+            let wallet_row = sqlx::query(
+                "SELECT balance_centi, delinquent FROM credit_wallets WHERE owner_id = $1 FOR UPDATE",
+            )
+            .bind(owner_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| BillingError::InternalError {
+                reason: format!("pg lock wallet for debit: {e}"),
+            })?;
+            let current_bal = wallet_row
+                .try_get::<i64, _>("balance_centi")
+                .map_err(|e| BillingError::InternalError {
+                    reason: format!("balance_centi col: {e}"),
+                })?
+                .max(0) as u64;
+            let delinquent: bool =
+                wallet_row
+                    .try_get("delinquent")
+                    .map_err(|e| BillingError::InternalError {
+                        reason: format!("delinquent col: {e}"),
+                    })?;
+
+            if let Some(existing_owner) = sqlx::query_scalar::<_, String>(
+                "SELECT owner_id FROM credit_ledger_entries WHERE idempotency_key = $1",
+            )
+            .bind(&idempotency_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| BillingError::InternalError {
+                reason: format!("pg debit idempotency check: {e}"),
+            })? {
+                if existing_owner != owner_id.as_str() {
+                    return Err(BillingError::InvalidInput {
+                        reason: "idempotency_key already exists for another wallet".to_owned(),
+                    });
+                }
+                tx.commit().await.map_err(|e| BillingError::InternalError {
+                    reason: format!("pg commit: {e}"),
+                })?;
+                return Ok((current_bal, true));
+            }
+
+            if delinquent || current_bal < amount {
+                return Err(BillingError::InsufficientCredits {
+                    required: amount,
+                    available: current_bal,
+                });
+            }
+
+            let new_balance = current_bal - amount;
+            let new_bal_i64 =
+                i64::try_from(new_balance).map_err(|_| BillingError::InternalError {
+                    reason: "resulting balance overflows i64".to_owned(),
+                })?;
+
+            let inserted = sqlx::query(
+                "INSERT INTO credit_ledger_entries
+                 (owner_id, delta_centi, balance_after_centi, reason, idempotency_key, created_at_secs)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (idempotency_key) DO NOTHING",
+            )
+            .bind(owner_id.as_str())
+            .bind(-amount_i64)
+            .bind(new_bal_i64)
+            .bind(&reason)
+            .bind(&idempotency_key)
+            .bind(now_secs as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BillingError::InternalError {
+                reason: format!("pg insert debit ledger: {e}"),
+            })?;
+
+            if inserted.rows_affected() == 0 {
+                let existing_owner: Option<String> = sqlx::query_scalar(
+                    "SELECT owner_id FROM credit_ledger_entries WHERE idempotency_key = $1",
+                )
+                .bind(&idempotency_key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| BillingError::InternalError {
+                    reason: format!("pg debit conflict lookup: {e}"),
+                })?;
+                if existing_owner.as_deref() != Some(owner_id.as_str()) {
+                    return Err(BillingError::InvalidInput {
+                        reason: "idempotency_key already exists for another wallet".to_owned(),
+                    });
+                }
+                tx.commit().await.map_err(|e| BillingError::InternalError {
+                    reason: format!("pg commit: {e}"),
+                })?;
+                return Ok((current_bal, true));
+            }
+
+            sqlx::query(
+                "UPDATE credit_wallets
+                 SET balance_centi = $2, updated_at_secs = $3
+                 WHERE owner_id = $1",
+            )
+            .bind(owner_id.as_str())
+            .bind(new_bal_i64)
+            .bind(now_secs as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| BillingError::InternalError {
+                reason: format!("pg debit wallet: {e}"),
+            })?;
+
+            tx.commit().await.map_err(|e| BillingError::InternalError {
+                reason: format!("pg commit: {e}"),
+            })?;
+
+            Ok((new_balance, false))
+        })
+    }
 }

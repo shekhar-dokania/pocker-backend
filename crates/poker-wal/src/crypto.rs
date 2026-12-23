@@ -14,6 +14,12 @@ const ENVELOPE_MAGIC: [u8; 4] = *b"PWE1";
 const ENVELOPE_HEADER_LEN: usize = 4 + 4 + 12; // magic(4) + key_id(4) + nonce(12)
 const MAC_TAG_LEN: usize = 32;
 
+/// Returns `true` if `bytes` begins with the authenticated WAL envelope magic (`PWE1`).
+#[inline]
+pub fn is_sealed_envelope(bytes: &[u8]) -> bool {
+    bytes.starts_with(&ENVELOPE_MAGIC)
+}
+
 /// Identifier of the symmetric data encryption key used to seal an envelope.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct KeyId(pub u32);

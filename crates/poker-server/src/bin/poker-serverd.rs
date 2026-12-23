@@ -27,7 +27,7 @@ use poker_server::{
     ReadinessProbe, RegionDirectory, ServerConfig, ServerServices, TableNotificationEvent,
     TableNotificationHook,
 };
-use poker_wal::{InMemoryWalStore, KeyId, WalStore};
+use poker_wal::{ChaCha20HmacCipher, InMemoryWalStore, KeyId, WalCipher, WalStore};
 
 fn main() {
     let _sentry_guard = init_sentry();
@@ -236,10 +236,18 @@ async fn build_production_services(
     let directory = Arc::new(RegionDirectory::default());
     directory.register_node(&config.node_id, &config.region, now_ms());
 
-    if let Some(hex) = &config.wal_master_key_hex {
-        let _kms = EnvMasterKeyProvider::from_hex(KeyId(config.wal_key_id), hex)
+    let wal_cipher: Option<Arc<dyn WalCipher>> = if let Some(hex) = &config.wal_master_key_hex {
+        let kms = EnvMasterKeyProvider::from_hex(KeyId(config.wal_key_id), hex)
             .map_err(|e| format!("WAL master key: {e}"))?;
-    }
+        tracing::info!(
+            key_id = config.wal_key_id,
+            "WAL snapshot encryption enabled (ChaCha20-HMAC-SHA256)"
+        );
+        Some(Arc::new(ChaCha20HmacCipher::new(kms)) as Arc<dyn WalCipher>)
+    } else {
+        tracing::warn!("WAL snapshot encryption disabled (POKER_WAL_MASTER_KEY_HEX not set)");
+        None
+    };
 
     let nats_wal_opt: Option<Arc<dyn WalStore>> = match &config.nats_url {
         Some(nats_url) => {
@@ -451,6 +459,7 @@ async fn build_production_services(
             config.region.clone(),
             config.node_id.clone(),
         );
+        services.wal_cipher = wal_cipher;
         services.on_notify = Some(notify_hook);
 
         if let Ok(saved_avatars) = pg_auth.list_user_avatars().await {
@@ -557,6 +566,7 @@ async fn build_production_services(
             });
         }));
         services.wal = poker_server::SharedWalStore(wal);
+        services.wal_cipher = wal_cipher;
         services.billing = Arc::new(InMemoryBillingService::with_verifier(
             Arc::clone(&verifier) as _
         ));

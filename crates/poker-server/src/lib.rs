@@ -46,9 +46,9 @@ pub use server::{
     ProductionServerRunner, ServerError, ServerHandle, ServerServices,
 };
 pub use stats::{
-    CreditPassOption, EntitlementView, RedeemPassResponse, SelfStatsResponse, StatsService,
-    StatsServiceError, TableHudPlayerView, TableHudResponse, TrialActivationResponse,
-    UpsertNoteResponse, STATS_COMPLIANCE_NOTICE,
+    CreditPassOption, EntitlementView, GrantSubscriptionResponse, RedeemPassResponse,
+    SelfStatsResponse, StatsService, StatsServiceError, TableHudPlayerView, TableHudResponse,
+    TrialActivationResponse, UpsertNoteResponse, STATS_COMPLIANCE_NOTICE,
 };
 pub use telemetry::{init_prometheus, init_tracing, render_metrics};
 pub use tls::{load_tls_acceptor, load_tls_acceptor_from_pem_bytes, TlsError};

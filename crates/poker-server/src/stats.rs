@@ -101,6 +101,18 @@ pub struct EntitlementView {
     pub compliance_notice: String,
 }
 
+/// Response payload returned after applying a verified store subscription receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantSubscriptionResponse {
+    /// `true` if this receipt was newly applied; `false` on an exact or stale idempotent replay.
+    pub applied: bool,
+    /// `true` if this call replayed a previously applied receipt state.
+    pub idempotent_replay: bool,
+    /// Resulting entitlement state.
+    #[serde(flatten)]
+    pub entitlement: EntitlementView,
+}
+
 /// Response payload for `POST /v1/stats/trial`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialActivationResponse {
@@ -799,6 +811,129 @@ impl StatsService {
             balance_after_centi: balance_after,
             idempotent_replay,
             entitlement: build_entitlement_view(&ent, cfg, now_secs),
+        })
+    }
+
+    /// Applies a verified store subscription receipt (`pro_monthly_sku` or `pro_annual_sku`)
+    /// idempotently by `(provider, original_tx_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn grant_subscription_entitlement(
+        &self,
+        user_id: u64,
+        provider: &str,
+        product_id: &str,
+        original_tx_id: &str,
+        expires_at_secs: u64,
+        status: &str,
+        cfg: &RemoteStatsConfig,
+        now_secs: u64,
+    ) -> Result<GrantSubscriptionResponse, StatsServiceError> {
+        let provider = provider.trim();
+        if !matches!(provider, "apple_sub" | "google_sub") {
+            return Err(StatsServiceError::BadRequest(
+                "provider must be 'apple_sub' or 'google_sub'".to_owned(),
+            ));
+        }
+        let status = status.trim();
+        if !matches!(status, "active" | "grace" | "expired" | "revoked") {
+            return Err(StatsServiceError::BadRequest(
+                "status must be 'active', 'grace', 'expired', or 'revoked'".to_owned(),
+            ));
+        }
+        let product_id = product_id.trim();
+        let monthly = cfg.pro_monthly_sku.trim();
+        let annual = cfg.pro_annual_sku.trim();
+        let sku_allowed = (!monthly.is_empty() && product_id == monthly)
+            || (!annual.is_empty() && product_id == annual);
+        if product_id.is_empty() || !sku_allowed {
+            return Err(StatsServiceError::BadRequest(
+                "product_id must match configured pro_monthly_sku or pro_annual_sku".to_owned(),
+            ));
+        }
+        let original_tx_id = original_tx_id.trim();
+        if original_tx_id.is_empty() {
+            return Err(StatsServiceError::BadRequest(
+                "original_tx_id must be non-empty".to_owned(),
+            ));
+        }
+
+        let (rec, applied) = if let Some(pg) = &self.pg_stats {
+            pg.grant_subscription_entitlement(
+                user_id,
+                provider,
+                product_id,
+                original_tx_id,
+                expires_at_secs,
+                status,
+                now_secs,
+            )
+            .await
+            .map_err(|msg| {
+                if msg.contains("already bound to another user") {
+                    StatsServiceError::BadRequest(msg)
+                } else {
+                    StatsServiceError::Internal(msg)
+                }
+            })?
+        } else {
+            let mut store = self
+                .memory
+                .write()
+                .map_err(|_| StatsServiceError::Internal("stats lock poisoned".to_owned()))?;
+            let bound_other = store.entitlements.iter().any(|(&uid, rec)| {
+                uid != user_id
+                    && rec.sub_provider.as_deref() == Some(provider)
+                    && rec.sub_original_tx_id.as_deref() == Some(original_tx_id)
+            });
+            if bound_other {
+                return Err(StatsServiceError::BadRequest(
+                    "subscription transaction is already bound to another user".to_owned(),
+                ));
+            }
+            let entry = store
+                .entitlements
+                .entry(user_id)
+                .or_insert_with(|| StatsEntitlementRecord::free(user_id));
+            let same_tx = entry.sub_provider.as_deref() == Some(provider)
+                && entry.sub_original_tx_id.as_deref() == Some(original_tx_id);
+            let exact_replay = same_tx
+                && entry.sub_product_id.as_deref() == Some(product_id)
+                && entry.sub_expires_at_secs == Some(expires_at_secs)
+                && entry.sub_status.as_deref() == Some(status);
+            let stale_renewal = same_tx
+                && entry.sub_product_id.as_deref() == Some(product_id)
+                && matches!(status, "active" | "grace")
+                && matches!(entry.sub_status.as_deref(), Some("active" | "grace"))
+                && entry.sub_expires_at_secs.unwrap_or(0) >= expires_at_secs;
+
+            if exact_replay || stale_renewal {
+                (entry.clone(), false)
+            } else {
+                entry.tier = if matches!(status, "active" | "grace") {
+                    provider.to_owned()
+                } else if entry.pass_expires_at_secs.is_some_and(|exp| exp > now_secs) {
+                    if entry.tier == "trial" {
+                        "trial".to_owned()
+                    } else {
+                        "credit_pass".to_owned()
+                    }
+                } else {
+                    "free".to_owned()
+                };
+                entry.sub_provider = Some(provider.to_owned());
+                entry.sub_product_id = Some(product_id.to_owned());
+                entry.sub_original_tx_id = Some(original_tx_id.to_owned());
+                entry.sub_expires_at_secs = Some(expires_at_secs);
+                entry.sub_status = Some(status.to_owned());
+                entry.updated_at_secs = now_secs;
+                (entry.clone(), true)
+            }
+        };
+
+        Ok(GrantSubscriptionResponse {
+            applied,
+            idempotent_replay: !applied,
+            entitlement: build_entitlement_view(&rec, cfg, now_secs),
         })
     }
 

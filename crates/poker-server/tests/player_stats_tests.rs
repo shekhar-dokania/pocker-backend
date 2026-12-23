@@ -670,3 +670,175 @@ fn real_hand_extraction_free_redaction_trial_credit_pass_guardrail_and_notes() {
     assert_eq!(st, 200, "wallet: {wallet}");
     assert_eq!(wallet["balance_centi_credits"], 200);
 }
+
+#[test]
+fn subscription_entitlement_grant_is_idempotent_and_validates_skus_and_ownership() {
+    let svc = poker_server::StatsService::new(None);
+    let now = 1_750_000_000u64;
+    let empty_cfg = poker_server::remote_config::RemoteStatsConfig::default();
+    let cfg = poker_server::remote_config::RemoteStatsConfig {
+        enabled: true,
+        pro_monthly_sku: "com.acekicker.stats.pro.monthly".to_owned(),
+        pro_annual_sku: "com.acekicker.stats.pro.annual".to_owned(),
+        ..poker_server::remote_config::RemoteStatsConfig::default()
+    };
+
+    // Unconfigured SKUs and invalid provider/tx are rejected.
+    let err_unconfigured = block_on(svc.grant_subscription_entitlement(
+        101,
+        "apple_sub",
+        "com.acekicker.stats.pro.monthly",
+        "orig-tx-1",
+        now + 30 * 86_400,
+        "active",
+        &empty_cfg,
+        now,
+    ));
+    assert!(matches!(
+        err_unconfigured,
+        Err(poker_server::StatsServiceError::BadRequest(_))
+    ));
+    let err_unknown_sku = block_on(svc.grant_subscription_entitlement(
+        101,
+        "apple_sub",
+        "com.acekicker.unknown",
+        "orig-tx-1",
+        now + 30 * 86_400,
+        "active",
+        &cfg,
+        now,
+    ));
+    assert!(matches!(
+        err_unknown_sku,
+        Err(poker_server::StatsServiceError::BadRequest(_))
+    ));
+    let err_bad_provider = block_on(svc.grant_subscription_entitlement(
+        101,
+        "stripe",
+        "com.acekicker.stats.pro.monthly",
+        "orig-tx-1",
+        now + 30 * 86_400,
+        "active",
+        &cfg,
+        now,
+    ));
+    assert!(matches!(
+        err_bad_provider,
+        Err(poker_server::StatsServiceError::BadRequest(_))
+    ));
+    let err_empty_tx = block_on(svc.grant_subscription_entitlement(
+        101,
+        "apple_sub",
+        "com.acekicker.stats.pro.monthly",
+        "   ",
+        now + 30 * 86_400,
+        "active",
+        &cfg,
+        now,
+    ));
+    assert!(matches!(
+        err_empty_tx,
+        Err(poker_server::StatsServiceError::BadRequest(_))
+    ));
+
+    // First valid monthly grant activates Pro.
+    let exp1 = now + 30 * 86_400;
+    let g1 = block_on(svc.grant_subscription_entitlement(
+        101,
+        "apple_sub",
+        "com.acekicker.stats.pro.monthly",
+        "orig-tx-1",
+        exp1,
+        "active",
+        &cfg,
+        now,
+    ))
+    .expect("first grant");
+    assert!(g1.applied);
+    assert!(!g1.idempotent_replay);
+    assert!(g1.entitlement.is_pro);
+    assert_eq!(g1.entitlement.source, "apple_sub");
+    assert_eq!(g1.entitlement.expires_at_secs, Some(exp1));
+
+    // Exact replay and stale earlier expiry are idempotent no-ops.
+    let replay = block_on(svc.grant_subscription_entitlement(
+        101,
+        "apple_sub",
+        "com.acekicker.stats.pro.monthly",
+        "orig-tx-1",
+        exp1,
+        "active",
+        &cfg,
+        now + 10,
+    ))
+    .expect("exact replay");
+    assert!(!replay.applied);
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.entitlement.expires_at_secs, Some(exp1));
+
+    let stale = block_on(svc.grant_subscription_entitlement(
+        101,
+        "apple_sub",
+        "com.acekicker.stats.pro.monthly",
+        "orig-tx-1",
+        exp1 - 100,
+        "active",
+        &cfg,
+        now + 20,
+    ))
+    .expect("stale renewal");
+    assert!(!stale.applied);
+    assert!(stale.idempotent_replay);
+    assert_eq!(stale.entitlement.expires_at_secs, Some(exp1));
+
+    // Different user cannot claim the same original_tx_id.
+    let hijack = block_on(svc.grant_subscription_entitlement(
+        202,
+        "apple_sub",
+        "com.acekicker.stats.pro.monthly",
+        "orig-tx-1",
+        exp1 + 86_400,
+        "active",
+        &cfg,
+        now + 30,
+    ));
+    assert!(matches!(
+        hijack,
+        Err(poker_server::StatsServiceError::BadRequest(_))
+    ));
+
+    // Upgrade to annual SKU with later expiry applies cleanly.
+    let exp2 = now + 365 * 86_400;
+    let upgraded = block_on(svc.grant_subscription_entitlement(
+        101,
+        "apple_sub",
+        "com.acekicker.stats.pro.annual",
+        "orig-tx-1",
+        exp2,
+        "active",
+        &cfg,
+        now + 40,
+    ))
+    .expect("upgrade annual");
+    assert!(upgraded.applied);
+    assert!(!upgraded.idempotent_replay);
+    assert!(upgraded.entitlement.is_pro);
+    assert_eq!(upgraded.entitlement.expires_at_secs, Some(exp2));
+
+    // Revocation deactivates Pro access.
+    let revoked = block_on(svc.grant_subscription_entitlement(
+        101,
+        "apple_sub",
+        "com.acekicker.stats.pro.annual",
+        "orig-tx-1",
+        exp2,
+        "revoked",
+        &cfg,
+        now + 50,
+    ))
+    .expect("revoke");
+    assert!(revoked.applied);
+    assert!(!revoked.entitlement.is_pro);
+    assert_eq!(revoked.entitlement.sub_status.as_deref(), Some("revoked"));
+    assert_eq!(revoked.entitlement.source, "free");
+}

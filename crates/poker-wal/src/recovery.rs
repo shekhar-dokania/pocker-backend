@@ -10,7 +10,7 @@ use crate::codec::{
     decode_sealed_snapshot, decode_snapshot, encode_sealed_snapshot, encode_snapshot,
     WalSnapshotData,
 };
-use crate::crypto::WalCipher;
+use crate::crypto::{is_sealed_envelope, WalCipher};
 use crate::store::WalStore;
 use crate::types::{
     RecoveredTable, RecoveryBundle, SnapshotPolicy, TransferId, WalEntry, WalError, WalPayload,
@@ -53,7 +53,30 @@ fn rehydrate_inner(
 
     if let Some(snap) = &bundle.snapshot {
         let snap_data = match cipher {
-            Some(c) => decode_sealed_snapshot(snap.table_id, snap.wal_seq, &snap.data, c)?,
+            Some(c) => {
+                if is_sealed_envelope(&snap.data) {
+                    decode_sealed_snapshot(snap.table_id, snap.wal_seq, &snap.data, c)?
+                } else {
+                    match decode_snapshot(&snap.data) {
+                        Ok(data) => {
+                            static WARNED_PLAINTEXT_FALLBACK: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !WARNED_PLAINTEXT_FALLBACK
+                                .swap(true, std::sync::atomic::Ordering::Relaxed)
+                            {
+                                eprintln!(
+                                    "[poker-wal] WARN: recovering legacy plaintext snapshot (table_id={}, wal_seq={}) with WAL cipher enabled; subsequent snapshots will be sealed",
+                                    snap.table_id.0, snap.wal_seq
+                                );
+                            }
+                            data
+                        }
+                        Err(_) => {
+                            decode_sealed_snapshot(snap.table_id, snap.wal_seq, &snap.data, c)?
+                        }
+                    }
+                }
+            }
             None => decode_snapshot(&snap.data)?,
         };
         let materialized = snap_data.materialize_state()?;

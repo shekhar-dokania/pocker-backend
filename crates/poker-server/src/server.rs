@@ -26,7 +26,7 @@ use poker_ledger::{
     LedgerExportPort, LedgerPort, LedgerRole, PeriodId, SessionChipRecord,
 };
 use poker_proto::{ClientEnvelope, ClientPayload, ProtoMessage};
-use poker_wal::{InMemoryWalStore, WalStore};
+use poker_wal::{InMemoryWalStore, WalCipher, WalStore};
 
 use crate::actor::{
     spawn_new_table_actor, spawn_recovered_table_actor, spawn_recovered_table_actor_with_runtime,
@@ -85,6 +85,8 @@ pub struct ServerServices {
     pub billing: Arc<dyn BillingPort>,
     /// Write-ahead log store.
     pub wal: SharedWalStore,
+    /// Optional at-rest envelope cipher for WAL snapshots (`ChaCha20HmacCipher` when configured).
+    pub wal_cipher: Option<Arc<dyn WalCipher>>,
     /// Async off-path hand history sink.
     pub history_sink: Arc<dyn HistorySink>,
     /// Hand history query & web share link port.
@@ -171,6 +173,7 @@ impl ServerServices {
             ledger,
             billing,
             wal: SharedWalStore(wal),
+            wal_cipher: None,
             history_sink,
             history_query,
             ledger_exporter,
@@ -204,6 +207,7 @@ impl ServerServices {
             ledger: Arc::clone(&ledger) as Arc<dyn LedgerPort>,
             billing,
             wal: SharedWalStore(wal),
+            wal_cipher: None,
             history_sink: Arc::clone(&history) as Arc<dyn HistorySink>,
             history_query: Arc::clone(&history) as Arc<dyn HistoryQueryPort>,
             ledger_exporter: Some(ledger as Arc<dyn LedgerExportPort>),
@@ -2097,6 +2101,7 @@ impl ServerHandle {
             on_quick_seat_expired: None,
             quick_seat_llm: self.services.quick_seat_llm.clone(),
             on_tournament_event: None,
+            wal_cipher: self.services.wal_cipher.clone(),
         }
     }
 }

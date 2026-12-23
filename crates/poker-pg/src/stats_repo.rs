@@ -1464,6 +1464,151 @@ impl PgStatsRepo {
             idempotent_replay: false,
         })
     }
+
+    /// Atomically applies a verified store subscription receipt (`"apple_sub"` or `"google_sub"`)
+    /// to `stats_entitlements`, idempotent by `(provider, original_tx_id)`.
+    ///
+    /// Rejects claiming an `original_tx_id` already bound to a different `user_id`, and ignores
+    /// exact or stale replays so out-of-order deliveries never shorten an active subscription.
+    /// Returns `(record, newly_applied)` (`false` on idempotent/stale replay).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn grant_subscription_entitlement(
+        &self,
+        user_id: u64,
+        provider: &str,
+        product_id: &str,
+        original_tx_id: &str,
+        expires_at_secs: u64,
+        status: &str,
+        now_secs: u64,
+    ) -> Result<(StatsEntitlementRecord, bool), String> {
+        if !matches!(provider, "apple_sub" | "google_sub") {
+            return Err("provider must be 'apple_sub' or 'google_sub'".to_owned());
+        }
+        if !matches!(status, "active" | "grace" | "expired" | "revoked") {
+            return Err("status must be 'active', 'grace', 'expired', or 'revoked'".to_owned());
+        }
+        let product_id = product_id.trim();
+        let original_tx_id = original_tx_id.trim();
+        if product_id.is_empty() || original_tx_id.is_empty() {
+            return Err("product_id and original_tx_id must be non-empty".to_owned());
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("grant_subscription begin: {e}"))?;
+
+        let lock_key = format!("stats_sub:{provider}:{original_tx_id}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("grant_subscription advisory lock: {e}"))?;
+
+        let bound_other: Option<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM stats_entitlements
+             WHERE sub_provider = $1 AND sub_original_tx_id = $2 AND user_id <> $3
+             LIMIT 1",
+        )
+        .bind(provider)
+        .bind(original_tx_id)
+        .bind(user_id as i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("grant_subscription conflict check: {e}"))?;
+        if bound_other.is_some() {
+            return Err("subscription transaction is already bound to another user".to_owned());
+        }
+
+        sqlx::query(
+            "INSERT INTO stats_entitlements (user_id, tier, trial_used, updated_at_secs)
+             VALUES ($1, 'free', FALSE, $2)
+             ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(user_id as i64)
+        .bind(now_secs as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("grant_subscription ensure: {e}"))?;
+
+        let row = sqlx::query(
+            "SELECT user_id, tier, trial_started_at_secs, trial_used, pass_expires_at_secs,
+                    sub_provider, sub_product_id, sub_original_tx_id, sub_expires_at_secs,
+                    sub_status, updated_at_secs
+             FROM stats_entitlements
+             WHERE user_id = $1
+             FOR UPDATE",
+        )
+        .bind(user_id as i64)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("grant_subscription lock: {e}"))?;
+
+        let current = decode_entitlement_row(&row);
+        let same_tx = current.sub_provider.as_deref() == Some(provider)
+            && current.sub_original_tx_id.as_deref() == Some(original_tx_id);
+        let exact_replay = same_tx
+            && current.sub_product_id.as_deref() == Some(product_id)
+            && current.sub_expires_at_secs == Some(expires_at_secs)
+            && current.sub_status.as_deref() == Some(status);
+        let stale_renewal = same_tx
+            && current.sub_product_id.as_deref() == Some(product_id)
+            && matches!(status, "active" | "grace")
+            && matches!(current.sub_status.as_deref(), Some("active" | "grace"))
+            && current.sub_expires_at_secs.unwrap_or(0) >= expires_at_secs;
+
+        if exact_replay || stale_renewal {
+            tx.commit()
+                .await
+                .map_err(|e| format!("grant_subscription noop commit: {e}"))?;
+            return Ok((current, false));
+        }
+
+        let next_tier = if matches!(status, "active" | "grace") {
+            provider
+        } else if current.pass_expires_at_secs.is_some_and(|exp| exp > now_secs) {
+            if current.tier == "trial" {
+                "trial"
+            } else {
+                "credit_pass"
+            }
+        } else {
+            "free"
+        };
+
+        let upd_row = sqlx::query(
+            "UPDATE stats_entitlements
+             SET tier = $2,
+                 sub_provider = $3,
+                 sub_product_id = $4,
+                 sub_original_tx_id = $5,
+                 sub_expires_at_secs = $6,
+                 sub_status = $7,
+                 updated_at_secs = $8
+             WHERE user_id = $1
+             RETURNING user_id, tier, trial_started_at_secs, trial_used, pass_expires_at_secs,
+                       sub_provider, sub_product_id, sub_original_tx_id, sub_expires_at_secs,
+                       sub_status, updated_at_secs",
+        )
+        .bind(user_id as i64)
+        .bind(next_tier)
+        .bind(provider)
+        .bind(product_id)
+        .bind(original_tx_id)
+        .bind(expires_at_secs as i64)
+        .bind(status)
+        .bind(now_secs as i64)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("grant_subscription update: {e}"))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| format!("grant_subscription commit: {e}"))?;
+        Ok((decode_entitlement_row(&upd_row), true))
+    }
 }
 
 fn decode_bucket_row(row: &PgRow) -> Result<PlayerBucketRow, String> {

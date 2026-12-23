@@ -339,6 +339,28 @@ impl PgClubRepo {
         nickname: Option<&str>,
         now_secs: Timestamp,
     ) -> Result<UserClubSummary, ClubError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
+
+        let summary = Self::join_club_tx(&mut tx, club_id, user_id, nickname, now_secs).await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+
+        Ok(summary)
+    }
+
+    async fn join_club_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        club_id: ClubId,
+        user_id: UserId,
+        nickname: Option<&str>,
+        now_secs: Timestamp,
+    ) -> Result<UserClubSummary, ClubError> {
         if club_id.0 == 0 || club_id.0 > i64::MAX as u64 {
             return Err(ClubError::ClubNotFound(club_id));
         }
@@ -359,16 +381,10 @@ impl PgClubRepo {
             None => None,
         };
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
-
         let club_row =
             sqlx::query("SELECT name, owner_id, guardrails_json FROM clubs WHERE club_id = $1")
                 .bind(club_id.0 as i64)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club: {e}")))?
                 .ok_or(ClubError::ClubNotFound(club_id))?;
@@ -397,7 +413,7 @@ impl PgClubRepo {
         )
         .bind(club_id.0 as i64)
         .bind(user_id.0 as i64)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|e| ClubError::InvalidOperation(format!("pg fetch membership: {e}")))?;
 
@@ -416,9 +432,6 @@ impl PgClubRepo {
                 return Err(ClubError::MemberBanned(user_id));
             }
             if status == "Active" {
-                tx.commit()
-                    .await
-                    .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
                 return Ok(UserClubSummary {
                     club_id,
                     name: club_name,
@@ -446,15 +459,12 @@ impl PgClubRepo {
             .bind(user_id.0 as i64)
             .bind(&resolved_nick)
             .bind(next_status)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(|e| {
                 ClubError::InvalidOperation(format!("pg update pending membership: {e}"))
             })?;
 
-            tx.commit()
-                .await
-                .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
             return Ok(UserClubSummary {
                 club_id,
                 name: club_name,
@@ -473,7 +483,7 @@ impl PgClubRepo {
                 let db_name: Option<String> =
                     sqlx::query_scalar("SELECT display_name FROM users WHERE user_id = $1")
                         .bind(user_id.0 as i64)
-                        .fetch_optional(&mut *tx)
+                        .fetch_optional(&mut **tx)
                         .await
                         .map_err(|e| {
                             ClubError::InvalidOperation(format!("pg fetch user display_name: {e}"))
@@ -503,13 +513,9 @@ impl PgClubRepo {
         .bind(&resolved_nick)
         .bind(now_secs.as_secs() as i64)
         .bind(initial_status)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| ClubError::InvalidOperation(format!("pg insert membership: {e}")))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
 
         Ok(UserClubSummary {
             club_id,
@@ -889,13 +895,20 @@ impl PgClubRepo {
         now_secs: Timestamp,
     ) -> Result<UserClubSummary, ClubError> {
         let code = normalize_club_code(raw_code)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
+
         let row = sqlx::query(
             "SELECT invite_id, club_id, expires_at_secs, max_uses, uses_count
              FROM club_invites
-             WHERE club_code = $1 AND revoked = FALSE",
+             WHERE club_code = $1 AND revoked = FALSE
+             FOR UPDATE",
         )
         .bind(&code)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| ClubError::InvalidOperation(format!("pg fetch invite: {e}")))?
         .ok_or(ClubError::InviteNotFound)?;
@@ -928,12 +941,18 @@ impl PgClubRepo {
             }
         }
 
-        let summary = self.join_club(club_id, user_id, nickname, now_secs).await?;
-        let _ =
-            sqlx::query("UPDATE club_invites SET uses_count = uses_count + 1 WHERE invite_id = $1")
-                .bind(invite_id)
-                .execute(&self.pool)
-                .await;
+        let summary = Self::join_club_tx(&mut tx, club_id, user_id, nickname, now_secs).await?;
+
+        sqlx::query("UPDATE club_invites SET uses_count = uses_count + 1 WHERE invite_id = $1")
+            .bind(invite_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg increment invite uses: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+
         Ok(summary)
     }
 

@@ -36,8 +36,8 @@ use poker_proto::{
     TableSnapshot, TakenOverByNewDevice, DELTA_RING_BUFFER_CAPACITY,
 };
 use poker_wal::{
-    BoxFuture as WalBoxFuture, SnapshotPolicy, WalEntry, WalError, WalSnapshotRecord, WalStore,
-    WalTableSession,
+    BoxFuture as WalBoxFuture, SnapshotPolicy, WalCipher, WalEntry, WalError, WalSnapshotRecord,
+    WalStore, WalTableSession,
 };
 
 use crate::executor::{block_on, now_ms, now_secs, spawn_task};
@@ -389,6 +389,8 @@ pub struct ActorPorts {
     pub quick_seat_llm: Option<Arc<crate::quick_seat_llm::QuickSeatLlmClient>>,
     /// Optional tournament coordinator callback for tournament child tables.
     pub on_tournament_event: Option<TournamentTableEventHook>,
+    /// Optional at-rest envelope cipher for WAL snapshots.
+    pub wal_cipher: Option<Arc<dyn WalCipher>>,
 }
 
 #[derive(Clone)]
@@ -1149,7 +1151,7 @@ pub fn spawn_recovered_table_actor_with_runtime(
         metadata.table_id,
         recovery_now_ms,
         SnapshotPolicy::default(),
-        None,
+        ports.wal_cipher.as_deref(),
     ))
     .map_err(|e| format!("wal recover failed: {e}"))?;
 
@@ -1247,7 +1249,10 @@ fn spawn_actor_loop(
                             alive_clone.store(false, Ordering::SeqCst);
                             let cur_ms = now_ms();
                             actor.flush_pending_runout_now(cur_ms).await;
-                            let _ = actor.wal.save_snapshot(cur_ms, None).await;
+                            let _ = actor
+                                .wal
+                                .save_snapshot(cur_ms, actor.ports.wal_cipher.as_deref())
+                                .await;
                             let notice = ServerEnvelope::new(
                                 actor.server_seq,
                                 cur_ms,
@@ -1737,13 +1742,14 @@ impl TableActor {
             for uid in connected_uids {
                 let _ = self
                     .wal
-                    .apply_command(
+                    .apply_command_with_cipher(
                         EngineCommand::SetConnectionState {
                             player_id: uid,
                             connected: false,
                             now_ms: recovery_now_ms,
                         },
                         recovery_now_ms,
+                        self.ports.wal_cipher.as_deref(),
                     )
                     .await;
             }
@@ -1754,13 +1760,14 @@ impl TableActor {
             && downtime_ms >= RECOVERY_AUTO_PAUSE_DOWNTIME_MS
             && self
                 .wal
-                .apply_command(
+                .apply_command_with_cipher(
                     EngineCommand::PauseTable {
                         reason: "Server recovered from outage — waiting for players to return"
                             .to_owned(),
                         now_ms: recovery_now_ms,
                     },
                     recovery_now_ms,
+                    self.ports.wal_cipher.as_deref(),
                 )
                 .await
                 .is_ok()
@@ -1809,13 +1816,14 @@ impl TableActor {
             for uid in offline_bot_uids {
                 let _ = self
                     .wal
-                    .apply_command(
+                    .apply_command_with_cipher(
                         EngineCommand::SetConnectionState {
                             player_id: uid,
                             connected: true,
                             now_ms: recovery_now_ms,
                         },
                         recovery_now_ms,
+                        self.ports.wal_cipher.as_deref(),
                     )
                     .await;
             }
@@ -4453,7 +4461,7 @@ impl TableActor {
         let wal_t0 = std::time::Instant::now();
         let mut events = self
             .wal
-            .apply_command(cmd, timestamp_ms)
+            .apply_command_with_cipher(cmd, timestamp_ms, self.ports.wal_cipher.as_deref())
             .await
             .map_err(|e| format!("{e}"))?;
         crate::telemetry::observe_wal_flush_ms(wal_t0.elapsed().as_secs_f64() * 1000.0);
@@ -7872,6 +7880,7 @@ mod tests {
             on_quick_seat_expired: None,
             quick_seat_llm: None,
             on_tournament_event: None,
+            wal_cipher: None,
         };
         let mut actor = TableActor::new(recovered_wal, meta, "node-1".to_owned(), ports, 1);
         actor.recover_on_boot(25_000, true, 23_000).await;
