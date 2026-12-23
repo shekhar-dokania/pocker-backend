@@ -8,6 +8,7 @@ description = "Single-writer TableActor runtime, pure-Rust RFC 6455 binary WebSo
 [dependencies]
 poker-eval = { path = "../poker-eval" }
 poker-core = { path = "../poker-core" }
+poker-tournaments = { path = "../poker-tournaments" }
 poker-proto = { path = "../poker-proto" }
 poker-wal = { path = "../poker-wal" }
 ring = "0.17"

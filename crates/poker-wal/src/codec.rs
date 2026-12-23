@@ -3,9 +3,9 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use poker_core::{
-    apply, BetAction, BombPotRule, Card, ClubId, EngineCommand, GrantId, PreAction, QueuedBombPot,
-    SeatState, ShowMask, TableConfig, TableId, TablePhase, TableState, UserId, Variant,
-    WaitlistEntry,
+    apply, BetAction, BombPotRule, Card, ClubId, EngineCommand, GrantId, PendingBlinds, PreAction,
+    QueuedBombPot, SeatState, ShowMask, TableConfig, TableId, TablePhase, TableState, UserId,
+    Variant, WaitlistEntry,
 };
 
 use crate::crypto::WalCipher;
@@ -16,8 +16,10 @@ const SNAPSHOT_MAGIC_V2: [u8; 4] = *b"PWS2";
 const SNAPSHOT_MAGIC_V3: [u8; 4] = *b"PWS3";
 const SNAPSHOT_MAGIC_V4: [u8; 4] = *b"PWS4";
 const SNAPSHOT_MAGIC_V5: [u8; 4] = *b"PWS5";
+const SNAPSHOT_MAGIC_V6: [u8; 4] = *b"PWS6";
 const WAL_FRAME_MAGIC_V1: [u8; 4] = *b"PWF1";
 const WAL_FRAME_MAGIC_V2: [u8; 4] = *b"PWF2";
+const WAL_FRAME_MAGIC_V3: [u8; 4] = *b"PWF3";
 const MAX_SNAPSHOT_UNCOMPRESSED_LEN: usize = 16 * 1024 * 1024;
 const MAX_COLLECTION_LEN: usize = 65_536;
 
@@ -60,7 +62,7 @@ pub fn encode_snapshot(data: &WalSnapshotData) -> Result<Vec<u8>, WalError> {
         ));
     }
     let mut raw = Vec::new();
-    raw.extend_from_slice(&SNAPSHOT_MAGIC_V5);
+    raw.extend_from_slice(&SNAPSHOT_MAGIC_V6);
     write_u64(&mut raw, data.wal_seq);
     write_u64(&mut raw, data.timestamp_ms);
     write_table_state_base(&mut raw, &data.base_state);
@@ -101,7 +103,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
     let raw = decompress_bytes(body)?;
     let mut cur = Cursor::new(&raw);
     let magic = cur.read_fixed::<4>()?;
-    let version = if magic == SNAPSHOT_MAGIC_V5 {
+    let version = if magic == SNAPSHOT_MAGIC_V6 {
+        6
+    } else if magic == SNAPSHOT_MAGIC_V5 {
         5
     } else if magic == SNAPSHOT_MAGIC_V4 {
         4
@@ -188,7 +192,7 @@ fn snapshot_aad(table_id: TableId, wal_seq: u64) -> [u8; 16] {
 /// Encodes a single [`WalEntry`] into a length-prefixed, CRC32-protected frame.
 pub fn encode_wal_frame(entry: &WalEntry) -> Vec<u8> {
     let mut payload = Vec::new();
-    payload.extend_from_slice(&WAL_FRAME_MAGIC_V2);
+    payload.extend_from_slice(&WAL_FRAME_MAGIC_V3);
     write_u64(&mut payload, entry.table_id.0);
     write_u64(&mut payload, entry.wal_seq);
     write_u64(&mut payload, entry.timestamp_ms);
@@ -276,7 +280,9 @@ pub fn decode_wal_frames(
 fn decode_wal_entry_body(payload: &[u8]) -> Result<WalEntry, WalError> {
     let mut cur = Cursor::new(payload);
     let magic = cur.read_fixed::<4>()?;
-    let version = if magic == WAL_FRAME_MAGIC_V2 {
+    let version = if magic == WAL_FRAME_MAGIC_V3 {
+        6
+    } else if magic == WAL_FRAME_MAGIC_V2 {
         2
     } else if magic == WAL_FRAME_MAGIC_V1 {
         1
@@ -732,6 +738,7 @@ fn write_table_config(buf: &mut Vec<u8>, cfg: &TableConfig) {
     write_u16(buf, cfg.club_pool_bps);
     write_u64(buf, cfg.club_pool_cap_chips);
     write_bool(buf, cfg.club_pool_no_flop_no_drop);
+    write_bool(buf, cfg.tournament_mode);
 }
 
 fn read_table_config(cur: &mut Cursor<'_>, version: u8) -> Result<TableConfig, WalError> {
@@ -775,6 +782,7 @@ fn read_table_config(cur: &mut Cursor<'_>, version: u8) -> Result<TableConfig, W
     } else {
         (0, 0, true)
     };
+    let tournament_mode = if version >= 6 { cur.read_bool()? } else { false };
 
     Ok(TableConfig {
         variant,
@@ -799,6 +807,7 @@ fn read_table_config(cur: &mut Cursor<'_>, version: u8) -> Result<TableConfig, W
         club_pool_bps,
         club_pool_cap_chips,
         club_pool_no_flop_no_drop,
+        tournament_mode,
     })
 }
 
@@ -1098,6 +1107,25 @@ fn write_engine_command(buf: &mut Vec<u8>, cmd: &EngineCommand) {
             write_u8(buf, 22);
             write_u64(buf, *now_ms);
         }
+        EngineCommand::UpdateBlinds {
+            small_blind,
+            big_blind,
+            ante,
+            big_blind_ante,
+            now_ms,
+        } => {
+            write_u8(buf, 23);
+            write_u64(buf, *small_blind);
+            write_u64(buf, *big_blind);
+            write_u64(buf, *ante);
+            write_bool(buf, *big_blind_ante);
+            write_u64(buf, *now_ms);
+        }
+        EngineCommand::SetPauseAfterHand { paused, now_ms } => {
+            write_u8(buf, 24);
+            write_bool(buf, *paused);
+            write_u64(buf, *now_ms);
+        }
     }
 }
 
@@ -1215,6 +1243,17 @@ fn read_engine_command(cur: &mut Cursor<'_>, version: u8) -> Result<EngineComman
         22 => Ok(EngineCommand::ClearFinishedHand {
             now_ms: cur.read_u64()?,
         }),
+        23 => Ok(EngineCommand::UpdateBlinds {
+            small_blind: cur.read_u64()?,
+            big_blind: cur.read_u64()?,
+            ante: cur.read_u64()?,
+            big_blind_ante: cur.read_bool()?,
+            now_ms: cur.read_u64()?,
+        }),
+        24 => Ok(EngineCommand::SetPauseAfterHand {
+            paused: cur.read_bool()?,
+            now_ms: cur.read_u64()?,
+        }),
         other => Err(WalError::CorruptedPayload(format!(
             "invalid EngineCommand tag {other}"
         ))),
@@ -1279,6 +1318,13 @@ fn write_table_state_base(buf: &mut Vec<u8>, state: &TableState) {
         write_i64(buf, net);
     }
     write_u64(buf, state.club_pool_collected);
+    write_opt(buf, state.pending_blinds.as_ref(), |b, pb| {
+        write_u64(b, pb.small_blind);
+        write_u64(b, pb.big_blind);
+        write_u64(b, pb.ante);
+        write_bool(b, pb.big_blind_ante);
+    });
+    write_bool(buf, state.pause_after_hand);
 }
 
 fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState, WalError> {
@@ -1372,6 +1418,20 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
     };
 
     let club_pool_collected = if version >= 5 { cur.read_u64()? } else { 0 };
+    let (pending_blinds, pause_after_hand) = if version >= 6 {
+        let pb = read_opt(cur, |c| {
+            Ok(PendingBlinds {
+                small_blind: c.read_u64()?,
+                big_blind: c.read_u64()?,
+                ante: c.read_u64()?,
+                big_blind_ante: c.read_bool()?,
+            })
+        })?;
+        let pah = cur.read_bool()?;
+        (pb, pah)
+    } else {
+        (None, false)
+    };
 
     Ok(TableState {
         table_id,
@@ -1380,6 +1440,9 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         roe_current_variant,
         roe_orbit_anchor_seat,
         pending_config,
+        pending_blinds,
+        pause_after_hand,
+        hand_starting_stacks: std::collections::BTreeMap::new(),
         phase,
         paused,
         pause_reason,
@@ -1564,6 +1627,7 @@ mod v4_ledger_snapshot_tests {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         };
         let mut state = TableState::new(TableId(99), None, cfg).expect("table");
         let p1 = UserId(1);

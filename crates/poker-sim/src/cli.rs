@@ -531,6 +531,7 @@ fn run_local_interactive(user_id: u64) -> Result<(), String> {
         club_pool_bps: 0,
         club_pool_cap_chips: 0,
         club_pool_no_flop_no_drop: true,
+        tournament_mode: false,
     };
     let mut state =
         TableState::new(TableId(1), Some(ClubId(1)), cfg).map_err(|e| format!("{e}"))?;

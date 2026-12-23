@@ -9,6 +9,7 @@ use poker_proto::{
     NeedsSnapshotResync, ProtoMessage, ServerEnvelope, ServerPayload, SessionNotice,
     SessionNoticeKind, OUTBOUND_SOCKET_QUEUE_BOUND,
 };
+use serde::{Deserialize, Serialize};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
@@ -417,6 +418,33 @@ impl BoundedWsOutbound {
         guard
             .queue
             .push_back(OutboundItem::Frame(WsOpcode::Binary, bytes));
+        cv.notify_one();
+        self.notify.notify_one();
+        true
+    }
+
+    /// Non-blocking enqueue of a UTF-8 JSON text frame (used for Club Tournament events).
+    ///
+    /// Never triggers `NeedsSnapshotResync` overflow clearing of binary table deltas.
+    /// When `critical` is `true`, allows a small headroom beyond `bound` so important events
+    /// such as `TournamentTableMoved` or `TournamentFinished` are not dropped under burst traffic.
+    pub fn push_text(&self, text: &str, critical: bool) -> bool {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().expect("outbound mutex poisoned");
+        if guard.closed {
+            return false;
+        }
+        let max_len = if critical {
+            self.bound.saturating_add(16)
+        } else {
+            self.bound
+        };
+        if guard.queue.len() >= max_len {
+            return false;
+        }
+        guard
+            .queue
+            .push_back(OutboundItem::Frame(WsOpcode::Text, text.as_bytes().to_vec()));
         cv.notify_one();
         self.notify.notify_one();
         true
@@ -866,4 +894,190 @@ pub fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// JSON WebSocket text envelope for Club Tournament real-time events.
+///
+/// Mirrors [`ServerEnvelope`]'s `server_seq` + `server_time_ms` + tagged payload layout
+/// while traveling over `WsOpcode::Text` so existing binary protobuf table clients remain
+/// unaffected.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TournamentWsEnvelope {
+    /// Monotonic tournament event sequence number.
+    pub server_seq: u64,
+    /// Server UTC timestamp in Unix epoch milliseconds.
+    pub server_time_ms: u64,
+    /// Owning tournament ID.
+    pub tournament_id: u64,
+    /// Tagged tournament event (`type` + `payload`).
+    #[serde(flatten)]
+    pub event: TournamentWsEvent,
+}
+
+impl TournamentWsEnvelope {
+    /// Construct a new [`TournamentWsEnvelope`].
+    #[must_use]
+    pub const fn new(
+        server_seq: u64,
+        server_time_ms: u64,
+        tournament_id: u64,
+        event: TournamentWsEvent,
+    ) -> Self {
+        Self {
+            server_seq,
+            server_time_ms,
+            tournament_id,
+            event,
+        }
+    }
+
+    /// Encode this envelope as a compact JSON string.
+    #[must_use]
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+/// Tagged tournament WebSocket server event variants.
+///
+/// **Privacy invariant:** Club Pool fields (`club_pool_chips`, `club_pool_entry_bps`,
+/// `total_buyin_collected`) are NEVER included in broadcast WS payloads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload")]
+pub enum TournamentWsEvent {
+    /// Periodic or state-change tournament HUD clock/blind/field update.
+    TournamentHudUpdate {
+        /// Tournament status (`registering`, `running`, `on_break`, `hand_for_hand`, `paused`, `finished`, `cancelled`).
+        status: String,
+        /// Current 1-based playing level number.
+        current_level: u32,
+        /// Current 0-based index into `blind_levels`.
+        current_level_idx: u32,
+        /// Whether the current level is a break.
+        is_break: bool,
+        /// Current small blind (`0` on break).
+        small_blind: u64,
+        /// Current big blind (`0` on break).
+        big_blind: u64,
+        /// Current ante (`0` if none).
+        ante: u64,
+        /// Whether Big Blind Ante applies.
+        big_blind_ante: bool,
+        /// Next playing small blind (if available).
+        next_small_blind: Option<u64>,
+        /// Next playing big blind (if available).
+        next_big_blind: Option<u64>,
+        /// Next playing ante (if available).
+        next_ante: Option<u64>,
+        /// Next playing BBA flag (if available).
+        next_big_blind_ante: Option<bool>,
+        /// Remaining milliseconds in the current level or break.
+        level_remaining_ms: u64,
+        /// Number of currently seated (active) players.
+        players_remaining: u32,
+        /// Total entries purchased (including re-entries).
+        total_entries: u32,
+        /// Number of currently active child tables.
+        active_tables: u32,
+        /// Average chip stack across remaining players.
+        avg_stack: u64,
+        /// Net virtual prize pool chips (excludes Club Pool and bounty pool).
+        prize_pool_chips: u64,
+        /// Whether late registration is closed.
+        late_reg_closed: bool,
+        /// Whether the tournament is currently on the bubble in Hand-for-Hand mode.
+        hand_for_hand: bool,
+        /// Paid position count.
+        paid_places: u32,
+    },
+    /// Player was moved to a new table/seat during balancing or table break.
+    TournamentTableMoved {
+        /// Moved player user ID.
+        user_id: u64,
+        /// Source child table ID.
+        from_table_id: u64,
+        /// Source seat index.
+        from_seat: u8,
+        /// Destination child table ID.
+        to_table_id: u64,
+        /// Destination table number (1-based).
+        to_table_number: u32,
+        /// Destination seat index.
+        to_seat: u8,
+        /// Current tournament stack preserved across the move.
+        stack_chips: u64,
+        /// Whether the destination table is the Final Table.
+        is_final_table: bool,
+        /// Human-readable reason (`balance`, `table_break`, `final_table`).
+        reason: String,
+    },
+    /// Synchronized tournament break has started.
+    TournamentBreakStarted {
+        /// Break duration in seconds.
+        duration_secs: u64,
+        /// Remaining break time in milliseconds.
+        remaining_ms: u64,
+        /// Whether this break was manually called by a director.
+        manual: bool,
+        /// Message displayed to players.
+        message: String,
+    },
+    /// Synchronized tournament break has ended and play resumed.
+    TournamentBreakEnded {
+        /// Resumed 1-based level number.
+        current_level: u32,
+        /// Small blind for the resumed level.
+        small_blind: u64,
+        /// Big blind for the resumed level.
+        big_blind: u64,
+        /// Ante for the resumed level.
+        ante: u64,
+        /// Big Blind Ante flag for the resumed level.
+        big_blind_ante: bool,
+    },
+    /// Director broadcast announcement (max 160 chars).
+    TournamentAnnouncement {
+        /// Announcement text.
+        message: String,
+        /// Actor user ID of the Club Owner/Manager who sent the announcement.
+        actor_user_id: u64,
+    },
+    /// A player was eliminated (Out) from the tournament.
+    TournamentEliminated {
+        /// Eliminated player user ID.
+        user_id: u64,
+        /// Eliminated player display name.
+        display_name: String,
+        /// Child table ID where elimination occurred.
+        table_id: u64,
+        /// Seat vacated.
+        seat: u8,
+        /// Tentative or final placement (`1` = winner).
+        finish_rank: Option<u32>,
+        /// Sorted user IDs of eliminators.
+        eliminated_by: Vec<u64>,
+        /// Total locked bounty chips awarded across eliminators on this knockout.
+        bounty_locked_chips: u64,
+        /// Total progressive head bounty added across eliminators on this knockout.
+        bounty_head_added_chips: u64,
+        /// Remaining seated players after this elimination.
+        players_remaining: u32,
+        /// Whether the eliminated player is still eligible to re-enter.
+        can_reenter: bool,
+    },
+    /// Tournament finished and final payouts are locked.
+    TournamentFinished {
+        /// Winner user ID.
+        winner_user_id: u64,
+        /// Winner display name.
+        winner_display_name: String,
+        /// Winner chip prize from the virtual prize pool.
+        winner_payout_chips: u64,
+        /// Winner cumulative bounties won (including own retained head bounty).
+        winner_bounties_won_chips: u64,
+        /// Net virtual prize pool chips distributed.
+        prize_pool_chips: u64,
+        /// Total entries purchased (including re-entries).
+        total_entries: u32,
+    },
 }

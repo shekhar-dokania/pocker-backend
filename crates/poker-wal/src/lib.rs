@@ -74,6 +74,7 @@ mod tests {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         }
     }
 
@@ -621,6 +622,7 @@ mod tests {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         };
 
         let policy = SnapshotPolicy {
@@ -1351,5 +1353,212 @@ mod tests {
         assert!(recovered.state().config.club_pool_no_flop_no_drop);
         assert_eq!(recovered.state().club_pool_collected, collected);
         assert!(recovered.state().is_chip_conserved());
+    }
+
+    #[test]
+    fn snapshot_v6_roundtrips_tournament_state() {
+        let store = FaultInjectingWalStore::new();
+        let mut cfg = test_config(false);
+        cfg.tournament_mode = true;
+        cfg.ante = 25;
+        cfg.big_blind_ante = true;
+        let mut session = block_on(WalTableSession::create(
+            store.clone(),
+            TableId(106),
+            Some(ClubId(7)),
+            cfg,
+            1_000,
+            SnapshotPolicy::default(),
+        ))
+        .unwrap();
+
+        block_on(session.apply_command(
+            EngineCommand::SeatPlayer {
+                player_id: UserId(1),
+                display_name: "A".into(),
+                seat: 0,
+                buyin: 5_000,
+                now_ms: 1_010,
+            },
+            1_010,
+        ))
+        .unwrap();
+        block_on(session.apply_command(
+            EngineCommand::SeatPlayer {
+                player_id: UserId(2),
+                display_name: "B".into(),
+                seat: 1,
+                buyin: 5_000,
+                now_ms: 1_020,
+            },
+            1_020,
+        ))
+        .unwrap();
+        block_on(session.apply_command(
+            EngineCommand::SetPauseAfterHand {
+                paused: true,
+                now_ms: 1_025,
+            },
+            1_025,
+        ))
+        .unwrap();
+        // Temporarily clear so hand starts, then stage UpdateBlinds + SetPauseAfterHand mid-hand.
+        block_on(session.apply_command(
+            EngineCommand::SetPauseAfterHand {
+                paused: false,
+                now_ms: 1_026,
+            },
+            1_026,
+        ))
+        .unwrap();
+        block_on(session.apply_command(
+            EngineCommand::StartHand {
+                rng_seed: [0x66; 32],
+                force_bomb_pot: false,
+                now_ms: 1_030,
+            },
+            1_030,
+        ))
+        .unwrap();
+        block_on(session.apply_command(
+            EngineCommand::UpdateBlinds {
+                small_blind: 100,
+                big_blind: 200,
+                ante: 200,
+                big_blind_ante: true,
+                now_ms: 1_040,
+            },
+            1_040,
+        ))
+        .unwrap();
+        block_on(session.apply_command(
+            EngineCommand::SetPauseAfterHand {
+                paused: true,
+                now_ms: 1_050,
+            },
+            1_050,
+        ))
+        .unwrap();
+        assert_eq!(
+            session.state().pending_blinds,
+            Some(poker_core::PendingBlinds {
+                small_blind: 100,
+                big_blind: 200,
+                ante: 200,
+                big_blind_ante: true,
+            })
+        );
+        assert!(session.state().pause_after_hand);
+
+        // Snapshot directly verifies V6 magic ("PWS6") and full state roundtrip.
+        let mut base = session.state().clone();
+        base.hand = None;
+        base.last_hand = None;
+        let direct = WalSnapshotData {
+            wal_seq: 1,
+            timestamp_ms: 1_050,
+            base_state: base,
+            hand_commands: Vec::new(),
+            applied_billing_ticks: std::collections::BTreeSet::new(),
+            applied_ledger_grants: std::collections::BTreeSet::new(),
+            seed_proofs: std::collections::BTreeMap::new(),
+        };
+        let encoded = encode_snapshot(&direct).unwrap();
+        let raw = decompress_bytes(&encoded[..encoded.len() - 4]).unwrap();
+        assert_eq!(&raw[..4], b"PWS6");
+        let decoded = decode_snapshot(&encoded).unwrap();
+        assert!(decoded.base_state.config.tournament_mode);
+        assert_eq!(
+            decoded.base_state.pending_blinds,
+            Some(poker_core::PendingBlinds {
+                small_blind: 100,
+                big_blind: 200,
+                ante: 200,
+                big_blind_ante: true,
+            })
+        );
+        assert!(decoded.base_state.pause_after_hand);
+
+        // Full WAL + snapshot session recovery mid-hand matches exactly.
+        block_on(session.save_snapshot(1_060, None)).unwrap();
+        let expected = session.state().clone();
+        let (recovered, _) = block_on(WalTableSession::recover(
+            store,
+            TableId(106),
+            1_060,
+            SnapshotPolicy::default(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(recovered.state(), &expected);
+        assert!(recovered.state().config.tournament_mode);
+        assert_eq!(
+            recovered.state().pending_blinds,
+            Some(poker_core::PendingBlinds {
+                small_blind: 100,
+                big_blind: 200,
+                ante: 200,
+                big_blind_ante: true,
+            })
+        );
+        assert!(recovered.state().pause_after_hand);
+        assert!(recovered.state().is_chip_conserved());
+
+        // Older V1 snapshot compatibility check defaults tournament fields to false/None/false.
+        let mut v1_payload = Vec::new();
+        v1_payload.extend_from_slice(b"PWF1");
+        v1_payload.extend_from_slice(&77u64.to_le_bytes());
+        v1_payload.extend_from_slice(&1u64.to_le_bytes());
+        v1_payload.extend_from_slice(&1_000u64.to_le_bytes());
+        v1_payload.push(0); // TableCreated
+        v1_payload.push(0); // club_id: None
+        v1_payload.push(0); // Variant::Nlh
+        v1_payload.push(6); // max_seats
+        v1_payload.extend_from_slice(&50u64.to_le_bytes());
+        v1_payload.extend_from_slice(&100u64.to_le_bytes());
+        v1_payload.extend_from_slice(&0u64.to_le_bytes());
+        v1_payload.push(0);
+        v1_payload.extend_from_slice(&1_000u64.to_le_bytes());
+        v1_payload.extend_from_slice(&20_000u64.to_le_bytes());
+        v1_payload.push(0);
+        v1_payload.extend_from_slice(&0u64.to_le_bytes());
+        v1_payload.extend_from_slice(&0u32.to_le_bytes());
+        v1_payload.extend_from_slice(&10_000u64.to_le_bytes());
+        v1_payload.push(0);
+        v1_payload.push(0);
+        v1_payload.push(0);
+        v1_payload.push(0);
+        v1_payload.push(0);
+        let mut v1_snap = Vec::new();
+        v1_snap.extend_from_slice(b"PWS1");
+        v1_snap.extend_from_slice(&2u64.to_le_bytes());
+        v1_snap.extend_from_slice(&2_000u64.to_le_bytes());
+        v1_snap.extend_from_slice(&77u64.to_le_bytes());
+        v1_snap.push(0);
+        v1_snap.extend_from_slice(&v1_payload[30..]);
+        v1_snap.push(0);
+        v1_snap.push(0);
+        v1_snap.push(0);
+        v1_snap.push(0);
+        v1_snap.extend_from_slice(&0u32.to_le_bytes());
+        v1_snap.extend_from_slice(&0u32.to_le_bytes());
+        v1_snap.push(0);
+        v1_snap.extend_from_slice(&0u64.to_le_bytes());
+        v1_snap.extend_from_slice(&1u64.to_le_bytes());
+        v1_snap.push(0);
+        v1_snap.extend_from_slice(&0u32.to_le_bytes());
+        v1_snap.extend_from_slice(&0u64.to_le_bytes());
+        v1_snap.extend_from_slice(&0u64.to_le_bytes());
+        v1_snap.extend_from_slice(&8_000u64.to_le_bytes());
+        v1_snap.extend_from_slice(&45_000u64.to_le_bytes());
+        v1_snap.extend_from_slice(&0u32.to_le_bytes());
+        v1_snap.extend_from_slice(&0u32.to_le_bytes());
+        v1_snap.extend_from_slice(&0u32.to_le_bytes());
+        let mut v1_compressed = compress_bytes(&v1_snap);
+        v1_compressed.extend_from_slice(&crc32(&v1_compressed).to_le_bytes());
+        let dec_v1 = decode_snapshot(&v1_compressed).unwrap();
+        assert!(!dec_v1.base_state.config.tournament_mode);
+        assert_eq!(dec_v1.base_state.pending_blinds, None);
+        assert!(!dec_v1.base_state.pause_after_hand);
     }
 }

@@ -87,6 +87,11 @@ pub struct ProductionExtras {
     pub pg_ledger: Option<Arc<PgLedgerRepo>>,
     /// PostgreSQL remote configuration repository for dynamic `patch_json` overrides.
     pub pg_remote_config: Option<Arc<poker_pg::PgRemoteConfigRepo>>,
+    /// PostgreSQL tournament repository for durable Club Tournaments.
+    pub pg_tournaments: Option<Arc<poker_pg::PgTournamentRepo>>,
+    /// Optional pre-constructed [`TournamentManager`](crate::tournament::TournamentManager)
+    /// (used when `poker-serverd` runs crash recovery before accepting traffic).
+    pub tournament_manager: Option<Arc<crate::tournament::TournamentManager>>,
     /// External readiness probe (e.g. `SELECT 1` on PostgreSQL / NATS / Redis).
     pub readiness_probe: Option<ReadinessProbe>,
     /// In-memory PostgreSQL connection pool stats probe polled on `GET /metrics`.
@@ -117,6 +122,7 @@ struct ApiState {
     social_verifier: Arc<dyn SocialAuthVerifierPort>,
     notification_hub: Arc<NotificationHub>,
     remote_config: Arc<crate::remote_config::RemoteConfigService>,
+    tournaments: Arc<crate::tournament::TournamentManager>,
     rate_limiter: Arc<IpRateLimiter>,
     redeem_limiter: Arc<RedeemRateLimiter>,
 }
@@ -692,14 +698,28 @@ pub fn build_router(
     let notification_hub = extras
         .notification_hub
         .unwrap_or_else(|| Arc::new(NotificationHub::in_memory()));
-    let remote_config = Arc::new(crate::remote_config::RemoteConfigService::new(
-        extras.pg_remote_config,
-    ));
-    let cors = build_cors_layer(&config.cors_allowed_origins);
+    let config_arc = Arc::new(config);
+    let (remote_config, tournaments) = if let Some(tm) = extras.tournament_manager {
+        (tm.remote_config(), tm)
+    } else {
+        let rc = Arc::new(crate::remote_config::RemoteConfigService::new(
+            extras.pg_remote_config,
+        ));
+        let tm = Arc::new(crate::tournament::TournamentManager::new(
+            handle.clone(),
+            Arc::clone(&config_arc),
+            Arc::clone(&rc),
+            Arc::clone(&notification_hub),
+            extras.pg_tournaments,
+            extras.pg_club.clone(),
+        ));
+        (rc, tm)
+    };
+    let cors = build_cors_layer(&config_arc.cors_allowed_origins);
 
     let state = ApiState {
         handle,
-        config: Arc::new(config),
+        config: config_arc,
         prometheus,
         pg_auth: extras.pg_auth,
         pg_club: extras.pg_club,
@@ -712,6 +732,7 @@ pub fn build_router(
         social_verifier,
         notification_hub,
         remote_config,
+        tournaments,
         rate_limiter,
         redeem_limiter,
     };
@@ -769,6 +790,38 @@ pub fn build_router(
             get(list_club_cycle_tables_handler),
         )
         .route("/v1/clubs/{club_id}/tables", get(list_club_tables_handler))
+        .route(
+            "/v1/clubs/{club_id}/tournaments",
+            post(create_club_tournament_handler).get(list_club_tournaments_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/tournaments/{tournament_id}",
+            get(get_club_tournament_lobby_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/tournaments/{tournament_id}/register",
+            post(register_club_tournament_handler).delete(unregister_club_tournament_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/tournaments/{tournament_id}/reenter",
+            post(reenter_club_tournament_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/tournaments/{tournament_id}/rebuy",
+            post(rebuy_club_tournament_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/tournaments/{tournament_id}/addon",
+            post(addon_club_tournament_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/tournaments/{tournament_id}/director",
+            post(director_club_tournament_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/tournaments/{tournament_id}/results",
+            get(get_club_tournament_results_handler),
+        )
         .route(
             "/v1/clubs/{club_id}/ledger/combined",
             post(combined_club_ledger_handler),
@@ -1380,6 +1433,8 @@ async fn metrics_handler(State(state): State<ApiState>) -> impl IntoResponse {
 #[derive(Deserialize)]
 struct WsQuery {
     table_id: Option<String>,
+    tournament_id: Option<u64>,
+    token: Option<String>,
 }
 
 async fn ws_upgrade_handler(
@@ -1388,6 +1443,69 @@ async fn ws_upgrade_handler(
     State(state): State<ApiState>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
+    if let Some(tid) = q.tournament_id {
+        let jwt = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+            .map(str::trim)
+            .or_else(|| q.token.as_deref().map(str::trim))
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Missing bearer token for tournament stream.",
+                )
+            })?;
+        let claims = state
+            .handle
+            .services()
+            .auth
+            .verify_jwt(jwt)
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Invalid session token.",
+                )
+            })?;
+        let club_id = state
+            .tournaments
+            .tournament_club_id(tid as i64)
+            .await
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "tournament_not_found",
+                    "Tournament not found.",
+                )
+            })?;
+        state
+            .handle
+            .services()
+            .clubs
+            .verify_table_join_eligible(AuthClubId(club_id), claims.sub)
+            .await?;
+        let ws = match ws {
+            Ok(up) => up
+                .read_buffer_size(8 * 1024)
+                .write_buffer_size(16 * 1024)
+                .max_write_buffer_size(64 * 1024)
+                .max_message_size(64 * 1024)
+                .max_frame_size(32 * 1024),
+            Err(rej) => {
+                telemetry::inc_ws_upgrade_error("upgrade_rejected");
+                return Ok(rej.into_response());
+            }
+        };
+        let handle = state.handle.clone();
+        let tournaments = Arc::clone(&state.tournaments);
+        let uid = claims.sub.0;
+        return Ok(ws.on_upgrade(move |socket| {
+            handle_tournament_observer_ws(socket, handle, tournaments, tid, uid)
+        }));
+    }
     let target = q
         .table_id
         .as_deref()
@@ -1411,6 +1529,76 @@ async fn ws_upgrade_handler(
     };
     let handle = state.handle.clone();
     Ok(ws.on_upgrade(move |socket| handle_axum_ws(socket, handle)))
+}
+
+async fn handle_tournament_observer_ws(
+    mut socket: WebSocket,
+    handle: ServerHandle,
+    tournaments: Arc<crate::tournament::TournamentManager>,
+    tournament_id: u64,
+    user_id: u64,
+) {
+    let conn_id = handle.allocate_conn_id();
+    let outbound = BoundedWsOutbound::new();
+    crate::telemetry::inc_ws_connections();
+    tournaments
+        .register_observer(tournament_id, conn_id, Some(user_id), outbound.clone())
+        .await;
+    let ping_every = crate::ws::ws_keepalive_interval();
+    let mut ping_interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if !send_ws_or_drop(&mut socket, Message::Ping(Bytes::new()), conn_id.0, None).await {
+                    break;
+                }
+            }
+            outbound_item = outbound.pop_async() => {
+                match outbound_item {
+                    OutboundItem::Frame(WsOpcode::Text, bytes) => {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            if !send_ws_or_drop(&mut socket, Message::Text(text.into()), conn_id.0, None).await {
+                                break;
+                            }
+                        }
+                    }
+                    OutboundItem::Frame(WsOpcode::Ping, data) => {
+                        if !send_ws_or_drop(&mut socket, Message::Ping(data.into()), conn_id.0, None).await {
+                            break;
+                        }
+                    }
+                    OutboundItem::Frame(WsOpcode::Pong, data) => {
+                        if !send_ws_or_drop(&mut socket, Message::Pong(data.into()), conn_id.0, None).await {
+                            break;
+                        }
+                    }
+                    OutboundItem::Frame(_, _) => {}
+                    OutboundItem::Close => {
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            inbound = socket.recv() => {
+                match inbound {
+                    Some(Ok(Message::Ping(data))) => {
+                        outbound.push_control(WsOpcode::Pong, data.to_vec());
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    tournaments
+        .unregister_observer(tournament_id, conn_id)
+        .await;
+    outbound.close();
+    crate::telemetry::dec_ws_connections();
 }
 
 async fn maybe_fly_replay(
@@ -1508,6 +1696,13 @@ async fn handle_axum_ws(mut socket: WebSocket, handle: ServerHandle) {
                     OutboundItem::Frame(WsOpcode::Binary, bytes) => {
                         if !send_ws_or_drop(&mut socket, Message::Binary(bytes.into()), conn_id.0, bound_table.as_ref()).await {
                             break;
+                        }
+                    }
+                    OutboundItem::Frame(WsOpcode::Text, bytes) => {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            if !send_ws_or_drop(&mut socket, Message::Text(text.into()), conn_id.0, bound_table.as_ref()).await {
+                                break;
+                            }
                         }
                     }
                     OutboundItem::Frame(WsOpcode::Ping, data) => {
@@ -4925,6 +5120,7 @@ impl LaunchTableConfigFields {
             club_pool_bps: self.club_pool_bps,
             club_pool_cap_chips: self.club_pool_cap_chips,
             club_pool_no_flop_no_drop: self.club_pool_no_flop_no_drop,
+            tournament_mode: false,
         };
         (cfg, self.region)
     }
@@ -7388,6 +7584,9 @@ async fn get_table_view_handler(
         "seated_players": view.seats.iter().flatten().count(),
         "can_terminate": can_terminate,
         "is_quick_seat": meta.as_ref().is_some_and(|m| m.is_quick_seat),
+        "tournament_id": meta.as_ref().and_then(|m| m.tournament_id),
+        "tournament_name": meta.as_ref().and_then(|m| m.tournament_name.clone()),
+        "is_tournament_mode": view.config.tournament_mode,
     }))
     .into_response())
 }
@@ -9040,6 +9239,7 @@ mod tests {
                     club_pool_bps: 0,
                     club_pool_cap_chips: 0,
                     club_pool_no_flop_no_drop: true,
+                    tournament_mode: false,
                 },
                 region: None,
             })
@@ -9520,4 +9720,254 @@ async fn put_admin_remote_config_handler(
         updated.json_bytes,
     )
         .into_response())
+}
+
+impl From<crate::tournament::TournamentApiError> for ApiError {
+    fn from(err: crate::tournament::TournamentApiError) -> Self {
+        use crate::tournament::TournamentApiError as T;
+        match err {
+            T::Disabled(m) => Self::new(StatusCode::FORBIDDEN, "tournaments_disabled", m),
+            T::Forbidden(m) => Self::new(StatusCode::FORBIDDEN, "forbidden", m),
+            T::NotFound(m) => Self::new(StatusCode::NOT_FOUND, "not_found", m),
+            T::BadRequest(m) => Self::new(StatusCode::BAD_REQUEST, "invalid_input", m),
+            T::Conflict(m) => Self::new(StatusCode::CONFLICT, "conflict", m),
+            T::Billing(m) => {
+                if m.contains("InsufficientCredits") {
+                    Self::new(
+                        StatusCode::PAYMENT_REQUIRED,
+                        "insufficient_credits",
+                        "You don't have enough hosting credits to launch tournament tables.",
+                    )
+                } else {
+                    Self::new(StatusCode::PAYMENT_REQUIRED, "billing_error", m)
+                }
+            }
+            T::Internal(m) => {
+                tracing::error!(error = %m, "tournament internal error");
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "Something went wrong while processing the tournament request.",
+                )
+            }
+        }
+    }
+}
+
+async fn ensure_club_tournament_member(
+    state: &ApiState,
+    club_id: u64,
+    user_id: AuthUserId,
+) -> Result<(), ApiError> {
+    state
+        .handle
+        .services()
+        .clubs
+        .verify_table_join_eligible(AuthClubId(club_id), user_id)
+        .await?;
+    Ok(())
+}
+
+async fn resolve_player_display_name(state: &ApiState, user_id: AuthUserId) -> String {
+    state
+        .handle
+        .services()
+        .auth
+        .get_display_name(user_id)
+        .await
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Player #{}", user_id.0))
+}
+
+async fn create_club_tournament_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    State(state): State<ApiState>,
+    Json(body): Json<crate::tournament::CreateTournamentInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+    if !is_club_owner_or_manager(&state, club_id, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only club owners or managers can create tournaments.",
+        ));
+    }
+    let created = state
+        .tournaments
+        .create_tournament(club_id, claims.sub.0, body)
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn list_club_tournaments_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let list = state
+        .tournaments
+        .list_club_tournaments(club_id, is_director)
+        .await?;
+    Ok((StatusCode::OK, Json(list)))
+}
+
+async fn get_club_tournament_lobby_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let lobby = state
+        .tournaments
+        .get_tournament_lobby(club_id, tournament_id, claims.sub.0, is_director)
+        .await?;
+    Ok((StatusCode::OK, Json(lobby)))
+}
+
+async fn register_club_tournament_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let display_name = resolve_player_display_name(&state, claims.sub).await;
+    let lobby = state
+        .tournaments
+        .register_player(club_id, tournament_id, claims.sub.0, display_name, is_director)
+        .await?;
+    Ok((StatusCode::OK, Json(lobby)))
+}
+
+async fn unregister_club_tournament_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let lobby = state
+        .tournaments
+        .unregister_player(club_id, tournament_id, claims.sub.0, is_director)
+        .await?;
+    Ok((StatusCode::OK, Json(lobby)))
+}
+
+async fn reenter_club_tournament_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let lobby = state
+        .tournaments
+        .reenter_player(club_id, tournament_id, claims.sub.0, is_director)
+        .await?;
+    Ok((StatusCode::OK, Json(lobby)))
+}
+
+async fn rebuy_club_tournament_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let lobby = state
+        .tournaments
+        .rebuy_player(club_id, tournament_id, claims.sub.0, is_director)
+        .await?;
+    Ok((StatusCode::OK, Json(lobby)))
+}
+
+async fn addon_club_tournament_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let lobby = state
+        .tournaments
+        .addon_player(club_id, tournament_id, claims.sub.0, is_director)
+        .await?;
+    Ok((StatusCode::OK, Json(lobby)))
+}
+
+async fn director_club_tournament_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+    Json(body): Json<crate::tournament::DirectorActionInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if !is_club_owner_or_manager(&state, club_id, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only club owners or managers can perform tournament director actions.",
+        ));
+    }
+    let lobby = state
+        .tournaments
+        .director_action(club_id, tournament_id, claims.sub.0, body)
+        .await?;
+    Ok((StatusCode::OK, Json(lobby)))
+}
+
+async fn get_club_tournament_results_handler(
+    headers: HeaderMap,
+    Path((club_id, tournament_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    ensure_club_tournament_member(&state, club_id, claims.sub).await?;
+    let is_director = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let results = state
+        .tournaments
+        .get_tournament_results(club_id, tournament_id, is_director)
+        .await?;
+    Ok((StatusCode::OK, Json(results)))
 }

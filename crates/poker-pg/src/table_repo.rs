@@ -99,6 +99,8 @@ struct TableConfigDto {
     club_pool_cap_chips: u64,
     #[serde(default = "default_true")]
     club_pool_no_flop_no_drop: bool,
+    #[serde(default)]
+    tournament_mode: bool,
 }
 
 impl From<&TableConfig> for TableConfigDto {
@@ -129,6 +131,7 @@ impl From<&TableConfig> for TableConfigDto {
             club_pool_bps: c.club_pool_bps,
             club_pool_cap_chips: c.club_pool_cap_chips,
             club_pool_no_flop_no_drop: c.club_pool_no_flop_no_drop,
+            tournament_mode: c.tournament_mode,
         }
     }
 }
@@ -167,6 +170,7 @@ impl From<TableConfigDto> for TableConfig {
             club_pool_bps: d.club_pool_bps,
             club_pool_cap_chips: d.club_pool_cap_chips,
             club_pool_no_flop_no_drop: d.club_pool_no_flop_no_drop,
+            tournament_mode: d.tournament_mode,
         }
     }
 }

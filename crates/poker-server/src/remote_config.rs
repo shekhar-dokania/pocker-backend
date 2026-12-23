@@ -24,6 +24,27 @@ pub const REMOTE_CONFIG_KEY: &str = "global";
 /// Default cache TTL for materialized remote config JSON.
 pub const REMOTE_CONFIG_CACHE_TTL: Duration = Duration::from_secs(30);
 
+/// Remote feature gate and capacity limits for Club Tournaments (Multi-Table MTT & SNG).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteTournamentsConfig {
+    /// Master enable flag for Club Tournaments (`false` by default).
+    pub enabled: bool,
+    /// Maximum players allowed per tournament (`90` by default).
+    pub max_players: u16,
+    /// Maximum child tables allowed per tournament (`10` by default).
+    pub max_tables_per_tournament: u16,
+}
+
+impl Default for RemoteTournamentsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_players: 90,
+            max_tables_per_tournament: 10,
+        }
+    }
+}
+
 /// Materialized remote configuration response snapshot.
 #[derive(Debug, Clone)]
 pub struct CachedRemoteConfig {
@@ -71,6 +92,19 @@ impl RemoteConfigService {
         let mut guard = self.cache.write().await;
         *guard = Some(built.clone());
         built
+    }
+
+    /// Returns the effective [`RemoteTournamentsConfig`] from the cached remote configuration.
+    pub async fn tournaments_config(&self, config: &ServerConfig) -> RemoteTournamentsConfig {
+        let cached = self.get_cached(config).await;
+        let Ok(doc) = serde_json::from_slice::<Value>(&cached.json_bytes) else {
+            return RemoteTournamentsConfig::default();
+        };
+        let Some(t_val) = doc.get("tournaments") else {
+            return RemoteTournamentsConfig::default();
+        };
+        serde_json::from_value::<RemoteTournamentsConfig>(t_val.clone())
+            .unwrap_or_default()
     }
 
     /// Persists a new JSON merge-patch object and immediately refreshes the cache.
@@ -390,6 +424,11 @@ pub fn build_base_remote_config_json(
                 "timebank_chips": [1, 2, 3, 5],
                 "disconnect_grace_secs": [30, 60]
             }
+        },
+        "tournaments": {
+            "enabled": false,
+            "max_players": 90,
+            "max_tables_per_tournament": 10
         },
         "limits": {
             "hand_history_page_size": 50,

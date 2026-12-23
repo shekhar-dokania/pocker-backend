@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use poker_eval::{Card, Deck};
 
 use crate::types::{
-    BetAction, ClubId, CompletedHandRecord, GrantId, HandId, HandTimelineEntry, PlayerView, Pot,
-    PreAction, ProjectedHoleCards, SeatView, StraddleKind, Street, TableConfig, TableId,
-    TablePhase, UserId, Variant, DEFAULT_RATHOLE_COOLDOWN_MS, DEFAULT_RIT_OFFER_MS,
+    BetAction, ClubId, CompletedHandRecord, GrantId, HandId, HandTimelineEntry, PendingBlinds,
+    PlayerView, Pot, PreAction, ProjectedHoleCards, SeatView, StraddleKind, Street, TableConfig,
+    TableId, TablePhase, UserId, Variant, DEFAULT_RATHOLE_COOLDOWN_MS, DEFAULT_RIT_OFFER_MS,
     DEFAULT_WAITLIST_CLAIM_MS,
 };
 
@@ -238,6 +238,12 @@ pub struct TableState {
     pub roe_orbit_anchor_seat: Option<u8>,
     /// Pending rules update deferred until the next hand boundary.
     pub pending_config: Option<TableConfig>,
+    /// Staged blind/ante level update applied before the next hand deals.
+    pub pending_blinds: Option<PendingBlinds>,
+    /// When `true`, blocks `StartHand` / auto-deal between hands until cleared.
+    pub pause_after_hand: bool,
+    /// Starting stack of each participant at the beginning of the current/most recent hand.
+    pub hand_starting_stacks: BTreeMap<UserId, u64>,
     /// Current lifecycle phase.
     pub phase: TablePhase,
     /// Whether the table is paused.
@@ -302,6 +308,9 @@ impl TableState {
             roe_current_variant,
             roe_orbit_anchor_seat: None,
             pending_config: None,
+            pending_blinds: None,
+            pause_after_hand: false,
+            hand_starting_stacks: BTreeMap::new(),
             phase: TablePhase::WaitingForHand,
             paused: false,
             pause_reason: None,

@@ -3807,6 +3807,7 @@ mod tests {
                 club_pool_bps: 0,
                 club_pool_cap_chips: 0,
                 club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
             };
             let mut state = TableState::new(TableId(999), None, cfg).unwrap();
             let mut bots = QuickSeatBotController::new([7u8; 32], &QUICK_SEAT_PERSONAS[..5], 2_000);
@@ -4066,6 +4067,7 @@ mod tests {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         }
     }
 
@@ -4353,6 +4355,7 @@ mod tests {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         };
         let mut state = TableState::new(TableId(77), None, cfg.clone()).unwrap();
         let _ = apply(
@@ -4482,6 +4485,7 @@ mod tests {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         };
         let mut state = TableState::new(TableId(77), None, cfg).unwrap();
         let hero_uid = UserId(42);

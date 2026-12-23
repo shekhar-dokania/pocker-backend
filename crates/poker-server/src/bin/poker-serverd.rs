@@ -108,8 +108,13 @@ async fn async_main() {
     }
 
     let pg_tables_for_restore = extras.pg_tables.clone();
+    let pg_tournaments_for_restore = extras.pg_tournaments.clone();
+    let pg_club_for_restore = extras.pg_club.clone();
+    let pg_remote_config_for_restore = extras.pg_remote_config.clone();
+    let notification_hub_for_restore = extras.notification_hub.clone();
+    let config_for_tournaments = Arc::new(config.clone());
     let grace_secs = config.shutdown_grace_secs;
-    let (handle, runner) = match PokerServer::prepare_production(config, services, extras) {
+    let (handle, mut runner) = match PokerServer::prepare_production(config, services, extras) {
         Ok(pair) => pair,
         Err(e) => {
             tracing::error!(error = %e, "failed to prepare PokerServer");
@@ -161,6 +166,32 @@ async fn async_main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if let Some(pg_tournaments) = pg_tournaments_for_restore {
+        let rc = Arc::new(poker_server::remote_config::RemoteConfigService::new(
+            pg_remote_config_for_restore,
+        ));
+        let hub = notification_hub_for_restore
+            .unwrap_or_else(|| Arc::new(NotificationHub::in_memory()));
+        let tm = Arc::new(poker_server::TournamentManager::new(
+            handle.clone(),
+            config_for_tournaments,
+            rc,
+            hub,
+            Some(pg_tournaments),
+            pg_club_for_restore,
+        ));
+        match tm.recover_from_pg().await {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, "recovered active club tournaments from PostgreSQL");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to recover active club tournaments");
+            }
+        }
+        runner.set_tournament_manager(tm);
     }
 
     let handle = match runner.spawn() {
@@ -387,6 +418,7 @@ async fn build_production_services(
         });
 
         let pg_remote_config = Arc::new(PgRemoteConfigRepo::new(pool.clone()));
+        let pg_tournaments = Arc::new(poker_pg::PgTournamentRepo::new(pool.clone()));
         let extras = ProductionExtras {
             prometheus: None,
             pg_auth: Some(pg_auth),
@@ -394,6 +426,8 @@ async fn build_production_services(
             pg_tables: Some(pg_tables),
             pg_ledger: Some(pg_ledger),
             pg_remote_config: Some(pg_remote_config),
+            pg_tournaments: Some(pg_tournaments),
+            tournament_manager: None,
             readiness_probe: Some(readiness),
             pg_pool_stats: Some(pg_pool_stats),
             redis_leases,

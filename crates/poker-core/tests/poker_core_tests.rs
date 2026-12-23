@@ -31,6 +31,7 @@ fn base_config(variant: Variant) -> TableConfig {
         club_pool_bps: 0,
         club_pool_cap_chips: 0,
         club_pool_no_flop_no_drop: true,
+        tournament_mode: false,
     }
 }
 
@@ -1211,6 +1212,7 @@ fn randomized_property_100k_hands_conservation_and_redaction() {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         };
 
         let mut state = TableState::new(TableId(999), Some(ClubId(1)), cfg).unwrap();

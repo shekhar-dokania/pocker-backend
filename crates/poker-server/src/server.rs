@@ -300,6 +300,15 @@ pub struct ProductionServerRunner {
 }
 
 impl ProductionServerRunner {
+    /// Attach a pre-recovered [`TournamentManager`](crate::tournament::TournamentManager)
+    /// so the HTTP/WS router shares the exact recovered coordinator and remote-config service.
+    pub fn set_tournament_manager(
+        &mut self,
+        tm: Arc<crate::tournament::TournamentManager>,
+    ) {
+        self.extras.tournament_manager = Some(tm);
+    }
+
     /// Bind the TCP listener and spawn the production Axum gateway task.
     pub fn spawn(mut self) -> Result<ServerHandle, ServerError> {
         let listener = block_on(TcpListener::bind(&self.config.bind_addr))
@@ -678,6 +687,8 @@ impl ServerHandle {
             room_code: None,
             created_at_ms: t_ms,
             is_quick_seat: false,
+            tournament_id: None,
+            tournament_name: None,
         };
 
         let actor_handle = spawn_new_table_actor(
@@ -769,6 +780,8 @@ impl ServerHandle {
             room_code: Some(room_code.clone()),
             created_at_ms: t_ms,
             is_quick_seat: false,
+            tournament_id: None,
+            tournament_name: None,
         };
 
         let actor_handle = spawn_new_table_actor(
@@ -983,6 +996,7 @@ impl ServerHandle {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         };
 
         let meta = TableMetadata {
@@ -996,6 +1010,8 @@ impl ServerHandle {
             room_code: None,
             created_at_ms: t_ms,
             is_quick_seat: true,
+            tournament_id: None,
+            tournament_name: None,
         };
 
         let mut ports = self.actor_ports();
@@ -1237,6 +1253,8 @@ impl ServerHandle {
             room_code: rec.room_code.clone(),
             created_at_ms: rec.created_at_ms,
             is_quick_seat: rec.is_quick_seat,
+            tournament_id: None,
+            tournament_name: None,
         };
         let pending_chip_requests: Vec<PendingChipRequest> =
             serde_json::from_value(rec.pending_chip_requests_json.clone()).unwrap_or_default();
@@ -1776,6 +1794,120 @@ impl ServerHandle {
         let _ = tokio::time::timeout(timeout, drain_fut).await;
     }
 
+    /// Launch a tournament child table billed to `creator_user_id` (`1 credit / active table-hour`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_tournament_table_async(
+        &self,
+        club_id: ClubId,
+        creator_user_id: UserId,
+        tournament_id: u64,
+        tournament_name: String,
+        table_number: u32,
+        config: TableConfig,
+        hook: crate::actor::TournamentTableEventHook,
+    ) -> Result<(TableId, TableActorHandle), ServerError> {
+        let table_id = TableId(self.next_table_id.fetch_add(1, Ordering::SeqCst));
+        let region = self.services.default_region.clone();
+        let ts_secs = now_secs();
+
+        self.services
+            .billing
+            .preflight_table_launch(LaunchBillingCheck {
+                owner_id: poker_billing::UserId::from(creator_user_id.0.to_string()),
+                launched_by: poker_billing::UserId::from(creator_user_id.0.to_string()),
+                club_id: Some(poker_billing::ClubId::from(club_id.0.to_string())),
+                table_id: poker_billing::TableId::from(table_id.0.to_string()),
+                tier: TableTier::Standard,
+                region: Some(RegionId::from(region.clone())),
+                timestamp_secs: ts_secs,
+            })
+            .await
+            .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+
+        let t_ms = now_ms();
+        self.services
+            .directory
+            .acquire_lease(table_id, &region, &self.services.primary_node_id, t_ms)
+            .map_err(|e| ServerError::Routing(format!("{e}")))?;
+
+        if let Some(leases) = &self.redis_leases {
+            let acquired = leases
+                .acquire_lease(table_id, &self.services.primary_node_id)
+                .await
+                .map_err(ServerError::Routing)?;
+            if acquired.is_none() {
+                return Err(ServerError::Routing(format!(
+                    "table {} lease held by another node in Redis",
+                    table_id.0
+                )));
+            }
+        }
+
+        let table_name = format!("{tournament_name} - Table {table_number}");
+        let meta = TableMetadata {
+            table_id,
+            table_name: table_name.clone(),
+            club_id: Some(club_id),
+            owner_id: creator_user_id,
+            launched_by: creator_user_id,
+            tier: TableTier::Standard,
+            region: region.clone(),
+            room_code: None,
+            created_at_ms: t_ms,
+            is_quick_seat: false,
+            tournament_id: Some(tournament_id),
+            tournament_name: Some(tournament_name),
+        };
+
+        let mut ports = self.actor_ports();
+        ports.on_tournament_event = Some(hook);
+
+        let actor_handle = spawn_new_table_actor(
+            self.services.wal.clone(),
+            meta.clone(),
+            config.clone(),
+            self.services.primary_node_id.clone(),
+            ports,
+        )
+        .map_err(ServerError::Wal)?;
+
+        if let Some(pg_tables) = &self.pg_tables {
+            let rec = poker_pg::PersistedTableRecord {
+                table_id,
+                table_name,
+                club_id: Some(club_id),
+                owner_id: creator_user_id,
+                launched_by: creator_user_id,
+                tier: TableTier::Standard,
+                region,
+                room_code: None,
+                config,
+                created_at_ms: t_ms,
+                status: "Active".to_owned(),
+                terminated_at_ms: None,
+                pending_terminate: false,
+                pending_chip_requests_json: serde_json::Value::Array(Vec::new()),
+                next_chip_request_id: 1,
+                is_quick_seat: false,
+                club_pool_collected: 0,
+            };
+            let _ = pg_tables.save_table(&rec).await;
+        }
+
+        let mut guard = self.registry.write().expect("registry rwlock poisoned");
+        guard.table_meta.insert(table_id, meta);
+        guard.tables.insert(table_id, actor_handle.clone());
+        drop(guard);
+        self.spawn_lease_heartbeat(table_id);
+        crate::telemetry::record_tables_active(self.active_table_count());
+        Ok((table_id, actor_handle))
+    }
+
+    /// Look up a live table actor handle by `table_id` (public wrapper for tournament recovery).
+    pub fn get_table_actor(&self, table_id: TableId) -> Result<TableActorHandle, ServerError> {
+        self.get_actor(table_id)
+    }
+
     /// Look up a live table actor handle by `table_id`.
     pub(crate) fn get_actor(&self, table_id: TableId) -> Result<TableActorHandle, ServerError> {
         self.registry
@@ -1858,6 +1990,7 @@ impl ServerHandle {
             avatars: Arc::clone(&self.services.avatars),
             on_quick_seat_expired: None,
             quick_seat_llm: self.services.quick_seat_llm.clone(),
+            on_tournament_event: None,
         }
     }
 }

@@ -8,6 +8,9 @@ use crate::types::{
     TimelineEventKind, UserId, Variant,
 };
 
+/// `(eligible_seats, winner_player_ids)` for a single settled pot slice.
+pub type PotWinners = (Vec<u8>, Vec<UserId>);
+
 /// Compute virtual play-chip Club Pool deduction for a completed hand after uncalled bets are returned.
 pub fn compute_club_pool_deduction(config: &TableConfig, total_pot: u64, saw_flop: bool) -> u64 {
     if config.club_pool_bps == 0
@@ -245,14 +248,15 @@ pub fn distribute_amount_clockwise(
 }
 
 /// Award all pots uncontested to the single non-folded survivor (no showdown).
-/// Returns the virtual play chips deducted into the Club Pool for this hand.
+/// Returns `(pool_deducted, pot_winners)` where each `pot_winners` entry records
+/// `(eligible_seats, winner_player_ids)` for each settled pot.
 pub fn settle_uncontested(
     config: &TableConfig,
     seats: &mut [Option<SeatState>],
     hand: &mut HandState,
     winner_seat: u8,
     events: &mut Vec<EngineEvent>,
-) -> u64 {
+) -> (u64, Vec<PotWinners>) {
     if let Some(ev) = return_uncalled_bet(seats) {
         events.push(ev);
     }
@@ -271,6 +275,7 @@ pub fn settle_uncontested(
         .unwrap_or(UserId(0));
 
     let mut awards = Vec::new();
+    let mut pot_winners = Vec::new();
     for (pot_idx, pot) in hand.pots.iter().enumerate() {
         if pot.amount == 0 {
             continue;
@@ -278,6 +283,7 @@ pub fn settle_uncontested(
         if let Some(s) = seats[winner_seat as usize].as_mut() {
             s.stack += pot.amount;
         }
+        pot_winners.push((pot.eligible_seats.clone(), vec![winner_id]));
         awards.push(PotAwardDetail {
             pot_index: pot_idx,
             board_index: 0,
@@ -300,12 +306,13 @@ pub fn settle_uncontested(
     if !awards.is_empty() {
         events.push(EngineEvent::PotsAwarded { awards });
     }
-    pool_deducted
+    (pool_deducted, pot_winners)
 }
 
 /// Evaluate showdown across 1 or 2 boards (`board_a`, optional `board_b`), update `revealed_mask`
 /// according to showdown reveal/muck rules, and distribute all pots with odd-chip splits.
-/// Returns the virtual play chips deducted into the Club Pool for this hand.
+/// Returns `(pool_deducted, pot_winners)` where each `pot_winners` entry records
+/// `(eligible_seats, winner_player_ids)` for each settled pot.
 pub fn settle_showdown(
     config: &TableConfig,
     variant: Variant,
@@ -314,7 +321,7 @@ pub fn settle_showdown(
     hand: &mut HandState,
     all_in_runout: bool,
     events: &mut Vec<EngineEvent>,
-) -> u64 {
+) -> (u64, Vec<PotWinners>) {
     if let Some(ev) = return_uncalled_bet(seats) {
         events.push(ev);
     }
@@ -357,6 +364,7 @@ pub fn settle_showdown(
 
     // Award each pot across 1 or 2 boards.
     let mut awards = Vec::new();
+    let mut pot_winners = Vec::new();
     let mut won_any_pot_seats: Vec<u8> = Vec::new();
     let split_two_boards = boards.len() == 2;
 
@@ -364,6 +372,7 @@ pub fn settle_showdown(
         if pot.amount == 0 || pot.eligible_seats.is_empty() {
             continue;
         }
+        let mut winners_for_pot: Vec<UserId> = Vec::new();
         if split_two_boards {
             // Odd chip from halving the pot goes to Board A (index 0).
             let half_a = (pot.amount / 2) + (pot.amount % 2);
@@ -382,6 +391,7 @@ pub fn settle_showdown(
                     if let Some(s) = seats[seat as usize].as_mut() {
                         s.stack += amt;
                         let player_id = s.player_id;
+                        winners_for_pot.push(player_id);
                         if !won_any_pot_seats.contains(&seat) {
                             won_any_pot_seats.push(seat);
                         }
@@ -413,6 +423,7 @@ pub fn settle_showdown(
                 if let Some(s) = seats[seat as usize].as_mut() {
                     s.stack += amt;
                     let player_id = s.player_id;
+                    winners_for_pot.push(player_id);
                     if !won_any_pot_seats.contains(&seat) {
                         won_any_pot_seats.push(seat);
                     }
@@ -435,6 +446,9 @@ pub fn settle_showdown(
                 }
             }
         }
+        winners_for_pot.sort_unstable();
+        winners_for_pot.dedup();
+        pot_winners.push((pot.eligible_seats.clone(), winners_for_pot));
     }
 
     // Determine which seats reveal their hole cards vs muck at showdown:
@@ -497,7 +511,7 @@ pub fn settle_showdown(
     if !awards.is_empty() {
         events.push(EngineEvent::PotsAwarded { awards });
     }
-    pool_deducted
+    (pool_deducted, pot_winners)
 }
 
 fn best_seats_for_pot(eligible: &[u8], evals: &[(u8, EvaluatedHand)]) -> Vec<u8> {
@@ -581,6 +595,7 @@ mod club_pool_tests {
             club_pool_bps: bps,
             club_pool_cap_chips: cap,
             club_pool_no_flop_no_drop: no_flop_no_drop,
+            tournament_mode: false,
         }
     }
 

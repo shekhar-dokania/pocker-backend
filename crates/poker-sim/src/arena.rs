@@ -193,6 +193,7 @@ fn build_table_config(idx: usize, seats: u8) -> TableConfig {
         club_pool_bps: 0,
         club_pool_cap_chips: 0,
         club_pool_no_flop_no_drop: true,
+        tournament_mode: false,
     }
 }
 
@@ -915,6 +916,7 @@ pub fn run_club_to_export_acceptance_flow() -> Result<ClubAcceptanceSummary, Str
         club_pool_bps: 0,
         club_pool_cap_chips: 0,
         club_pool_no_flop_no_drop: true,
+        tournament_mode: false,
     };
     let template = clubs
         .save_table_template(

@@ -102,6 +102,10 @@ pub struct TableMetadata {
     /// When `true`, this is an ephemeral Quick Seat table with server-side opponents,
     /// zero billing, zero Postgres persistence, and bounded in-memory hand history.
     pub is_quick_seat: bool,
+    /// Owning Club Tournament ID when this table is a tournament child table.
+    pub tournament_id: Option<u64>,
+    /// Owning Club Tournament name when this table is a tournament child table.
+    pub tournament_name: Option<String>,
 }
 
 /// One player session row in a table-level ledger (either live seated or closed).
@@ -270,6 +274,78 @@ pub type TableRuntimeStateHook = Arc<
         + Sync,
 >;
 
+/// Structured lifecycle events emitted by a tournament child [`TableActor`] to `TournamentManager`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TournamentTableEvent {
+    /// A player busted at the end of a hand (emitted in TDA descending `starting_stack` order).
+    PlayerEliminated {
+        /// Child table ID.
+        table_id: TableId,
+        /// Owning tournament ID.
+        tournament_id: u64,
+        /// Eliminated player user ID.
+        player_id: UserId,
+        /// Seat vacated.
+        seat: u8,
+        /// Sorted, deduplicated eliminator user IDs.
+        eliminated_by: Vec<UserId>,
+        /// Starting stack of the eliminated player at hand start.
+        starting_stack: u64,
+        /// Completed hand ID.
+        hand_id: u64,
+    },
+    /// A hand finished on a tournament child table (emitted after any `PlayerEliminated` events from the same hand).
+    HandCompleted {
+        /// Child table ID.
+        table_id: TableId,
+        /// Owning tournament ID.
+        tournament_id: u64,
+        /// Completed hand ID.
+        hand_id: u64,
+        /// Current `(seat, user_id, stack)` snapshot after elimination/flush.
+        seated: Vec<(u8, UserId, u64)>,
+        /// Whether `pause_after_hand` is currently set on this table.
+        pause_after_hand: bool,
+    },
+    /// Table is idle between hands with `pause_after_hand` active (safe for synchronized break / Hand-for-Hand).
+    PausedBetweenHands {
+        /// Child table ID.
+        table_id: TableId,
+        /// Owning tournament ID.
+        tournament_id: u64,
+    },
+}
+
+/// Callback invoked by tournament child [`TableActor`]s when eliminations, hand completions, or breaks settle.
+pub type TournamentTableEventHook = Arc<dyn Fn(TournamentTableEvent) + Send + Sync>;
+
+/// Snapshot of a tournament child table's live state used by `TournamentManager`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TournamentChildTableState {
+    /// Child table ID.
+    pub table_id: TableId,
+    /// Current hand counter (`0` before first hand).
+    pub hand_number: u64,
+    /// Whether a hand or staged all-in runout is active.
+    pub hand_in_progress: bool,
+    /// Whether the table is paused.
+    pub paused: bool,
+    /// Whether `pause_after_hand` is set.
+    pub pause_after_hand: bool,
+    /// Optional current big blind seat index.
+    pub current_bb_seat: Option<u8>,
+    /// Current table small blind.
+    pub small_blind: u64,
+    /// Current table big blind.
+    pub big_blind: u64,
+    /// Current table ante.
+    pub ante: u64,
+    /// Current table Big Blind Ante flag.
+    pub big_blind_ante: bool,
+    /// Currently seated `(seat, user_id, display_name, stack)` rows.
+    pub seats: Vec<(u8, UserId, String, u64)>,
+}
+
 /// Runtime actor state restored from `active_tables` alongside WAL replay.
 #[derive(Clone, Debug, Default)]
 pub struct RecoveredRuntimeState {
@@ -311,6 +387,8 @@ pub struct ActorPorts {
     pub on_quick_seat_expired: Option<Arc<dyn Fn(TableId) + Send + Sync>>,
     /// Optional async LLM client for organic Quick Seat opponent chat.
     pub quick_seat_llm: Option<Arc<crate::quick_seat_llm::QuickSeatLlmClient>>,
+    /// Optional tournament coordinator callback for tournament child tables.
+    pub on_tournament_event: Option<TournamentTableEventHook>,
 }
 
 #[derive(Clone)]
@@ -550,6 +628,38 @@ pub enum ActorInput {
     InspectQuickSeatMatchState {
         /// Reply channel.
         reply: oneshot::Sender<QuickSeatMatchInfo>,
+    },
+    /// Attach tournament metadata and event hook (used on launch and crash recovery).
+    AttachTournament {
+        /// Owning tournament ID.
+        tournament_id: u64,
+        /// Owning tournament display name.
+        tournament_name: String,
+        /// Event callback into `TournamentManager`.
+        hook: TournamentTableEventHook,
+    },
+    /// Remove a player between hands for tournament table balancing/break without recording cash ledger drift.
+    MoveOutTournamentPlayer {
+        /// Player to remove from this table.
+        user_id: UserId,
+        /// Command timestamp in milliseconds.
+        now_ms: u64,
+        /// Reply returning `(stack_chips, display_name)`.
+        reply: oneshot::Sender<Result<(u64, String), String>>,
+    },
+    /// Inspect live tournament child table state.
+    InspectTournamentTableState {
+        /// Reply channel.
+        reply: oneshot::Sender<TournamentChildTableState>,
+    },
+    /// Push a UTF-8 JSON text frame (tournament event) to connected clients on this table.
+    BroadcastText {
+        /// Encoded JSON payload.
+        text: String,
+        /// Optional recipient filter (`None` broadcasts to all connected sockets on this table).
+        target_user_id: Option<UserId>,
+        /// Whether this frame should use critical queue headroom.
+        critical: bool,
     },
 }
 
@@ -840,6 +950,138 @@ impl TableActorHandle {
             .map_err(|_| "table actor offline".to_owned())?;
         rx.await
             .map_err(|_| "table actor dropped quick seat match state reply".to_owned())
+    }
+
+    /// Attach tournament metadata and event callback (used on launch and crash recovery).
+    pub fn attach_tournament(
+        &self,
+        tournament_id: u64,
+        tournament_name: String,
+        hook: TournamentTableEventHook,
+    ) {
+        let _ = self.tx.send(ActorInput::AttachTournament {
+            tournament_id,
+            tournament_name,
+            hook,
+        });
+    }
+
+    /// Send `EngineCommand::UpdateBlinds` to this table actor.
+    pub async fn update_blinds_async(
+        &self,
+        small_blind: u64,
+        big_blind: u64,
+        ante: u64,
+        big_blind_ante: bool,
+        now_ms: u64,
+    ) -> Result<Vec<EngineEvent>, String> {
+        self.apply_command_async(
+            EngineCommand::UpdateBlinds {
+                small_blind,
+                big_blind,
+                ante,
+                big_blind_ante,
+                now_ms,
+            },
+            now_ms,
+        )
+        .await
+    }
+
+    /// Send `EngineCommand::SetPauseAfterHand` to this table actor.
+    pub async fn set_pause_after_hand_async(
+        &self,
+        paused: bool,
+        now_ms: u64,
+    ) -> Result<Vec<EngineEvent>, String> {
+        self.apply_command_async(EngineCommand::SetPauseAfterHand { paused, now_ms }, now_ms)
+            .await
+    }
+
+    /// Seat a tournament player directly with their exact tournament chip stack.
+    pub async fn seat_tournament_player_async(
+        &self,
+        player_id: UserId,
+        display_name: String,
+        seat: u8,
+        stack: u64,
+        now_ms: u64,
+    ) -> Result<Vec<EngineEvent>, String> {
+        self.apply_command_async(
+            EngineCommand::SeatPlayer {
+                player_id,
+                display_name,
+                seat,
+                buyin: stack,
+                now_ms,
+            },
+            now_ms,
+        )
+        .await
+    }
+
+    /// Grant tournament chips (e.g. rebuy or add-on) to a seated player without ledger drift.
+    pub async fn apply_tournament_stack_grant_async(
+        &self,
+        player_id: UserId,
+        amount: u64,
+        grant_id: GrantId,
+        now_ms: u64,
+    ) -> Result<Vec<EngineEvent>, String> {
+        self.apply_command_async(
+            EngineCommand::ApplyStackGrant {
+                player_id,
+                amount,
+                grant_id,
+                now_ms,
+            },
+            now_ms,
+        )
+        .await
+    }
+
+    /// Remove a player between hands for a tournament balancing/break move, returning `(stack, display_name)`.
+    pub async fn remove_tournament_player_for_move_async(
+        &self,
+        user_id: UserId,
+        now_ms: u64,
+    ) -> Result<(u64, String), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::MoveOutTournamentPlayer {
+                user_id,
+                now_ms,
+                reply,
+            })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped tournament move reply".to_owned())?
+    }
+
+    /// Fetch a snapshot of live tournament child table state.
+    pub async fn inspect_tournament_table_state_async(
+        &self,
+    ) -> Result<TournamentChildTableState, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorInput::InspectTournamentTableState { reply })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped tournament table state reply".to_owned())
+    }
+
+    /// Push a UTF-8 JSON text frame (tournament event) to connected clients on this table.
+    pub fn broadcast_tournament_text(
+        &self,
+        text: String,
+        target_user_id: Option<UserId>,
+        critical: bool,
+    ) {
+        let _ = self.tx.send(ActorInput::BroadcastText {
+            text,
+            target_user_id,
+            critical,
+        });
     }
 }
 
@@ -1149,6 +1391,8 @@ struct TableActor {
     last_quick_seat_billing_ms: u64,
     /// Weak handle to this actor's inbox so async background tasks can deliver results safely.
     self_tx: Option<tokio_mpsc::WeakUnboundedSender<ActorInput>>,
+    /// Users whose next `PlayerStoodUp` must not emit cash-game ledger closes (tournament moves/removals).
+    suppress_ledger_close: HashSet<UserId>,
 }
 
 /// Outcome of joining a real player into a shared Quick Seat table.
@@ -1454,6 +1698,7 @@ impl TableActor {
             quick_seat_player_meters: HashMap::new(),
             last_quick_seat_billing_ms: init_ms,
             self_tx: None,
+            suppress_ledger_close: HashSet::new(),
         }
     }
 
@@ -1680,12 +1925,17 @@ impl TableActor {
     }
 
     fn eligible_non_leaving_count(&self) -> usize {
+        let is_tourney = self.wal.state().config.tournament_mode;
         self.wal
             .state()
             .seats
             .iter()
             .flatten()
-            .filter(|s| s.stack > 0 && s.connected && !s.sitting_out && !s.leaving_after_hand)
+            .filter(|s| {
+                s.stack > 0
+                    && !s.leaving_after_hand
+                    && (is_tourney || (s.connected && !s.sitting_out))
+            })
             .count()
     }
 
@@ -1696,6 +1946,7 @@ impl TableActor {
             && self.wal.state().hand_counter > 0
             && self.wal.state().hand.is_none()
             && !self.wal.state().paused
+            && !self.wal.state().pause_after_hand
             && !self.pending_terminate
             && self.eligible_non_leaving_count() >= 2
         {
@@ -1766,7 +2017,7 @@ impl TableActor {
             }
             return;
         }
-        if self.wal.state().paused || self.pending_terminate {
+        if self.wal.state().paused || self.wal.state().pause_after_hand || self.pending_terminate {
             if let Some(tx) = reply {
                 let _ = tx.send(Err("TablePaused".to_owned()));
             }
@@ -2315,29 +2566,33 @@ impl TableActor {
                 closed_at_ms: Some(t_ms),
             };
             if let Some(cid) = self.metadata.club_id {
-                let session_id = SessionId(self.last_wal_session_id);
-                self.last_wal_session_id += 1;
-                let tx_id = TransferId(
-                    (self.metadata.table_id.0 << 32) ^ (session_id.0 << 16) ^ player_id.0,
-                );
-                let _ = self
-                    .ports
-                    .ledger
-                    .close_player_session(PlayerSessionClose {
-                        transfer_id: tx_id,
-                        session_id,
-                        club_id: poker_ledger::ClubId(cid.0),
-                        table_id: poker_ledger::TableId(self.metadata.table_id.0),
-                        user_id: poker_ledger::UserId(player_id.0),
-                        chips_in: Some(chips_in),
-                        chips_out,
-                        hands_played,
-                        closed_at: t_ms,
-                    })
-                    .await;
+                if self.metadata.tournament_id.is_none() {
+                    let session_id = SessionId(self.last_wal_session_id);
+                    self.last_wal_session_id += 1;
+                    let tx_id = TransferId(
+                        (self.metadata.table_id.0 << 32) ^ (session_id.0 << 16) ^ player_id.0,
+                    );
+                    let _ = self
+                        .ports
+                        .ledger
+                        .close_player_session(PlayerSessionClose {
+                            transfer_id: tx_id,
+                            session_id,
+                            club_id: poker_ledger::ClubId(cid.0),
+                            table_id: poker_ledger::TableId(self.metadata.table_id.0),
+                            user_id: poker_ledger::UserId(player_id.0),
+                            chips_in: Some(chips_in),
+                            chips_out,
+                            hands_played,
+                            closed_at: t_ms,
+                        })
+                        .await;
+                }
             }
-            self.closed_table_sessions.push(entry.clone());
-            flushed.push(entry);
+            if self.metadata.tournament_id.is_none() {
+                self.closed_table_sessions.push(entry.clone());
+                flushed.push(entry);
+            }
         }
 
         let all_sessions = self.closed_table_sessions.clone();
@@ -2574,11 +2829,127 @@ impl TableActor {
             ActorInput::InspectQuickSeatMatchState { reply } => {
                 let _ = reply.send(self.build_quick_seat_match_info());
             }
+            ActorInput::AttachTournament {
+                tournament_id,
+                tournament_name,
+                hook,
+            } => {
+                self.metadata.tournament_id = Some(tournament_id);
+                self.metadata.tournament_name = Some(tournament_name);
+                self.ports.on_tournament_event = Some(hook);
+            }
+            ActorInput::MoveOutTournamentPlayer {
+                user_id,
+                now_ms,
+                reply,
+            } => {
+                let res = self.move_out_tournament_player(user_id, now_ms).await;
+                let _ = reply.send(res);
+            }
+            ActorInput::InspectTournamentTableState { reply } => {
+                let _ = reply.send(self.build_tournament_table_state());
+            }
+            ActorInput::BroadcastText {
+                text,
+                target_user_id,
+                critical,
+            } => {
+                for client in self.clients.values() {
+                    if target_user_id.is_none_or(|uid| uid == client.user_id) {
+                        client.outbound.push_text(&text, critical);
+                    }
+                }
+            }
             ActorInput::RequestTerminate { .. }
             | ActorInput::CrashImmediately
             | ActorInput::Shutdown
             | ActorInput::FlushAndShutdown { .. } => {}
         }
+    }
+
+    fn build_tournament_table_state(&self) -> TournamentChildTableState {
+        let state = self.wal.state();
+        let seats = state
+            .seats
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let s = slot.as_ref()?;
+                let name = self
+                    .player_display_names
+                    .get(&s.player_id)
+                    .filter(|n| !n.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| s.display_name.clone());
+                Some((idx as u8, s.player_id, name, s.stack.saturating_add(s.pending_topup)))
+            })
+            .collect();
+        TournamentChildTableState {
+            table_id: self.metadata.table_id,
+            hand_number: state.hand_counter,
+            hand_in_progress: state.hand.is_some() || self.pending_runout.is_some(),
+            paused: state.paused,
+            pause_after_hand: state.pause_after_hand,
+            current_bb_seat: state.hand.as_ref().and_then(|h| h.bb_seat),
+            small_blind: state.config.small_blind,
+            big_blind: state.config.big_blind,
+            ante: state.config.ante,
+            big_blind_ante: state.config.big_blind_ante,
+            seats,
+        }
+    }
+
+    async fn move_out_tournament_player(
+        &mut self,
+        user_id: UserId,
+        t_ms: u64,
+    ) -> Result<(u64, String), String> {
+        if !self.wal.state().config.tournament_mode {
+            return Err("not a tournament table".to_owned());
+        }
+        if self.wal.state().hand.is_some() || self.pending_runout.is_some() {
+            return Err("hand_in_progress".to_owned());
+        }
+        let Some(display_name) = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .find(|s| s.player_id == user_id)
+            .map(|s| {
+                self.player_display_names
+                    .get(&user_id)
+                    .filter(|n| !n.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| s.display_name.clone())
+            })
+        else {
+            return Err("player_not_seated".to_owned());
+        };
+        self.suppress_ledger_close.insert(user_id);
+        let res = self
+            .apply_and_broadcast(
+                EngineCommand::ManagerKick {
+                    player_id: user_id,
+                    expected_seat: None,
+                    now_ms: t_ms,
+                },
+                t_ms,
+            )
+            .await;
+        self.suppress_ledger_close.remove(&user_id);
+        let events = res?;
+        let stack = events
+            .iter()
+            .find_map(|ev| match ev {
+                EngineEvent::PlayerStoodUp {
+                    player_id, cashout, ..
+                } if *player_id == user_id => Some(*cashout),
+                _ => None,
+            })
+            .unwrap_or(0);
+        Ok((stack, display_name))
     }
 
     fn submit_chip_request(
@@ -4069,6 +4440,10 @@ impl TableActor {
 
         let is_explicit_sit_out = matches!(cmd, EngineCommand::SetSitOut { .. });
         let is_tick_cmd = matches!(cmd, EngineCommand::Tick { .. });
+        let set_pause_after_hand_val = match &cmd {
+            EngineCommand::SetPauseAfterHand { paused, .. } => Some(*paused),
+            _ => None,
+        };
         let wal_t0 = std::time::Instant::now();
         let mut events = self
             .wal
@@ -4219,6 +4594,7 @@ impl TableActor {
                     | EngineEvent::StandUpDeferred { .. }
                     | EngineEvent::PreActionCleared { .. }
                     | EngineEvent::FinishedHandCleared
+                    | EngineEvent::PlayerEliminated { .. }
             )
         });
         if needs_snapshot {
@@ -4252,6 +4628,80 @@ impl TableActor {
             if let Some((reason, zero_balance)) = self.meter.pending_pause_after_hand.take() {
                 self.pause_with_notice(reason, zero_balance, timestamp_ms)
                     .await;
+            }
+        }
+
+        if let Some(paused) = set_pause_after_hand_val {
+            if paused {
+                self.auto_deal_deadline_ms = None;
+                self.post_hand_cleanup_deadline_ms = None;
+            } else if !self.wal.state().paused
+                && !self.pending_terminate
+                && self.wal.state().hand.is_none()
+            {
+                self.maybe_arm_auto_deal(timestamp_ms);
+            }
+        }
+
+        if let (Some(tournament_id), Some(hook)) = (
+            self.metadata.tournament_id,
+            self.ports.on_tournament_event.clone(),
+        ) {
+            let mut completed_hand_id: Option<u64> = None;
+            for ev in &events {
+                match ev {
+                    EngineEvent::PlayerEliminated {
+                        player_id,
+                        seat,
+                        eliminated_by,
+                        starting_stack,
+                        hand_id,
+                    } => {
+                        hook(TournamentTableEvent::PlayerEliminated {
+                            table_id: self.metadata.table_id,
+                            tournament_id,
+                            player_id: *player_id,
+                            seat: *seat,
+                            eliminated_by: eliminated_by.clone(),
+                            starting_stack: *starting_stack,
+                            hand_id: *hand_id,
+                        });
+                    }
+                    EngineEvent::HandCompleted(rec) => {
+                        completed_hand_id = Some(rec.hand_id.0);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(hand_id) = completed_hand_id {
+                let seated = self
+                    .wal
+                    .state()
+                    .seats
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        let s = slot.as_ref()?;
+                        Some((idx as u8, s.player_id, s.stack.saturating_add(s.pending_topup)))
+                    })
+                    .collect();
+                hook(TournamentTableEvent::HandCompleted {
+                    table_id: self.metadata.table_id,
+                    tournament_id,
+                    hand_id,
+                    seated,
+                    pause_after_hand: self.wal.state().pause_after_hand,
+                });
+            }
+            if self.wal.state().pause_after_hand
+                && self.wal.state().hand.is_none()
+                && self.pending_runout.is_none()
+                && (completed_hand_id.is_some() || set_pause_after_hand_val == Some(true))
+            {
+                hook(TournamentTableEvent::PausedBetweenHands {
+                    table_id: self.metadata.table_id,
+                    tournament_id,
+                });
             }
         }
 
@@ -4390,35 +4840,39 @@ impl TableActor {
                     is_seated: false,
                     closed_at_ms: Some(t_ms),
                 };
-                self.closed_table_sessions.push(entry.clone());
-                if let Some(hook) = &self.ports.on_session_closed {
-                    hook(self.metadata.table_id, self.metadata.club_id, entry).await;
-                }
-                if let Some(cid) = self.metadata.club_id {
-                    let session_id = SessionId(self.last_wal_session_id);
-                    self.last_wal_session_id += 1;
-                    let tx_id = TransferId(
-                        (self.metadata.table_id.0 << 32) ^ (session_id.0 << 16) ^ player_id.0,
-                    );
-                    let _ = self
-                        .ports
-                        .ledger
-                        .close_player_session(PlayerSessionClose {
-                            transfer_id: tx_id,
-                            session_id,
-                            club_id: poker_ledger::ClubId(cid.0),
-                            table_id: poker_ledger::TableId(self.metadata.table_id.0),
-                            user_id: poker_ledger::UserId(player_id.0),
-                            chips_in: Some(chips_in),
-                            chips_out,
-                            hands_played,
-                            closed_at: t_ms,
-                        })
-                        .await;
-                    let _ = self
-                        .wal
-                        .record_ledger_grant(poker_wal::TransferId(tx_id.0), t_ms)
-                        .await;
+                let skip_ledger = self.metadata.tournament_id.is_some()
+                    || self.suppress_ledger_close.contains(player_id);
+                if !skip_ledger {
+                    self.closed_table_sessions.push(entry.clone());
+                    if let Some(hook) = &self.ports.on_session_closed {
+                        hook(self.metadata.table_id, self.metadata.club_id, entry).await;
+                    }
+                    if let Some(cid) = self.metadata.club_id {
+                        let session_id = SessionId(self.last_wal_session_id);
+                        self.last_wal_session_id += 1;
+                        let tx_id = TransferId(
+                            (self.metadata.table_id.0 << 32) ^ (session_id.0 << 16) ^ player_id.0,
+                        );
+                        let _ = self
+                            .ports
+                            .ledger
+                            .close_player_session(PlayerSessionClose {
+                                transfer_id: tx_id,
+                                session_id,
+                                club_id: poker_ledger::ClubId(cid.0),
+                                table_id: poker_ledger::TableId(self.metadata.table_id.0),
+                                user_id: poker_ledger::UserId(player_id.0),
+                                chips_in: Some(chips_in),
+                                chips_out,
+                                hands_played,
+                                closed_at: t_ms,
+                            })
+                            .await;
+                        let _ = self
+                            .wal
+                            .record_ledger_grant(poker_wal::TransferId(tx_id.0), t_ms)
+                            .await;
+                    }
                 }
                 self.record_human_activity(t_ms);
                 if self.metadata.is_quick_seat
@@ -4868,14 +5322,15 @@ impl TableActor {
                     self.post_hand_cleanup_deadline_ms = None;
                     self.terminate_deadline_ms =
                         Some(t_ms.saturating_add(TERMINATE_POST_HAND_DELAY_MS));
-                } else if self.consecutive_afk_hands >= MAX_CONSECUTIVE_AFK_HANDS
+                } else if !self.wal.state().config.tournament_mode
+                    && self.consecutive_afk_hands >= MAX_CONSECUTIVE_AFK_HANDS
                     && !self.wal.state().paused
                 {
                     self.auto_deal_deadline_ms = None;
                     self.post_hand_cleanup_deadline_ms = None;
                     self.meter.pending_pause_after_hand =
                         Some((INACTIVITY_PAUSE_REASON.to_owned(), false));
-                } else if !self.wal.state().paused {
+                } else if !self.wal.state().paused && !self.wal.state().pause_after_hand {
                     let deal_delay_ms = if record.is_run_it_twice {
                         AUTO_DEAL_AFTER_RIT_DELAY_MS
                     } else {
@@ -4945,6 +5400,7 @@ impl TableActor {
             EngineEvent::FinishedHandCleared => {
                 self.post_hand_cleanup_deadline_ms = None;
             }
+            EngineEvent::PlayerEliminated { .. } => {}
             EngineEvent::RulesUpdated { .. } => {
                 let notice = ServerEnvelope::new(
                     self.server_seq,
@@ -6235,6 +6691,7 @@ impl TableActor {
             && self.pending_seed_ceremony.is_none()
             && self.wal.state().hand.is_none()
             && !self.wal.state().paused
+            && !self.wal.state().pause_after_hand
             && !self.pending_terminate
         {
             if self.metadata.is_quick_seat && !self.quick_seat_human_ready(cur_ms) {
@@ -6296,6 +6753,7 @@ impl TableActor {
 
         // Auto-pause if all players at the table have been inactive for the configured duration.
         if !self.metadata.is_quick_seat
+            && !self.wal.state().config.tournament_mode
             && self.pending_runout.is_none()
             && !self.wal.state().paused
             && !self.pending_terminate
@@ -7296,6 +7754,7 @@ mod tests {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         };
         let mut session = WalTableSession::create(
             SharedWalStore(wal_store.clone()),
@@ -7381,6 +7840,8 @@ mod tests {
             room_code: None,
             created_at_ms: 1_000,
             is_quick_seat: true,
+            tournament_id: None,
+            tournament_name: None,
         };
         let ports = ActorPorts {
             clubs: services.clubs,
@@ -7395,6 +7856,7 @@ mod tests {
             avatars: services.avatars,
             on_quick_seat_expired: None,
             quick_seat_llm: None,
+            on_tournament_event: None,
         };
         let mut actor = TableActor::new(recovered_wal, meta, "node-1".to_owned(), ports, 1);
         actor.recover_on_boot(25_000, true, 23_000).await;

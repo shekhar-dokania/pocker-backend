@@ -59,6 +59,7 @@ fn default_cfg(variant: Variant) -> TableConfig {
         club_pool_bps: 0,
         club_pool_cap_chips: 0,
         club_pool_no_flop_no_drop: true,
+        tournament_mode: false,
     }
 }
 

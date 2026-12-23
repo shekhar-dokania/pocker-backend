@@ -222,6 +222,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "club_pool",
                     include_str!("../../../migrations/0026_club_pool.sql"),
                 ),
+                (
+                    27,
+                    "club_tournaments",
+                    include_str!("../../../migrations/0027_club_tournaments.sql"),
+                ),
             ];
             Ok(files
                 .iter()

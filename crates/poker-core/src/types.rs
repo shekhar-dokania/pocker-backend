@@ -167,6 +167,22 @@ pub struct TableConfig {
     pub club_pool_cap_chips: u64,
     /// When `true` (default), no Club Pool deduction occurs on hands ending before a flop is dealt.
     pub club_pool_no_flop_no_drop: bool,
+    /// When `true`, enforces tournament table invariants (no player stand-up, no straddles, no Run It Twice,
+    /// sitting-out seats stay dealt in, and busted seats emit `PlayerEliminated` and are vacated).
+    pub tournament_mode: bool,
+}
+
+/// Staged blind and ante level update awaiting the next hand boundary.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PendingBlinds {
+    /// Next small blind amount in chips.
+    pub small_blind: u64,
+    /// Next big blind amount in chips.
+    pub big_blind: u64,
+    /// Next per-player ante (or Big Blind Ante amount when `big_blind_ante` is `true`).
+    pub ante: u64,
+    /// When `true`, only the big blind posts `ante` as dead money.
+    pub big_blind_ante: bool,
 }
 
 impl TableConfig {
@@ -531,6 +547,26 @@ pub enum EngineCommand {
         /// Command timestamp in milliseconds.
         now_ms: u64,
     },
+    /// Update blinds and ante (applied immediately between hands, or staged in `pending_blinds` mid-hand).
+    UpdateBlinds {
+        /// Next small blind amount in chips.
+        small_blind: u64,
+        /// Next big blind amount in chips.
+        big_blind: u64,
+        /// Next per-player ante (or Big Blind Ante amount when `big_blind_ante` is `true`).
+        ante: u64,
+        /// When `true`, only the big blind posts `ante` as dead money.
+        big_blind_ante: bool,
+        /// Command timestamp in milliseconds.
+        now_ms: u64,
+    },
+    /// Set or clear the `pause_after_hand` flag (blocks `StartHand` / auto-deal between hands while `true`).
+    SetPauseAfterHand {
+        /// When `true`, block starting new hands once between hands until cleared with `false`.
+        paused: bool,
+        /// Command timestamp in milliseconds.
+        now_ms: u64,
+    },
 }
 
 /// Pot award entry emitted when a pot slice is distributed.
@@ -839,6 +875,19 @@ pub enum EngineEvent {
     },
     /// Completed showdown felt cleared back to `WaitingForHand`.
     FinishedHandCleared,
+    /// Player finished a tournament-mode hand with zero chips and their seat was vacated.
+    PlayerEliminated {
+        /// Eliminated player ID.
+        player_id: UserId,
+        /// Vacated seat index.
+        seat: u8,
+        /// Sorted, deduplicated winner IDs of the pot(s) that eliminated this player.
+        eliminated_by: Vec<UserId>,
+        /// Player's stack at the start of the hand (used for TDA simultaneous-bust tie-breaking).
+        starting_stack: u64,
+        /// Hand ID in which the player was eliminated.
+        hand_id: u64,
+    },
 }
 
 /// Errors returned by `apply`.

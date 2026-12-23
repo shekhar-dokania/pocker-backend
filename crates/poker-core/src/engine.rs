@@ -2,15 +2,17 @@
 
 use poker_eval::{plo_max_street_bet, Card, Deck};
 
-use crate::pots::{rebuild_pots, return_uncalled_bet, settle_showdown, settle_uncontested};
+use crate::pots::{
+    rebuild_pots, return_uncalled_bet, settle_showdown, settle_uncontested, PotWinners,
+};
 use crate::state::{
     HandState, LastHandContext, QueuedBombPot, RatholeRecord, RitOfferState, SeatState, TableState,
     TurnTimerState, WaitlistEntry,
 };
 use crate::types::{
     BetAction, BombPotRule, CompletedHandRecord, EngineCommand, EngineError, EngineEvent,
-    HandId, HandParticipantRecord, HandTimelineEntry, PreAction, ShowMask, StraddleKind, Street,
-    TableConfig, TablePhase, TimelineEventKind, UserId, Variant,
+    HandId, HandParticipantRecord, HandTimelineEntry, PendingBlinds, PreAction, ShowMask,
+    StraddleKind, Street, TableConfig, TablePhase, TimelineEventKind, UserId, Variant,
     CONSECUTIVE_TIMEOUTS_FOR_SITOUT, OFFLINE_HANDS_FOR_SITOUT,
 };
 
@@ -29,6 +31,11 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             seat_player(state, player_id, display_name, seat, buyin, false, now_ms, &mut events)?;
         }
         EngineCommand::StandUp { player_id, now_ms } => {
+            if state.config.tournament_mode {
+                return Err(EngineError::InvalidAction(
+                    "stand up is disabled in tournament mode",
+                ));
+            }
             expire_waitlist_offers(state, now_ms, &mut events);
             stand_up(state, player_id, now_ms, &mut events)?;
         }
@@ -43,7 +50,11 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                 .seats
                 .iter()
                 .flatten()
-                .filter(|s| s.connected && !s.sitting_out && !s.leaving_after_hand && s.stack > 0)
+                .filter(|s| {
+                    !s.leaving_after_hand
+                        && s.stack > 0
+                        && (state.config.tournament_mode || (s.connected && !s.sitting_out))
+                })
                 .count();
             if let Some(s) = state.seats[seat_idx as usize].as_mut() {
                 if !sitting_out && s.leaving_after_hand {
@@ -77,6 +88,11 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             enabled,
             now_ms: _,
         } => {
+            if state.config.tournament_mode {
+                return Err(EngineError::InvalidAction(
+                    "straddles are disabled in tournament mode",
+                ));
+            }
             let seat_idx = find_player_seat(state, player_id)
                 .ok_or(EngineError::PlayerNotSeated(player_id))?;
             if let Some(s) = state.seats[seat_idx as usize].as_mut() {
@@ -111,6 +127,11 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             display_name,
             now_ms,
         } => {
+            if state.config.tournament_mode {
+                return Err(EngineError::InvalidAction(
+                    "waitlist is disabled in tournament mode",
+                ));
+            }
             expire_waitlist_offers(state, now_ms, &mut events);
             if find_player_seat(state, player_id).is_some() {
                 return Err(EngineError::PlayerAlreadySeated(player_id));
@@ -138,6 +159,11 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
             buyin,
             now_ms,
         } => {
+            if state.config.tournament_mode {
+                return Err(EngineError::InvalidAction(
+                    "waitlist is disabled in tournament mode",
+                ));
+            }
             expire_waitlist_offers(state, now_ms, &mut events);
             let pos = state
                 .waitlist
@@ -390,6 +416,27 @@ pub fn apply(state: &mut TableState, cmd: EngineCommand) -> Result<Vec<EngineEve
                 events.push(EngineEvent::FinishedHandCleared);
             }
         }
+        EngineCommand::UpdateBlinds {
+            small_blind,
+            big_blind,
+            ante,
+            big_blind_ante,
+            now_ms: _,
+        } => {
+            update_blinds(
+                state,
+                PendingBlinds {
+                    small_blind,
+                    big_blind,
+                    ante,
+                    big_blind_ante,
+                },
+                &mut events,
+            )?;
+        }
+        EngineCommand::SetPauseAfterHand { paused, now_ms: _ } => {
+            state.pause_after_hand = paused;
+        }
     }
     Ok(events)
 }
@@ -621,7 +668,7 @@ fn stand_up(
             *entry = entry.saturating_add(session_net);
             *entry
         };
-        if cumulative_net > 0 {
+        if !state.config.tournament_mode && cumulative_net > 0 {
             record_rathole_exit(state, player_id, cashout, now_ms);
         }
         events.push(EngineEvent::PlayerStoodUp {
@@ -796,14 +843,14 @@ fn start_hand(
     now_ms: u64,
     events: &mut Vec<EngineEvent>,
 ) -> Result<(), EngineError> {
-    if state.paused {
+    if state.paused || state.pause_after_hand {
         return Err(EngineError::TablePaused);
     }
     if state.hand.is_some() {
         return Err(EngineError::HandInProgress);
     }
 
-    // Flush leaving seats, pending topups, and pending rule updates at hand boundary.
+    // Flush leaving seats, pending topups, pending rule updates, and pending blind updates at hand boundary.
     flush_between_hands(state, now_ms, events);
 
     let max_seats = state.config.max_seats;
@@ -813,7 +860,11 @@ fn start_hand(
         .enumerate()
         .filter_map(|(idx, slot)| {
             slot.as_ref()
-                .filter(|s| s.connected && !s.sitting_out && !s.leaving_after_hand && s.stack > 0)
+                .filter(|s| {
+                    !s.leaving_after_hand
+                        && s.stack > 0
+                        && (state.config.tournament_mode || (s.connected && !s.sitting_out))
+                })
                 .map(|_| idx as u8)
         })
         .collect();
@@ -937,10 +988,12 @@ fn start_hand(
     } else {
         state.active_variant()
     };
+    state.hand_starting_stacks.clear();
     for &seat_idx in &participants {
         if let Some(s) = state.seats[seat_idx as usize].as_mut() {
             s.in_hand = true;
             s.hand_starting_stack = s.stack;
+            state.hand_starting_stacks.insert(s.player_id, s.stack);
             s.session_hands_played = s.session_hands_played.saturating_add(1);
             match active_var {
                 Variant::Nlh | Variant::Roe => {
@@ -1105,7 +1158,9 @@ fn start_hand(
         (sb, bb)
     };
 
-    let straddle: Option<(u8, StraddleKind)> = if participants.len() >= 3 {
+    let straddle: Option<(u8, StraddleKind)> = if !state.config.tournament_mode
+        && participants.len() >= 3
+    {
         let straddle_amt = state.config.big_blind.saturating_mul(2);
         let mississippi_ok = state.config.allow_mississippi_straddle
             && state.seats[dealer_seat as usize]
@@ -1343,7 +1398,7 @@ fn flush_between_hands(state: &mut TableState, now_ms: u64, events: &mut Vec<Eng
                     *entry = entry.saturating_add(session_net);
                     *entry
                 };
-                if cumulative_net > 0 {
+                if !state.config.tournament_mode && cumulative_net > 0 {
                     record_rathole_exit(state, removed.player_id, cashout, now_ms);
                 }
                 events.push(EngineEvent::PlayerStoodUp {
@@ -1369,6 +1424,44 @@ fn flush_between_hands(state: &mut TableState, now_ms: u64, events: &mut Vec<Eng
     if let Some(next_cfg) = state.pending_config.take() {
         apply_new_config(state, next_cfg, events);
     }
+    if let Some(blinds) = state.pending_blinds.take() {
+        apply_new_blinds(state, blinds, events);
+    }
+}
+
+fn update_blinds(
+    state: &mut TableState,
+    blinds: PendingBlinds,
+    events: &mut Vec<EngineEvent>,
+) -> Result<(), EngineError> {
+    if blinds.big_blind == 0 {
+        return Err(EngineError::InvalidConfig("big_blind must be > 0"));
+    }
+    if blinds.small_blind > blinds.big_blind {
+        return Err(EngineError::InvalidConfig(
+            "small_blind must be <= big_blind",
+        ));
+    }
+    if state.hand.is_some() {
+        state.pending_blinds = Some(blinds);
+    } else {
+        apply_new_blinds(state, blinds, events);
+    }
+    Ok(())
+}
+
+fn apply_new_blinds(
+    state: &mut TableState,
+    blinds: PendingBlinds,
+    events: &mut Vec<EngineEvent>,
+) {
+    state.config.small_blind = blinds.small_blind;
+    state.config.big_blind = blinds.big_blind;
+    state.config.ante = blinds.ante;
+    state.config.big_blind_ante = blinds.big_blind_ante;
+    events.push(EngineEvent::RulesUpdated {
+        config: state.config.clone(),
+    });
 }
 
 fn apply_new_config(state: &mut TableState, next_cfg: TableConfig, events: &mut Vec<EngineEvent>) {
@@ -2094,13 +2187,14 @@ fn finish_betting_round_inner(
                 None => return,
             };
             let ended_early_no_showdown = hand.street != Street::River;
-            let pool_deducted =
+            let (pool_deducted, pot_winners) =
                 settle_uncontested(&state.config, &mut state.seats, &mut hand, winner_seat, events);
             state.club_pool_collected = state.club_pool_collected.saturating_add(pool_deducted);
             complete_hand(
                 state,
                 hand,
                 ended_early_no_showdown,
+                &pot_winners,
                 now_ms,
                 events,
             );
@@ -2148,7 +2242,7 @@ fn finish_betting_round_inner(
         } else {
             state.active_variant()
         };
-        let pool_deducted = settle_showdown(
+        let (pool_deducted, pot_winners) = settle_showdown(
             &state.config,
             hand_variant,
             state.config.max_seats,
@@ -2158,14 +2252,15 @@ fn finish_betting_round_inner(
             events,
         );
         state.club_pool_collected = state.club_pool_collected.saturating_add(pool_deducted);
-        complete_hand(state, hand, false, now_ms, events);
+        complete_hand(state, hand, false, &pot_winners, now_ms, events);
         return;
     }
 
     // Check if <= 1 non-folded player still has chips to bet (all-in runout).
     if players_with_chips(&state.seats) <= 1 {
         let cards_needed = 5usize.saturating_sub(board_len);
-        let can_rit = state.config.allow_run_it_twice
+        let can_rit = !state.config.tournament_mode
+            && state.config.allow_run_it_twice
             && !is_double_board
             && cards_needed > 0
             && state
@@ -2280,6 +2375,11 @@ fn respond_rit(
     now_ms: u64,
     events: &mut Vec<EngineEvent>,
 ) -> Result<(), EngineError> {
+    if state.config.tournament_mode {
+        return Err(EngineError::InvalidAction(
+            "run it twice is disabled in tournament mode",
+        ));
+    }
     if state.paused {
         return Err(EngineError::TablePaused);
     }
@@ -2401,7 +2501,7 @@ fn run_out_and_settle(
     } else {
         state.active_variant()
     };
-    let pool_deducted = settle_showdown(
+    let (pool_deducted, pot_winners) = settle_showdown(
         &state.config,
         hand_variant,
         state.config.max_seats,
@@ -2411,16 +2511,18 @@ fn run_out_and_settle(
         events,
     );
     state.club_pool_collected = state.club_pool_collected.saturating_add(pool_deducted);
-    complete_hand(state, hand, false, now_ms, events);
+    complete_hand(state, hand, false, &pot_winners, now_ms, events);
 }
 
 fn complete_hand(
     state: &mut TableState,
     hand: HandState,
     ended_early_no_showdown: bool,
+    pot_winners: &[PotWinners],
     now_ms: u64,
     events: &mut Vec<EngineEvent>,
 ) {
+    let hand_id_u64 = hand.hand_id.0;
     let participants: Vec<HandParticipantRecord> = state
         .seats
         .iter()
@@ -2479,8 +2581,81 @@ fn complete_hand(
 
     events.push(EngineEvent::HandCompleted(record));
 
-    // Flush leaving seats, pending topups, and pending rule updates immediately at hand end.
+    if state.config.tournament_mode {
+        emit_tournament_eliminations(state, hand_id_u64, pot_winners, events);
+    }
+
+    // Flush leaving seats, pending topups, pending rule updates, and pending blind updates immediately at hand end.
     flush_between_hands(state, now_ms, events);
+}
+
+fn emit_tournament_eliminations(
+    state: &mut TableState,
+    hand_id: u64,
+    pot_winners: &[PotWinners],
+    events: &mut Vec<EngineEvent>,
+) {
+    let mut busted: Vec<(u8, UserId, u64)> = Vec::new();
+    for (idx, slot) in state.seats.iter().enumerate() {
+        if let Some(s) = slot.as_ref() {
+            if s.in_hand && s.stack == 0 && s.pending_topup == 0 {
+                let starting_stack = state
+                    .hand_starting_stacks
+                    .get(&s.player_id)
+                    .copied()
+                    .unwrap_or(s.hand_starting_stack);
+                busted.push((idx as u8, s.player_id, starting_stack));
+            }
+        }
+    }
+    if busted.is_empty() {
+        return;
+    }
+
+    // TDA tie-break ordering: descending starting_stack (larger starting stack finishes higher;
+    // deterministic secondary tie-break by seat index ascending).
+    busted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    for (seat_idx, player_id, starting_stack) in busted {
+        let mut eliminated_by: Vec<UserId> = Vec::new();
+        for (eligible_seats, winners) in pot_winners {
+            if eligible_seats.contains(&seat_idx) {
+                for &winner_id in winners {
+                    if winner_id != player_id {
+                        eliminated_by.push(winner_id);
+                    }
+                }
+            }
+        }
+        if eliminated_by.is_empty() {
+            for (_, winners) in pot_winners {
+                for &winner_id in winners {
+                    if winner_id != player_id {
+                        eliminated_by.push(winner_id);
+                    }
+                }
+            }
+        }
+        eliminated_by.sort_unstable();
+        eliminated_by.dedup();
+
+        if let Some(removed) = state.seats[seat_idx as usize].take() {
+            let cashout = removed.stack + removed.pending_topup;
+            state.total_out += cashout;
+            let session_net = cashout.saturating_add(removed.session_chips_out_offset) as i64
+                - removed.session_chips_in as i64;
+            let entry = state.table_player_net.entry(player_id).or_insert(0);
+            *entry = entry.saturating_add(session_net);
+        }
+
+        events.push(EngineEvent::PlayerEliminated {
+            player_id,
+            seat: seat_idx,
+            eliminated_by,
+            starting_stack,
+            hand_id,
+        });
+    }
 }
 
 fn show_cards(
@@ -2894,6 +3069,7 @@ fn clear_seat_hand_state(s: &mut SeatState) {
 
 fn clear_finished_hand_felt(state: &mut TableState) {
     state.last_hand = None;
+    state.hand_starting_stacks.clear();
     state.phase = TablePhase::WaitingForHand;
     for s in state.seats.iter_mut().flatten() {
         clear_seat_hand_state(s);
@@ -2976,6 +3152,7 @@ mod rathole_tests {
             club_pool_bps: 0,
             club_pool_cap_chips: 0,
             club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
         }
     }
 
@@ -3320,5 +3497,792 @@ mod rathole_tests {
         assert_eq!(p2_in, 1_000);
         assert_eq!(total_buy_in, total_out, "Total Buy-In must equal Total Out");
         assert!(state.is_chip_conserved());
+    }
+}
+
+#[cfg(test)]
+mod tournament_tests {
+    use super::*;
+    use crate::types::{GrantId, PendingBlinds, TableId};
+
+    fn tourney_config(variant: Variant) -> TableConfig {
+        TableConfig {
+            variant,
+            max_seats: 9,
+            small_blind: 25,
+            big_blind: 50,
+            ante: 50,
+            big_blind_ante: true,
+            min_buyin: 100,
+            max_buyin: 100_000,
+            action_clock_ms: Some(15_000),
+            timebank_initial_ms: 0,
+            timebank_max_chips: 0,
+            timebank_replenish_hands: 0,
+            disconnect_grace_ms: 10_000,
+            allow_utg_straddle: true,
+            allow_mississippi_straddle: true,
+            allow_run_it_twice: true,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: false,
+            require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
+            tournament_mode: true,
+        }
+    }
+
+    fn seat(state: &mut TableState, uid: u64, seat_idx: u8, stack: u64) {
+        apply(
+            state,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(uid),
+                display_name: format!("P{uid}"),
+                seat: seat_idx,
+                buyin: stack,
+                now_ms: 1_000,
+            },
+        )
+        .expect("seat player");
+    }
+
+    #[test]
+    fn tournament_mode_valid_for_all_variants() {
+        for variant in [Variant::Nlh, Variant::Plo4, Variant::Roe] {
+            let cfg = tourney_config(variant);
+            assert!(cfg.validate().is_ok());
+            let state = TableState::new(TableId(10), None, cfg).expect("valid tourney table");
+            assert!(state.config.tournament_mode);
+        }
+    }
+
+    #[test]
+    fn tournament_staged_blind_escalation() {
+        let mut state =
+            TableState::new(TableId(1), None, tourney_config(Variant::Nlh)).expect("table");
+        seat(&mut state, 1, 0, 5_000);
+        seat(&mut state, 2, 1, 5_000);
+
+        // Validation guards.
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::UpdateBlinds {
+                    small_blind: 50,
+                    big_blind: 0,
+                    ante: 0,
+                    big_blind_ante: false,
+                    now_ms: 1_100,
+                },
+            ),
+            Err(EngineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::UpdateBlinds {
+                    small_blind: 200,
+                    big_blind: 100,
+                    ante: 0,
+                    big_blind_ante: false,
+                    now_ms: 1_100,
+                },
+            ),
+            Err(EngineError::InvalidConfig(_))
+        ));
+
+        // Between hands: applies immediately and emits RulesUpdated.
+        let evs = apply(
+            &mut state,
+            EngineCommand::UpdateBlinds {
+                small_blind: 50,
+                big_blind: 100,
+                ante: 100,
+                big_blind_ante: true,
+                now_ms: 1_200,
+            },
+        )
+        .expect("update blinds between hands");
+        assert_eq!(state.config.small_blind, 50);
+        assert_eq!(state.config.big_blind, 100);
+        assert_eq!(state.config.ante, 100);
+        assert!(state.config.big_blind_ante);
+        assert_eq!(state.pending_blinds, None);
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, EngineEvent::RulesUpdated { config } if config.big_blind == 100)));
+
+        // Mid-hand: staged in pending_blinds until hand completes.
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [1u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .expect("start hand");
+        let staged_evs = apply(
+            &mut state,
+            EngineCommand::UpdateBlinds {
+                small_blind: 100,
+                big_blind: 200,
+                ante: 200,
+                big_blind_ante: true,
+                now_ms: 2_100,
+            },
+        )
+        .expect("stage blinds mid-hand");
+        assert!(staged_evs.is_empty());
+        assert_eq!(state.config.big_blind, 100);
+        assert_eq!(
+            state.pending_blinds,
+            Some(PendingBlinds {
+                small_blind: 100,
+                big_blind: 200,
+                ante: 200,
+                big_blind_ante: true,
+            })
+        );
+
+        // Completing the hand flushes pending_blinds and emits RulesUpdated.
+        let h = state.hand.as_ref().unwrap();
+        let actor = h.acting_seat.unwrap();
+        let pid = state.seats[actor as usize].as_ref().unwrap().player_id;
+        let tok = h.turn_token;
+        let end_evs = apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 2_200,
+            },
+        )
+        .expect("fold");
+        assert_eq!(state.pending_blinds, None);
+        assert_eq!(state.config.small_blind, 100);
+        assert_eq!(state.config.big_blind, 200);
+        assert_eq!(state.config.ante, 200);
+        assert!(end_evs
+            .iter()
+            .any(|e| matches!(e, EngineEvent::RulesUpdated { config } if config.big_blind == 200)));
+    }
+
+    #[test]
+    fn tournament_pause_after_hand_blocks_start_until_cleared() {
+        let mut state =
+            TableState::new(TableId(2), None, tourney_config(Variant::Nlh)).expect("table");
+        seat(&mut state, 1, 0, 5_000);
+        seat(&mut state, 2, 1, 5_000);
+
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [2u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .expect("start hand 1");
+        apply(
+            &mut state,
+            EngineCommand::SetPauseAfterHand {
+                paused: true,
+                now_ms: 2_050,
+            },
+        )
+        .expect("pause after hand");
+        assert!(state.pause_after_hand);
+
+        // Current hand still finishes normally.
+        let h = state.hand.as_ref().unwrap();
+        let actor = h.acting_seat.unwrap();
+        let pid = state.seats[actor as usize].as_ref().unwrap().player_id;
+        let tok = h.turn_token;
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: 2_100,
+            },
+        )
+        .expect("finish hand 1");
+
+        // Next hand is blocked while pause_after_hand == true.
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::StartHand {
+                    rng_seed: [3u8; 32],
+                    force_bomb_pot: false,
+                    now_ms: 2_200,
+                },
+            ),
+            Err(EngineError::TablePaused)
+        ));
+
+        // Clearing pause_after_hand unblocks StartHand.
+        apply(
+            &mut state,
+            EngineCommand::SetPauseAfterHand {
+                paused: false,
+                now_ms: 2_300,
+            },
+        )
+        .expect("clear pause after hand");
+        assert!(!state.pause_after_hand);
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [4u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_400,
+            },
+        )
+        .expect("start hand 2");
+        assert!(state.hand.is_some());
+    }
+
+    #[test]
+    fn tournament_sitting_out_posts_blinds_and_auto_checks_or_folds_on_timeout() {
+        let mut state =
+            TableState::new(TableId(3), None, tourney_config(Variant::Nlh)).expect("table");
+        seat(&mut state, 1, 0, 5_000);
+        seat(&mut state, 2, 1, 5_000);
+        seat(&mut state, 3, 2, 5_000);
+
+        // Sit out player 3 (BB) before hand starts.
+        apply(
+            &mut state,
+            EngineCommand::SetSitOut {
+                player_id: UserId(3),
+                sitting_out: true,
+                now_ms: 1_500,
+            },
+        )
+        .expect("sit out p3");
+
+        let start_evs = apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [5u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .expect("start hand with sitting out seat");
+
+        // All 3 seats are dealt in; dealer=0, SB=1, BB=2 (UserId(3)).
+        let bb_posted = start_evs.iter().any(|e| {
+            matches!(
+                e,
+                EngineEvent::ForcedBetPosted {
+                    player_id: UserId(3),
+                    kind: "bb",
+                    amount: 50,
+                    ..
+                }
+            )
+        });
+        let bba_posted = start_evs.iter().any(|e| {
+            matches!(
+                e,
+                EngineEvent::ForcedBetPosted {
+                    player_id: UserId(3),
+                    kind: "bba",
+                    amount: 50,
+                    ..
+                }
+            )
+        });
+        assert!(bb_posted, "sitting-out BB must still post BB");
+        assert!(bba_posted, "sitting-out BB must still post BBA");
+
+        // UTG/BTN (UserId(1)) calls, SB (UserId(2)) calls -> BB (UserId(3)) gets action and auto-checks on timeout.
+        for (expected_pid, action, t) in [
+            (UserId(1), BetAction::Call, 2_100),
+            (UserId(2), BetAction::Call, 2_200),
+        ] {
+            let h = state.hand.as_ref().unwrap();
+            let seat_idx = h.acting_seat.unwrap();
+            assert_eq!(state.seats[seat_idx as usize].as_ref().unwrap().player_id, expected_pid);
+            let tok = h.turn_token;
+            apply(
+                &mut state,
+                EngineCommand::PlayerAction {
+                    player_id: expected_pid,
+                    turn_token: tok,
+                    action,
+                    now_ms: t,
+                },
+            )
+            .expect("call");
+        }
+        let h = state.hand.as_ref().unwrap();
+        assert_eq!(
+            state.seats[h.acting_seat.unwrap() as usize].as_ref().unwrap().player_id,
+            UserId(3)
+        );
+        let dl = h.timers.action_deadline_ms.expect("action deadline");
+        let tick_evs = apply(&mut state, EngineCommand::Tick { now_ms: dl }).expect("tick");
+        assert!(tick_evs.iter().any(|e| matches!(
+            e,
+            EngineEvent::ActionApplied {
+                player_id: UserId(3),
+                action: BetAction::Check,
+                is_auto: true,
+                ..
+            }
+        )));
+        assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+
+        // On Flop, SB (UserId(2)) checks? First postflop actor is SB (seat 1). Seat 1 bets 100, BB (UserId(3)) auto-folds on timeout.
+        let h_flop = state.hand.as_ref().unwrap();
+        let sb_seat = h_flop.acting_seat.unwrap();
+        let sb_pid = state.seats[sb_seat as usize].as_ref().unwrap().player_id;
+        let sb_tok = h_flop.turn_token;
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: sb_pid,
+                turn_token: sb_tok,
+                action: BetAction::Bet(100),
+                now_ms: dl + 100,
+            },
+        )
+        .expect("sb bet");
+        let bb_turn = state.hand.as_ref().unwrap();
+        assert_eq!(
+            state.seats[bb_turn.acting_seat.unwrap() as usize]
+                .as_ref()
+                .unwrap()
+                .player_id,
+            UserId(3)
+        );
+        let bb_dl = bb_turn.timers.action_deadline_ms.expect("bb deadline");
+        let fold_evs = apply(&mut state, EngineCommand::Tick { now_ms: bb_dl }).expect("bb tick");
+        assert!(fold_evs.iter().any(|e| matches!(
+            e,
+            EngineEvent::ActionApplied {
+                player_id: UserId(3),
+                action: BetAction::Fold,
+                is_auto: true,
+                ..
+            }
+        )));
+        assert!(state.is_chip_conserved());
+    }
+
+    #[test]
+    fn tournament_rejects_standup_straddle_waitlist_rit_and_allows_grants_adjust() {
+        let mut state =
+            TableState::new(TableId(4), None, tourney_config(Variant::Nlh)).expect("table");
+        seat(&mut state, 1, 0, 1_000);
+        seat(&mut state, 2, 1, 1_000);
+        seat(&mut state, 3, 2, 1_000);
+
+        // StandUp, SetStraddle, JoinWaitlist, ClaimWaitlistSeat rejected.
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::StandUp {
+                    player_id: UserId(1),
+                    now_ms: 1_100,
+                },
+            ),
+            Err(EngineError::InvalidAction(_))
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::SetStraddle {
+                    player_id: UserId(1),
+                    enabled: true,
+                    now_ms: 1_100,
+                },
+            ),
+            Err(EngineError::InvalidAction(_))
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::JoinWaitlist {
+                    player_id: UserId(4),
+                    display_name: "P4".into(),
+                    now_ms: 1_100,
+                },
+            ),
+            Err(EngineError::InvalidAction(_))
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::ClaimWaitlistSeat {
+                    player_id: UserId(4),
+                    seat: 3,
+                    buyin: 1_000,
+                    now_ms: 1_100,
+                },
+            ),
+            Err(EngineError::InvalidAction(_))
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                EngineCommand::RespondRunItTwice {
+                    player_id: UserId(1),
+                    accept: true,
+                    now_ms: 1_100,
+                },
+            ),
+            Err(EngineError::InvalidAction(_))
+        ));
+
+        // Explicit ApplyStackGrant and AdjustStack remain allowed (for rebuy/add-on/director ops).
+        apply(
+            &mut state,
+            EngineCommand::ApplyStackGrant {
+                player_id: UserId(1),
+                amount: 500,
+                grant_id: GrantId(901),
+                now_ms: 1_200,
+            },
+        )
+        .expect("grant allowed");
+        apply(
+            &mut state,
+            EngineCommand::AdjustStack {
+                seat: 1,
+                delta: 200,
+                reason: "director correction".into(),
+                now_ms: 1_250,
+            },
+        )
+        .expect("adjust allowed");
+        assert_eq!(state.seats[0].as_ref().unwrap().stack, 1_500);
+        assert_eq!(state.seats[1].as_ref().unwrap().stack, 1_200);
+        assert!(state.is_chip_conserved());
+
+        // Even with allow_run_it_twice & straddles enabled in config, neither occurs in tournament mode.
+        let start_evs = apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [6u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .expect("start hand");
+        assert!(!start_evs
+            .iter()
+            .any(|e| matches!(e, EngineEvent::ForcedBetPosted { kind: "straddle", .. })));
+
+        // All-in preflop runout never offers RIT.
+        let mut saw_rit_offer = false;
+        let mut ts = 2_100u64;
+        while state.hand.is_some() {
+            let h = state.hand.as_ref().unwrap();
+            let seat_idx = h.acting_seat.unwrap();
+            let s = state.seats[seat_idx as usize].as_ref().unwrap();
+            let pid = s.player_id;
+            let tok = h.turn_token;
+            let target = s.street_bet + s.stack;
+            let action = if h.current_bet >= target {
+                BetAction::Call
+            } else {
+                BetAction::RaiseTo(target)
+            };
+            let evs = apply(
+                &mut state,
+                EngineCommand::PlayerAction {
+                    player_id: pid,
+                    turn_token: tok,
+                    action,
+                    now_ms: ts,
+                },
+            )
+            .expect("all-in action");
+            if evs.iter().any(|e| matches!(e, EngineEvent::RitOffered { .. })) {
+                saw_rit_offer = true;
+            }
+            ts += 50;
+        }
+        assert!(!saw_rit_offer, "RIT must never be offered in tournament mode");
+        assert!(state.is_chip_conserved());
+    }
+
+    #[test]
+    fn tournament_single_elimination_via_showdown_and_uncontested() {
+        // Showdown single elimination.
+        let mut state =
+            TableState::new(TableId(5), None, tourney_config(Variant::Nlh)).expect("table");
+        seat(&mut state, 1, 0, 1_000);
+        seat(&mut state, 2, 1, 500);
+
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: [7u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .expect("start");
+        let mut all_evs = Vec::new();
+        let mut ts = 2_100u64;
+        while state.hand.is_some() {
+            let h = state.hand.as_ref().unwrap();
+            let seat_idx = h.acting_seat.unwrap();
+            let s = state.seats[seat_idx as usize].as_ref().unwrap();
+            let pid = s.player_id;
+            let tok = h.turn_token;
+            let target = s.street_bet + s.stack;
+            let action = if h.current_bet == 0 || h.current_bet < target {
+                BetAction::RaiseTo(target)
+            } else {
+                BetAction::Call
+            };
+            let evs = apply(
+                &mut state,
+                EngineCommand::PlayerAction {
+                    player_id: pid,
+                    turn_token: tok,
+                    action,
+                    now_ms: ts,
+                },
+            )
+            .expect("all-in");
+            all_evs.extend(evs);
+            ts += 50;
+        }
+        let elim: Vec<_> = all_evs
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::PlayerEliminated {
+                    player_id,
+                    seat,
+                    eliminated_by,
+                    starting_stack,
+                    hand_id,
+                } => Some((*player_id, *seat, eliminated_by.clone(), *starting_stack, *hand_id)),
+                _ => None,
+            })
+            .collect();
+        // Verify P1 covered P2: if P2 busted, exactly 1 elimination emitted and seat vacated.
+        assert!(state.is_chip_conserved());
+        if !elim.is_empty() {
+            assert_eq!(elim.len(), 1);
+            let (victim, v_seat, killers, start_stack, hand_id) = &elim[0];
+            assert_eq!(*victim, UserId(2));
+            assert_eq!(*v_seat, 1);
+            assert_eq!(*killers, vec![UserId(1)]);
+            assert_eq!(*start_stack, 500);
+            assert_eq!(*hand_id, 1);
+            assert!(state.seats[1].is_none());
+        } else {
+            // If P2 doubled up on seed 7, verify both stayed seated with conserved chips (BBA dead money goes to winner).
+            assert!(state.seats[0].as_ref().unwrap().stack > 0);
+            assert!(state.seats[1].as_ref().unwrap().stack > 500);
+            assert_eq!(
+                state.seats[0].as_ref().unwrap().stack + state.seats[1].as_ref().unwrap().stack,
+                1_500
+            );
+        }
+
+        // Guarantee single elimination via loop of seeds.
+        let mut verified_showdown_bust = false;
+        for seed_byte in 1u8..64 {
+            let mut st =
+                TableState::new(TableId(50), None, tourney_config(Variant::Nlh)).expect("table");
+            seat(&mut st, 1, 0, 1_000);
+            seat(&mut st, 2, 1, 500);
+            apply(
+                &mut st,
+                EngineCommand::StartHand {
+                    rng_seed: [seed_byte; 32],
+                    force_bomb_pot: false,
+                    now_ms: 2_000,
+                },
+            )
+            .unwrap();
+            let mut evs = Vec::new();
+            while st.hand.is_some() {
+                let h = st.hand.as_ref().unwrap();
+                let seat_idx = h.acting_seat.unwrap();
+                let s = st.seats[seat_idx as usize].as_ref().unwrap();
+                let pid = s.player_id;
+                let tok = h.turn_token;
+                let target = s.street_bet + s.stack;
+                let action = if h.current_bet >= target {
+                    BetAction::Call
+                } else {
+                    BetAction::RaiseTo(target)
+                };
+                evs.extend(
+                    apply(
+                        &mut st,
+                        EngineCommand::PlayerAction {
+                            player_id: pid,
+                            turn_token: tok,
+                            action,
+                            now_ms: 2_100,
+                        },
+                    )
+                    .unwrap(),
+                );
+            }
+            if let Some(EngineEvent::PlayerEliminated {
+                player_id,
+                seat,
+                eliminated_by,
+                starting_stack,
+                hand_id,
+            }) = evs
+                .iter()
+                .find(|e| matches!(e, EngineEvent::PlayerEliminated { .. }))
+            {
+                assert_eq!(*player_id, UserId(2));
+                assert_eq!(*seat, 1);
+                assert_eq!(*eliminated_by, vec![UserId(1)]);
+                assert_eq!(*starting_stack, 500);
+                assert_eq!(*hand_id, 1);
+                assert!(st.seats[1].is_none());
+                assert!(st.is_chip_conserved());
+                verified_showdown_bust = true;
+                break;
+            }
+        }
+        assert!(verified_showdown_bust, "must observe showdown elimination");
+
+        // Uncontested path elimination helper check.
+        let mut unc_state =
+            TableState::new(TableId(51), None, tourney_config(Variant::Nlh)).expect("table");
+        seat(&mut unc_state, 10, 0, 1_000);
+        seat(&mut unc_state, 20, 1, 500);
+        apply(
+            &mut unc_state,
+            EngineCommand::StartHand {
+                rng_seed: [9u8; 32],
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .unwrap();
+        // Force seat 1 stack to 0 as if eliminated on uncontested settlement.
+        let mut hand = unc_state.hand.take().unwrap();
+        unc_state.seats[1].as_mut().unwrap().stack = 0;
+        unc_state.seats[1].as_mut().unwrap().folded = true;
+        let mut unc_evs = Vec::new();
+        let (_, pot_winners) = settle_uncontested(
+            &unc_state.config,
+            &mut unc_state.seats,
+            &mut hand,
+            0,
+            &mut unc_evs,
+        );
+        complete_hand(&mut unc_state, hand, true, &pot_winners, 2_100, &mut unc_evs);
+        assert!(unc_evs.iter().any(|e| matches!(
+            e,
+            EngineEvent::PlayerEliminated {
+                player_id: UserId(20),
+                seat: 1,
+                eliminated_by,
+                starting_stack: 500,
+                hand_id: 1,
+            } if eliminated_by == &vec![UserId(10)]
+        )));
+        assert!(unc_state.seats[1].is_none());
+    }
+
+    #[test]
+    fn tournament_simultaneous_multi_bust_orders_descending_starting_stack() {
+        let mut observed = false;
+        for seed_byte in 1u8..255 {
+            let mut state =
+                TableState::new(TableId(6), None, tourney_config(Variant::Nlh)).expect("table");
+            seat(&mut state, 1, 0, 2_000); // big stack winner
+            seat(&mut state, 2, 1, 300); // smallest starting stack
+            seat(&mut state, 3, 2, 600); // larger busted starting stack
+
+            apply(
+                &mut state,
+                EngineCommand::StartHand {
+                    rng_seed: [seed_byte; 32],
+                    force_bomb_pot: false,
+                    now_ms: 2_000,
+                },
+            )
+            .unwrap();
+
+            let mut evs = Vec::new();
+            let mut ts = 2_100u64;
+            while state.hand.is_some() {
+                let h = state.hand.as_ref().unwrap();
+                let seat_idx = h.acting_seat.unwrap();
+                let s = state.seats[seat_idx as usize].as_ref().unwrap();
+                let pid = s.player_id;
+                let tok = h.turn_token;
+                let target = s.street_bet + s.stack;
+                let action = if h.current_bet >= target {
+                    BetAction::Call
+                } else {
+                    BetAction::RaiseTo(target)
+                };
+                evs.extend(
+                    apply(
+                        &mut state,
+                        EngineCommand::PlayerAction {
+                            player_id: pid,
+                            turn_token: tok,
+                            action,
+                            now_ms: ts,
+                        },
+                    )
+                    .unwrap(),
+                );
+                ts += 50;
+            }
+
+            let elims: Vec<_> = evs
+                .iter()
+                .filter_map(|e| match e {
+                    EngineEvent::PlayerEliminated {
+                        player_id,
+                        seat,
+                        eliminated_by,
+                        starting_stack,
+                        hand_id,
+                    } => Some((*player_id, *seat, eliminated_by.clone(), *starting_stack, *hand_id)),
+                    _ => None,
+                })
+                .collect();
+
+            if elims.len() == 2 {
+                // Descending starting_stack order: UserId(3) (600) before UserId(2) (300).
+                assert_eq!(elims[0].0, UserId(3));
+                assert_eq!(elims[0].1, 2);
+                assert_eq!(elims[0].2, vec![UserId(1)]);
+                assert_eq!(elims[0].3, 600);
+                assert_eq!(elims[0].4, 1);
+
+                assert_eq!(elims[1].0, UserId(2));
+                assert_eq!(elims[1].1, 1);
+                assert_eq!(elims[1].2, vec![UserId(1)]);
+                assert_eq!(elims[1].3, 300);
+                assert_eq!(elims[1].4, 1);
+
+                assert!(state.seats[1].is_none());
+                assert!(state.seats[2].is_none());
+                assert_eq!(state.seats[0].as_ref().unwrap().stack, 2_900);
+                assert!(state.is_chip_conserved());
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "expected at least one seed where big stack busts both short stacks");
     }
 }
