@@ -824,18 +824,26 @@ impl NotificationStore for InMemoryNotificationStore {
     }
 }
 
+/// Maximum concurrent outbound push dispatch tasks across a [`NotificationHub`].
+const MAX_CONCURRENT_PUSH_FANOUT: usize = 16;
+
 /// Central notification orchestrator coordinating DB persistence, user preferences, and push.
 #[derive(Clone)]
 pub struct NotificationHub {
     store: Arc<dyn NotificationStore>,
     push: Arc<dyn PushDispatcher>,
+    push_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl NotificationHub {
     /// Construct a [`NotificationHub`] from store and push dispatcher implementations.
     #[must_use]
     pub fn new(store: Arc<dyn NotificationStore>, push: Arc<dyn PushDispatcher>) -> Self {
-        Self { store, push }
+        Self {
+            store,
+            push,
+            push_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PUSH_FANOUT)),
+        }
     }
 
     /// Construct an in-memory [`NotificationHub`] with no-op push dispatch for tests.
@@ -969,6 +977,7 @@ impl NotificationHub {
         }
         let created_at_secs = now_secs() as i64;
         let channel_id = channel_id_for_kind(kind).to_owned();
+        let mut pending_pushes: Vec<(u64, Vec<DeviceTokenRecord>, PushMessage)> = Vec::new();
 
         for uid in unique {
             let prefs = match self.store.get_preferences(uid).await {
@@ -1026,50 +1035,65 @@ impl NotificationHub {
                 badge: Some(unread),
                 channel_id: channel_id.clone(),
             };
+            pending_pushes.push((uid, tokens, push_msg));
+        }
+
+        if !pending_pushes.is_empty() {
             let store = Arc::clone(&self.store);
             let push = Arc::clone(&self.push);
+            let semaphore = Arc::clone(&self.push_semaphore);
             tokio::spawn(async move {
-                for rec in tokens {
-                    let target = PushTarget {
-                        platform: rec.platform,
-                        token: rec.token.clone(),
-                        apns_environment: rec.apns_environment,
+                for (uid, tokens, push_msg) in pending_pushes {
+                    let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                        break;
                     };
-                    match push.send(&target, &push_msg).await {
-                        PushOutcome::Unregistered => {
-                            tracing::warn!(
-                                user_id = uid,
-                                platform = %target.platform,
-                                apns_env = %target.apns_environment,
-                                "push token unregistered/rejected; pruning token"
-                            );
-                            let _ = store.delete_device_token(rec.token).await;
+                    let store = Arc::clone(&store);
+                    let push = Arc::clone(&push);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        for rec in tokens {
+                            let target = PushTarget {
+                                platform: rec.platform,
+                                token: rec.token.clone(),
+                                apns_environment: rec.apns_environment,
+                            };
+                            match push.send(&target, &push_msg).await {
+                                PushOutcome::Unregistered => {
+                                    tracing::warn!(
+                                        user_id = uid,
+                                        platform = %target.platform,
+                                        apns_env = %target.apns_environment,
+                                        "push token unregistered/rejected; pruning token"
+                                    );
+                                    let _ = store.delete_device_token(rec.token).await;
+                                }
+                                PushOutcome::Failed(err) => {
+                                    tracing::warn!(
+                                        user_id = uid,
+                                        platform = %target.platform,
+                                        apns_env = %target.apns_environment,
+                                        error = %err,
+                                        "push send failed"
+                                    );
+                                }
+                                PushOutcome::Sent => {
+                                    tracing::info!(
+                                        user_id = uid,
+                                        platform = %target.platform,
+                                        kind = %push_msg.kind,
+                                        "push notification sent"
+                                    );
+                                }
+                                PushOutcome::SkippedNotConfigured => {
+                                    tracing::warn!(
+                                        user_id = uid,
+                                        platform = %target.platform,
+                                        "push skipped: credentials not configured"
+                                    );
+                                }
+                            }
                         }
-                        PushOutcome::Failed(err) => {
-                            tracing::warn!(
-                                user_id = uid,
-                                platform = %target.platform,
-                                apns_env = %target.apns_environment,
-                                error = %err,
-                                "push send failed"
-                            );
-                        }
-                        PushOutcome::Sent => {
-                            tracing::info!(
-                                user_id = uid,
-                                platform = %target.platform,
-                                kind = %push_msg.kind,
-                                "push notification sent"
-                            );
-                        }
-                        PushOutcome::SkippedNotConfigured => {
-                            tracing::warn!(
-                                user_id = uid,
-                                platform = %target.platform,
-                                "push skipped: credentials not configured"
-                            );
-                        }
-                    }
+                    });
                 }
             });
         }

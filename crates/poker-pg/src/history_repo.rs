@@ -28,11 +28,13 @@ fn map_history_storage_err(ctx: &str, err: impl std::fmt::Display) -> HistoryErr
     HistoryError::Storage(format!("{ctx}: {err}"))
 }
 
+const HISTORY_QUEUE_CAPACITY: usize = 1024;
+
 /// PostgreSQL-backed asynchronous hand history store with off-path batch writer
 /// and rolling 30-day / 500-hand eviction preserving starred bookmarks.
 pub struct PgHistoryRepo {
     pool: PgPool,
-    tx: mpsc::UnboundedSender<CompletedHandRecord>,
+    tx: mpsc::Sender<CompletedHandRecord>,
     retention: RetentionPolicy,
     pending: Arc<AtomicUsize>,
     drained_notify: Arc<Notify>,
@@ -59,7 +61,7 @@ impl PgHistoryRepo {
         retention: RetentionPolicy,
         stats_repo: Option<Arc<PgStatsRepo>>,
     ) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<CompletedHandRecord>();
+        let (tx, mut rx) = mpsc::channel::<CompletedHandRecord>(HISTORY_QUEUE_CAPACITY);
         let writer_pool = pool.clone();
         let pending = Arc::new(AtomicUsize::new(0));
         let drained_notify = Arc::new(Notify::new());
@@ -217,9 +219,28 @@ impl PgHistoryRepo {
 impl HistorySink for PgHistoryRepo {
     fn enqueue_hand_record(&self, record: CompletedHandRecord) {
         self.pending.fetch_add(1, Ordering::SeqCst);
-        if self.tx.send(record).is_err() {
-            self.pending.fetch_sub(1, Ordering::SeqCst);
-            self.drained_notify.notify_waiters();
+        match self.tx.try_send(record) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(rec)) => {
+                if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.drained_notify.notify_waiters();
+                }
+                log::warn!(
+                    "[poker-pg] history ingestion queue full ({HISTORY_QUEUE_CAPACITY}); dropping hand {} for table {}",
+                    rec.hand_id.0,
+                    rec.table_id.0
+                );
+            }
+            Err(mpsc::error::TrySendError::Closed(rec)) => {
+                if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.drained_notify.notify_waiters();
+                }
+                log::warn!(
+                    "[poker-pg] history ingestion queue closed; dropping hand {} for table {}",
+                    rec.hand_id.0,
+                    rec.table_id.0
+                );
+            }
         }
     }
 }
