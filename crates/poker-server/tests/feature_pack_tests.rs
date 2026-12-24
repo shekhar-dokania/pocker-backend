@@ -3030,6 +3030,32 @@ fn schedule_invite_link_aasa_og_rsvp_auto_join_and_pending_queue() {
     );
     assert_eq!(st, 403);
 
+    // Creating with an explicit IANA timezone persists it (POST + list round-trip).
+    let (st, created_in) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/clubs/{}/schedules", club_auto.club_id.0),
+        Some(&owner_jwt),
+        Some(&format!(
+            r#"{{"title":"India Night Game","variant":"NLH","small_blind":1,"big_blind":2,"max_seats":9,"scheduled_start_ms":{future_ms},"recurrence":"once","timezone":"Asia/Kolkata"}}"#
+        )),
+    );
+    assert_eq!(st, 201, "create IST schedule failed: {created_in}");
+    assert_eq!(created_in["schedule"]["timezone"], "Asia/Kolkata");
+    let (st, listed) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/clubs/{}/schedules", club_auto.club_id.0),
+        Some(&owner_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(listed["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["title"] == "India Night Game" && s["timezone"] == "Asia/Kolkata"));
+
     // Cross-club edit returns 404.
     let (st, _) = send_http_json(
         addr,
