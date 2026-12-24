@@ -284,6 +284,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                         "../../../migrations/0038_club_nickname_edit_and_cross_uniqueness.sql"
                     ),
                 ),
+                (
+                    39,
+                    "schedule_timezone",
+                    include_str!("../../../migrations/0039_schedule_timezone.sql"),
+                ),
             ];
             Ok(files
                 .iter()

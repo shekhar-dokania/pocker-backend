@@ -1002,7 +1002,15 @@ pub fn build_router(
             "/tourney/{invite_code}",
             get(public_tournament_invite_landing_handler),
         )
+        .route(
+            "/tourney/{invite_code}/calendar.ics",
+            get(public_tournament_calendar_ics_handler),
+        )
         .route("/game/{invite_code}", get(public_schedule_invite_landing_handler))
+        .route(
+            "/game/{invite_code}/calendar.ics",
+            get(public_schedule_calendar_ics_handler),
+        )
         .route(
             "/v1/schedules/invite/{invite_code}",
             get(get_schedule_by_invite_handler),
@@ -13171,10 +13179,49 @@ async fn public_tournament_invite_landing_handler(
     } else {
         String::new()
     };
-    let og_desc = format!(
-        "{escaped_variant} • {} starting play chips • {}-Max • Tap to register in Ace Kicker",
-        preview.starting_stack, preview.table_size
-    );
+    let sched_ms_opt = preview.scheduled_start_ms.filter(|&ms| ms > 0);
+    let sched_tz = preview.timezone.as_deref().unwrap_or("UTC");
+    let escaped_tz = escape_html(sched_tz);
+    let host_time_label = match sched_ms_opt {
+        Some(ms) => {
+            state
+                .club_schedules
+                .format_event_time_in_tz(i64::try_from(ms).unwrap_or(0), sched_tz)
+                .await
+        }
+        None => String::new(),
+    };
+    let escaped_host_time = escape_html(&host_time_label);
+    let og_desc = if let Some(_ms) = sched_ms_opt {
+        format!(
+            "{escaped_host_time} • {escaped_variant} • {} starting Play Chips • {}-Max • Tap to register in Ace Kicker",
+            preview.starting_stack, preview.table_size
+        )
+    } else {
+        format!(
+            "{escaped_variant} • {} starting Play Chips • {}-Max • Tap to register in Ace Kicker",
+            preview.starting_stack, preview.table_size
+        )
+    };
+    let (sched_html_block, sched_script_block) = if let Some(ms) = sched_ms_opt {
+        (
+            format!(
+                r#"<div class="meta" id="start-time" data-ms="{ms}" data-tz="{escaped_tz}" data-host-label="{escaped_host_time}">{escaped_host_time}</div>
+    <div class="meta" id="countdown" style="color:#d9b25f;font-weight:700;display:none"></div>
+    <div class="meta" id="host-time-note" style="font-size:12px;color:#9bb8ac;display:none"></div>"#
+            ),
+            SMART_INVITE_TIME_SCRIPT,
+        )
+    } else {
+        (String::new(), "")
+    };
+    let calendar_btn_html = if sched_ms_opt.is_some() {
+        format!(
+            r#"<a class="btn sec" style="margin-top:8px" href="/tourney/{escaped_code}/calendar.ics">Add to Calendar (.ics)</a>"#
+        )
+    } else {
+        String::new()
+    };
     let store_buttons_html = render_store_buttons_html();
     let web_path = format!("tourney/{}", preview.invite_code);
     let custom_scheme = format!("clubpoker://tourney/{}", preview.invite_code);
@@ -13199,7 +13246,7 @@ async fn public_tournament_invite_landing_handler(
   .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 400px; width: 100%; text-align: center; box-shadow: 0 18px 40px rgba(0,0,0,0.45); }}
   .badge {{ display: inline-block; background: #d9b25f22; color: #d9b25f; border: 1px solid #d9b25f55; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; padding: 4px 12px; margin-bottom: 10px; }}
   .code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 26px; letter-spacing: 3px; color: #d9b25f; background: #153128; padding: 12px 16px; border-radius: 12px; margin: 16px 0 10px; }}
-  .meta {{ color: #c7dcd3; font-size: 14px; margin: 10px 0 4px; }}
+  .meta {{ color: #c7dcd3; font-size: 14px; margin: 8px 0 4px; }}
   .btn {{ display: block; background: #d9b25f; color: #1b1405; font-weight: 800; text-decoration: none; padding: 14px 20px; border-radius: 12px; width: 100%; font-size: 15px; border: none; cursor: pointer; margin-top: 8px; }}
   .btn.sec {{ background: #132b22; color: #d9b25f; border: 1px solid #d9b25f55; font-weight: 700; padding: 11px 16px; font-size: 13.5px; margin-top: 0; }}
   .store-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }}
@@ -13214,13 +13261,16 @@ async fn public_tournament_invite_landing_handler(
     <h2>{escaped_tourney}</h2>
     <p>Hosted by <strong>{escaped_club}</strong>{members_note}</p>
     <div class="meta">{escaped_variant} • {}-Max • {} starting Play Chips</div>
+    {sched_html_block}
     <div class="meta">{}/{} players registered</div>
     <div class="code">{escaped_code}</div>
     <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
+    {calendar_btn_html}
     <a id="open-app-btn" class="btn" href="clubpoker://tourney/{escaped_code}">Open in Ace Kicker</a>
     {store_buttons_html}
     <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
   </div>
+  {sched_script_block}
   {INVITE_COPY_SCRIPT}
   {smart_script}
 </body>
@@ -13231,6 +13281,67 @@ async fn public_tournament_invite_landing_handler(
         preview.max_players
     );
     Ok(Html(html).into_response())
+}
+
+async fn public_tournament_calendar_ics_handler(
+    Path(invite_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    let preview = state
+        .tournaments
+        .get_public_invite_preview(&invite_code)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Tournament invite not found.",
+            )
+        })?;
+    if !preview.allow_guest_link {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "guest_link_disabled",
+            "This tournament is limited to club members.",
+        ));
+    }
+    let start_ms = preview
+        .scheduled_start_ms
+        .filter(|&ms| ms > 0)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_scheduled",
+                "This tournament does not have a scheduled start time.",
+            )
+        })?;
+    let invite_url = format!("https://acekicker.app/tourney/{}", preview.invite_code);
+    let desc = format!(
+        "{} • {}-Max • {} starting Play Chips (No Cash Value)\nRegister in Ace Kicker:\n{}",
+        preview.variant, preview.table_size, preview.starting_stack, invite_url
+    );
+    let ics = crate::club_schedules::render_ics_calendar(
+        &format!("tourney-{}@acekicker.app", preview.tournament_id),
+        &preview.name,
+        &desc,
+        i64::try_from(start_ms).unwrap_or(0),
+        3 * 3_600 * 1_000,
+        false,
+        &invite_url,
+        i64::try_from(now_ms()).unwrap_or(0),
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"ace-kicker-tournament.ics\"",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=60"),
+        ],
+        ics,
+    )
+        .into_response())
 }
 
 async fn resolve_tournament_invite_handler(
@@ -13335,6 +13446,7 @@ async fn list_my_tournaments_handler(
             "players_remaining": t.players_remaining,
             "total_entries": t.total_entries,
             "scheduled_start_ms": t.scheduled_start_ms,
+            "timezone": t.timezone,
             "updated_at_ms": t.updated_at_ms,
             "ended_at_ms": t.ended_at_ms,
         }));
@@ -13511,6 +13623,15 @@ async fn create_club_tournament_handler(
             "Only club owners or managers can create tournaments.",
         ));
     }
+    let mut body = body;
+    if body.config.timezone.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        let canonical = state
+            .club_schedules
+            .validate_timezone(body.config.timezone.as_deref())
+            .await
+            .map_err(map_club_schedule_error)?;
+        body.config.timezone = Some(canonical);
+    }
     let created = state
         .tournaments
         .create_tournament(club_id, claims.sub.0, body)
@@ -13535,6 +13656,26 @@ async fn create_club_tournament_handler(
             .and_then(|v| v.as_str())
             .unwrap_or("Your Club")
             .to_owned();
+        let sched_ms = created
+            .get("scheduled_start_ms")
+            .and_then(|v| v.as_u64())
+            .filter(|&ms| ms > 0);
+        let tz_opt = created
+            .get("timezone")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let formatted_start = match sched_ms {
+            Some(ms) => Some(
+                state
+                    .club_schedules
+                    .format_event_time_in_tz(
+                        i64::try_from(ms).unwrap_or(0),
+                        tz_opt.as_deref().unwrap_or("UTC"),
+                    )
+                    .await,
+            ),
+            None => None,
+        };
         tokio::spawn(async move {
             let members = pg_club_bg
                 .list_active_member_ids(AuthClubId(club_id))
@@ -13546,14 +13687,22 @@ async fn create_club_tournament_handler(
                 .filter(|&uid| uid != creator_id)
                 .collect();
             if !recipients.is_empty() {
+                let body_text = match &formatted_start {
+                    Some(ts) => format!("{t_name} starts {ts} — open for registration!"),
+                    None => format!("{t_name} is open for registration!"),
+                };
                 hub.notify_users(
                     recipients,
                     "TOURNAMENT_CREATED",
                     Some(club_id),
                     None,
                     format!("New Tournament • {club_name}"),
-                    format!("{t_name} is open for registration!"),
-                    serde_json::json!({ "tournament_id": t_id }),
+                    body_text,
+                    serde_json::json!({
+                        "tournament_id": t_id,
+                        "scheduled_start_ms": sched_ms,
+                        "timezone": tz_opt,
+                    }),
                 )
                 .await;
             }
@@ -14407,6 +14556,11 @@ async fn create_club_schedule_handler(
         let sb = schedule.small_blind;
         let bb = schedule.big_blind;
         let start_ms = schedule.scheduled_start_ms;
+        let tz = schedule.timezone.clone();
+        let formatted_start = state
+            .club_schedules
+            .format_event_time_in_tz(start_ms, &tz)
+            .await;
         tokio::spawn(async move {
             if let Ok(members) = pg_club.list_active_member_ids(AuthClubId(club_id)).await {
                 let recipients: Vec<u64> = members
@@ -14417,12 +14571,13 @@ async fn create_club_schedule_handler(
                 if !recipients.is_empty() {
                     let title = format!("New game scheduled: {title_text}");
                     let body = format!(
-                        "{variant} {sb}/{bb} Play Chips game added to your club schedule."
+                        "{variant} {sb}/{bb} Play Chips • {formatted_start} • Tap to RSVP."
                     );
                     let payload = serde_json::json!({
                         "schedule_id": sched_id,
                         "club_id": club_id,
                         "scheduled_start_ms": start_ms,
+                        "timezone": tz,
                         "variant": variant,
                     });
                     hub.notify_users(
@@ -14531,8 +14686,15 @@ async fn public_schedule_invite_landing_handler(
     let escaped_code = escape_html(&schedule.invite_code);
     let escaped_variant = escape_html(&schedule.variant);
     let start_ms = schedule.scheduled_start_ms;
+    let escaped_tz = escape_html(&schedule.timezone);
+    let host_time_label = state
+        .club_schedules
+        .format_event_time_in_tz(start_ms, &schedule.timezone)
+        .await;
+    let escaped_host_time = escape_html(&host_time_label);
     let og_desc = escape_html(&format!(
-        "{} {}/{} • {}-Max • {}/{} In • Tap to RSVP in Ace Kicker (Virtual Play Chips Only).",
+        "{} • {} {}/{} • {}-Max • {}/{} In • Tap to RSVP in Ace Kicker (Virtual Play Chips Only).",
+        host_time_label,
         schedule.variant,
         schedule.small_blind,
         schedule.big_blind,
@@ -14579,29 +14741,18 @@ async fn public_schedule_invite_landing_handler(
     <h2>{escaped_title}</h2>
     <p>Hosted by <strong>{escaped_club}</strong>{members_note}</p>
     <div class="meta">{escaped_variant} • {}/{} • {}-Max</div>
-    <div class="meta" id="start-time" data-ms="{start_ms}">Scheduled game</div>
+    <div class="meta" id="start-time" data-ms="{start_ms}" data-tz="{escaped_tz}" data-host-label="{escaped_host_time}">{escaped_host_time}</div>
+    <div class="meta" id="countdown" style="color:#d9b25f;font-weight:700;display:none"></div>
+    <div class="meta" id="host-time-note" style="font-size:12px;color:#9bb8ac;display:none"></div>
     <div class="meta">{}/{} In • {} Maybe</div>
     <div class="code">{escaped_code}</div>
     <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
+    <a class="btn sec" style="margin-top:8px" href="/game/{escaped_code}/calendar.ics">Add to Calendar (.ics)</a>
     <a id="open-app-btn" class="btn" href="clubpoker://game/{escaped_code}">Open in Ace Kicker</a>
     {store_buttons_html}
     <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
   </div>
-  <script>
-  (function(){{
-    var el = document.getElementById('start-time');
-    if (el) {{
-      var ms = Number(el.getAttribute('data-ms') || '0');
-      if (ms > 0) {{
-        try {{
-          el.textContent = new Date(ms).toLocaleString(undefined, {{ weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }});
-        }} catch (e) {{
-          el.textContent = new Date(ms).toUTCString();
-        }}
-      }}
-    }}
-  }})();
-  </script>
+  {SMART_INVITE_TIME_SCRIPT}
   {INVITE_COPY_SCRIPT}
   {smart_script}
 </body>
@@ -14614,6 +14765,88 @@ async fn public_schedule_invite_landing_handler(
         schedule.maybe_count,
     );
     Ok(Html(html).into_response())
+}
+
+const SMART_INVITE_TIME_SCRIPT: &str = r#"<script>
+(function(){
+  var el = document.getElementById('start-time');
+  var cd = document.getElementById('countdown');
+  var hn = document.getElementById('host-time-note');
+  if (!el) return;
+  var ms = Number(el.getAttribute('data-ms') || '0');
+  var hostTz = el.getAttribute('data-tz') || 'UTC';
+  var hostLabel = el.getAttribute('data-host-label') || '';
+  if (ms <= 0) return;
+  try {
+    var viewerTz = '';
+    try { viewerTz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (_) {}
+    if (typeof Temporal !== 'undefined' && viewerTz) {
+      var zdt = Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(viewerTz);
+      el.textContent = zdt.toLocaleString(undefined, { weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit', timeZoneName:'short' });
+    } else {
+      el.textContent = new Date(ms).toLocaleString(undefined, { weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit', timeZoneName:'short' });
+    }
+    if (hn && hostLabel && viewerTz && viewerTz.toLowerCase() !== hostTz.toLowerCase()) {
+      hn.textContent = 'Host time: ' + hostLabel;
+      hn.style.display = 'block';
+    }
+    if (cd) {
+      var diffMin = Math.round((ms - Date.now()) / 60000);
+      if (diffMin >= 0 && diffMin <= 2) { cd.textContent = 'Starting soon'; cd.style.display = 'block'; }
+      else if (diffMin > 2 && diffMin < 60) { cd.textContent = 'Starts in ' + diffMin + 'm'; cd.style.display = 'block'; }
+      else if (diffMin >= 60 && diffMin < 1440) { var h = Math.floor(diffMin/60), m = diffMin%60; cd.textContent = 'Starts in ' + h + 'h' + (m>0 ? ' ' + m + 'm' : ''); cd.style.display = 'block'; }
+      else if (diffMin >= 1440 && diffMin < 2880) { var d = Math.floor(diffMin/1440), rh = Math.floor((diffMin%1440)/60); cd.textContent = 'Starts in ' + d + 'd' + (rh>0 ? ' ' + rh + 'h' : ''); cd.style.display = 'block'; }
+      else if (diffMin < 0 && diffMin >= -120) { cd.textContent = 'Started ' + Math.abs(diffMin) + 'm ago'; cd.style.display = 'block'; }
+    }
+  } catch (e) {
+    el.textContent = hostLabel || new Date(ms).toUTCString();
+  }
+})();
+</script>"#;
+
+async fn public_schedule_calendar_ics_handler(
+    Path(invite_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    let schedule = state
+        .club_schedules
+        .get_by_invite_code(&invite_code, 0, false)
+        .await
+        .map_err(map_club_schedule_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Scheduled game invite not found or cancelled.",
+            )
+        })?;
+    let invite_url = format!("https://acekicker.app/game/{}", schedule.invite_code);
+    let desc = format!(
+        "{} {}/{} Play Chips • {}-Max (No Cash Value)\nRSVP in Ace Kicker:\n{}",
+        schedule.variant, schedule.small_blind, schedule.big_blind, schedule.max_seats, invite_url
+    );
+    let ics = crate::club_schedules::render_ics_calendar(
+        &format!("schedule-{}@acekicker.app", schedule.id),
+        &schedule.title,
+        &desc,
+        schedule.scheduled_start_ms,
+        3 * 3_600 * 1_000,
+        schedule.recurrence.eq_ignore_ascii_case("weekly"),
+        &invite_url,
+        i64::try_from(now_ms()).unwrap_or(0),
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"ace-kicker-game.ics\"",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=60"),
+        ],
+        ics,
+    )
+        .into_response())
 }
 
 async fn get_schedule_by_invite_handler(

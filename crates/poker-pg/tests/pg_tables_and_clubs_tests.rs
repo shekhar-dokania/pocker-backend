@@ -367,3 +367,126 @@ async fn club_request_join_by_code_and_decide_join_request() {
         .expect_err("second decide should fail");
     assert!(matches!(err_missing, ClubError::NotAMember(uid) if uid == applicant_reject));
 }
+
+#[tokio::test]
+async fn schedule_timezone_validation_formatting_and_dst_safe_weekly_rollover() {
+    let Some(pool) = setup_pool().await else {
+        return;
+    };
+    let sched_repo = poker_pg::PgClubScheduleRepo::new(pool.clone());
+
+    // 1. IANA timezone canonicalization and rejection of invalid names.
+    let canon = poker_pg::validate_iana_timezone(&pool, "america/los_angeles")
+        .await
+        .expect("valid IANA tz");
+    assert_eq!(canon, "America/Los_Angeles");
+    assert!(poker_pg::validate_iana_timezone(&pool, "Mars/Olympus")
+        .await
+        .is_err());
+
+    // 2. DST-accurate instant formatting (PST in Dec vs PDT in July).
+    // 2026-12-26T05:00:00Z == 2026-12-25 9:00 PM PST
+    let winter_ms: i64 = 1_798_261_200_000;
+    let winter_fmt = poker_pg::format_timestamp_in_tz(&pool, winter_ms, "America/Los_Angeles")
+        .await
+        .expect("format winter");
+    assert!(winter_fmt.contains("9:00 PM PST"), "got: {winter_fmt}");
+
+    // 2026-07-04T04:00:00Z == 2026-07-03 9:00 PM PDT
+    let summer_ms: i64 = 1_783_137_600_000;
+    let summer_fmt = poker_pg::format_timestamp_in_tz(&pool, summer_ms, "America/Los_Angeles")
+        .await
+        .expect("format summer");
+    assert!(summer_fmt.contains("9:00 PM PDT"), "got: {summer_fmt}");
+
+    // 3. DST spring-forward weekly rollover keeps wall-clock 9:00 PM in America/Los_Angeles:
+    // US DST spring-forward 2026 is Sunday March 8, 2026.
+    // Friday March 6, 2026 9:00 PM PST == 2026-03-07T05:00:00Z (1772859600000 ms).
+    // Next Friday March 13, 2026 9:00 PM PDT == 2026-03-14T04:00:00Z (1773460800000 ms) — 167 hours later!
+    let auth = std::sync::Arc::new(poker_pg::PgAuthRepo::new(
+        pool.clone(),
+        poker_auth::JwtConfig {
+            issuer: "pg-tz-test".to_owned(),
+            secret: b"pg-tz-test-secret-key-32-bytes!!!!".to_vec(),
+            access_ttl_secs: 900,
+            refresh_ttl_secs: 3600,
+        },
+    ));
+    let clubs = poker_pg::PgClubRepo::new(pool.clone(), auth.clone());
+    let (owner_uid, _) = auth
+        .upsert_user_binding(
+            "google",
+            &format!("tz-owner-{}", unique_u64()),
+            "TzHost",
+            None,
+            None,
+            Timestamp::from_secs(1_772_850_000),
+        )
+        .await
+        .unwrap();
+    let club_id = AuthClubId(unique_u64());
+    clubs
+        .create_club(
+            club_id,
+            owner_uid,
+            "DST Test Club",
+            "TzHost",
+            Timestamp::from_secs(1_772_850_000),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mar6_pst_ms: i64 = sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM TIMESTAMP '2026-03-07 05:00:00+00') * 1000)::bigint",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let expected_mar13_pdt_ms: i64 = sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM TIMESTAMP '2026-03-14 04:00:00+00') * 1000)::bigint",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let code = format!("TZ{}", unique_u64() % 1_000_000);
+    let created = sched_repo
+        .create_schedule(
+            &poker_pg::CreateClubScheduleParams {
+                club_id: club_id.0 as i64,
+                created_by: owner_uid.0 as i64,
+                title: "Friday PT Home Game".to_owned(),
+                variant: "NLH".to_owned(),
+                small_blind: 10,
+                big_blind: 20,
+                max_seats: 9,
+                scheduled_start_ms: mar6_pst_ms,
+                recurrence: "weekly".to_owned(),
+                timezone: "America/Los_Angeles".to_owned(),
+                created_at_ms: mar6_pst_ms - 86_400_000,
+                invite_code: code.clone(),
+            },
+            20,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(created.timezone, "America/Los_Angeles");
+
+    // Advance clock 3 hours past Mar 6 9:00 PM PST -> should roll over to Mar 13 9:00 PM PDT (NOT 10:00 PM PDT!).
+    let rolled = sched_repo
+        .rollover_expired_weekly(mar6_pst_ms + 3 * 3_600_000, 2 * 3_600_000, 7 * 86_400_000)
+        .await
+        .unwrap();
+    assert_eq!(rolled, 1);
+
+    let after = sched_repo
+        .get_active_view(created.id, club_id.0 as i64, owner_uid.0 as i64, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.scheduled_start_ms, expected_mar13_pdt_ms,
+        "weekly rollover must preserve 9:00 PM PDT across spring-forward DST"
+    );
+}

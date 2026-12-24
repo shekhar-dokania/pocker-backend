@@ -26,6 +26,8 @@ pub struct ClubGameScheduleRow {
     pub scheduled_start_ms: i64,
     /// Recurrence mode (`"once"` or `"weekly"`).
     pub recurrence: String,
+    /// IANA timezone identifier (e.g. `"America/Los_Angeles"`, `"UTC"`).
+    pub timezone: String,
     /// Start timestamp for which a 15-minute reminder has already been sent, if any.
     pub reminder_sent_for_ms: Option<i64>,
     /// Cancellation timestamp in epoch milliseconds, if cancelled.
@@ -57,6 +59,9 @@ pub struct ClubGameScheduleView {
     pub scheduled_start_ms: i64,
     /// Recurrence mode (`"once"` or `"weekly"`).
     pub recurrence: String,
+    /// IANA timezone identifier (e.g. `"America/Los_Angeles"`, `"UTC"`).
+    #[serde(default = "default_utc_tz")]
+    pub timezone: String,
     /// Count of members who RSVP'd `"in"`.
     pub in_count: i64,
     /// Count of members who RSVP'd `"maybe"`.
@@ -92,10 +97,106 @@ pub struct CreateClubScheduleParams {
     pub scheduled_start_ms: i64,
     /// Recurrence mode (`"once"` or `"weekly"`).
     pub recurrence: String,
+    /// IANA timezone identifier (e.g. `"America/Los_Angeles"`, `"UTC"`).
+    pub timezone: String,
     /// Creation timestamp in epoch milliseconds.
     pub created_at_ms: i64,
     /// Shareable 8-character uppercase invite code for `/game/{invite_code}`.
     pub invite_code: String,
+}
+
+fn default_utc_tz() -> String {
+    "UTC".to_owned()
+}
+
+/// Format a UTC offset (in seconds) as `"UTC"`, `"UTC+7"`, `"UTC-8"`, or `"UTC+5:30"`.
+#[must_use]
+pub fn format_utc_offset_label(offset_secs: i64) -> String {
+    if offset_secs == 0 {
+        return "UTC".to_owned();
+    }
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs = offset_secs.unsigned_abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    if mins == 0 {
+        format!("UTC{sign}{hours}")
+    } else {
+        format!("UTC{sign}{hours}:{mins:02}")
+    }
+}
+
+/// Map common IANA timezone + exact DST offset at an instant to a friendly short abbreviation.
+/// Falls back to [`format_utc_offset_label`] so future DST transitions are always accurate.
+#[must_use]
+pub fn short_tz_label_for_offset(tz: &str, offset_secs: i64) -> String {
+    let abbrev = match (tz, offset_secs) {
+        ("America/Los_Angeles" | "US/Pacific", -28_800) => Some("PST"),
+        ("America/Los_Angeles" | "US/Pacific", -25_200) => Some("PDT"),
+        ("America/Denver" | "US/Mountain", -25_200) => Some("MST"),
+        ("America/Denver" | "US/Mountain", -21_600) => Some("MDT"),
+        ("America/Phoenix", -25_200) => Some("MST"),
+        ("America/Chicago" | "US/Central", -21_600) => Some("CST"),
+        ("America/Chicago" | "US/Central", -18_000) => Some("CDT"),
+        ("America/New_York" | "US/Eastern", -18_000) => Some("EST"),
+        ("America/New_York" | "US/Eastern", -14_400) => Some("EDT"),
+        ("Europe/London", 0) => Some("GMT"),
+        ("Europe/London", 3_600) => Some("BST"),
+        ("Europe/Berlin" | "Europe/Paris" | "Europe/Amsterdam" | "Europe/Madrid", 3_600) => {
+            Some("CET")
+        }
+        ("Europe/Berlin" | "Europe/Paris" | "Europe/Amsterdam" | "Europe/Madrid", 7_200) => {
+            Some("CEST")
+        }
+        ("Asia/Kolkata" | "Asia/Calcutta", 19_800) => Some("IST"),
+        ("Asia/Bangkok", 25_200) => Some("ICT"),
+        ("Asia/Singapore", 28_800) => Some("SGT"),
+        ("Asia/Tokyo", 32_400) => Some("JST"),
+        ("Australia/Sydney", 36_000) => Some("AEST"),
+        ("Australia/Sydney", 39_600) => Some("AEDT"),
+        ("UTC" | "Etc/UTC", 0) => Some("UTC"),
+        _ => None,
+    };
+    abbrev
+        .map(str::to_owned)
+        .unwrap_or_else(|| format_utc_offset_label(offset_secs))
+}
+
+/// Validate `raw_tz` against PostgreSQL's built-in `pg_timezone_names` and return the canonical IANA name.
+pub async fn validate_iana_timezone(pool: &PgPool, raw_tz: &str) -> Result<String, String> {
+    let trimmed = raw_tz.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("timezone must be a valid IANA identifier".to_owned());
+    }
+    let found: Option<String> =
+        sqlx::query_scalar("SELECT name FROM pg_timezone_names WHERE lower(name) = lower($1) LIMIT 1")
+            .bind(trimmed)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    found.ok_or_else(|| format!("unknown timezone '{trimmed}'"))
+}
+
+/// Format `epoch_ms` in `tz` using PostgreSQL's tzdata (accurate for future DST transitions).
+pub async fn format_timestamp_in_tz(pool: &PgPool, epoch_ms: i64, tz: &str) -> Option<String> {
+    let row: Option<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT
+            to_char(ts AT TIME ZONE $2, 'Dy, Mon FMDD · FMHH12:MI AM'),
+            EXTRACT(EPOCH FROM ((ts AT TIME ZONE $2) - (ts AT TIME ZONE 'UTC')))::bigint
+        FROM (SELECT to_timestamp($1::double precision / 1000.0) AS ts) q
+        "#,
+    )
+    .bind(epoch_ms)
+    .bind(tz)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    row.map(|(local_str, offset_secs)| {
+        let abbrev = short_tz_label_for_offset(tz, offset_secs);
+        format!("{local_str} {abbrev}")
+    })
 }
 
 /// PostgreSQL repository for `club_game_schedules` and `club_game_rsvps`.
@@ -109,6 +210,12 @@ impl PgClubScheduleRepo {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Expose the underlying [`PgPool`] for shared timezone validation/formatting helpers.
+    #[must_use]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     /// Create a new schedule if the club has fewer than `max_active_per_club` active schedules.
@@ -148,11 +255,11 @@ impl PgClubScheduleRepo {
             r#"
             INSERT INTO club_game_schedules (
                 club_id, created_by, title, variant, small_blind, big_blind,
-                max_seats, scheduled_start_ms, recurrence, created_at_ms, invite_code
+                max_seats, scheduled_start_ms, recurrence, timezone, created_at_ms, invite_code
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING id, club_id, created_by, title, variant, small_blind, big_blind,
-                      max_seats, scheduled_start_ms, recurrence, reminder_sent_for_ms,
+                      max_seats, scheduled_start_ms, recurrence, timezone, reminder_sent_for_ms,
                       cancelled_at_ms, created_at_ms, invite_code
             "#,
         )
@@ -165,6 +272,7 @@ impl PgClubScheduleRepo {
         .bind(params.max_seats)
         .bind(params.scheduled_start_ms)
         .bind(&params.recurrence)
+        .bind(&params.timezone)
         .bind(params.created_at_ms)
         .bind(&params.invite_code)
         .fetch_one(&mut *tx)
@@ -194,6 +302,7 @@ impl PgClubScheduleRepo {
                 s.max_seats,
                 s.scheduled_start_ms,
                 s.recurrence,
+                s.timezone,
                 s.invite_code,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
@@ -238,6 +347,7 @@ impl PgClubScheduleRepo {
                 s.max_seats,
                 s.scheduled_start_ms,
                 s.recurrence,
+                s.timezone,
                 s.invite_code,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
@@ -279,6 +389,7 @@ impl PgClubScheduleRepo {
                 s.max_seats,
                 s.scheduled_start_ms,
                 s.recurrence,
+                s.timezone,
                 s.invite_code,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
@@ -384,7 +495,7 @@ impl PgClubScheduleRepo {
         let rows = sqlx::query(
             r#"
             SELECT id, club_id, created_by, title, variant, small_blind, big_blind,
-                   max_seats, scheduled_start_ms, recurrence, reminder_sent_for_ms,
+                   max_seats, scheduled_start_ms, recurrence, timezone, reminder_sent_for_ms,
                    cancelled_at_ms, created_at_ms, invite_code
             FROM club_game_schedules
             WHERE cancelled_at_ms IS NULL
@@ -455,8 +566,8 @@ impl PgClubScheduleRepo {
 
     /// Roll over expired `"weekly"` schedules whose `scheduled_start_ms < now_ms - grace_ms`.
     ///
-    /// Advances each by multiples of `7 * 86_400_000` until strictly in the future (`> now_ms`),
-    /// clears `reminder_sent_for_ms`, and deletes its existing rows in `club_game_rsvps`.
+    /// Advances each in the schedule's IANA timezone using PostgreSQL calendar interval arithmetic
+    /// (`+ N * INTERVAL '7 days'`) so wall-clock times stay locked across DST transitions.
     pub async fn rollover_expired_weekly(
         &self,
         now_ms: i64,
@@ -464,9 +575,9 @@ impl PgClubScheduleRepo {
         week_ms: i64,
     ) -> Result<u64, String> {
         let cutoff = now_ms.saturating_sub(grace_ms);
-        let expired: Vec<(i64, i64)> = sqlx::query_as(
+        let expired: Vec<(i64, i64, String)> = sqlx::query_as(
             r#"
-            SELECT id, scheduled_start_ms
+            SELECT id, scheduled_start_ms, timezone
             FROM club_game_schedules
             WHERE cancelled_at_ms IS NULL
               AND recurrence = 'weekly'
@@ -481,10 +592,52 @@ impl PgClubScheduleRepo {
         .map_err(|e| e.to_string())?;
 
         let mut rolled = 0u64;
-        for (schedule_id, old_start_ms) in expired {
+        for (schedule_id, old_start_ms, timezone) in expired {
+            let tz = if timezone.trim().is_empty() {
+                "UTC"
+            } else {
+                timezone.trim()
+            };
             let diff = now_ms.saturating_sub(old_start_ms);
-            let weeks = diff / week_ms + 1;
-            let next_start_ms = old_start_ms.saturating_add(weeks.saturating_mul(week_ms));
+            let mut weeks = i32::try_from(diff / week_ms + 1).unwrap_or(1).max(1);
+            let mut next_start_ms: i64 = sqlx::query_scalar(
+                r#"
+                SELECT (
+                    EXTRACT(EPOCH FROM (
+                        ((to_timestamp($1::double precision / 1000.0) AT TIME ZONE $2)
+                            + ($3::int * INTERVAL '7 days'))
+                        AT TIME ZONE $2
+                    )) * 1000
+                )::bigint
+                "#,
+            )
+            .bind(old_start_ms)
+            .bind(tz)
+            .bind(weeks)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+
+            if next_start_ms <= now_ms {
+                weeks = weeks.saturating_add(1);
+                next_start_ms = sqlx::query_scalar(
+                    r#"
+                    SELECT (
+                        EXTRACT(EPOCH FROM (
+                            ((to_timestamp($1::double precision / 1000.0) AT TIME ZONE $2)
+                                + ($3::int * INTERVAL '7 days'))
+                            AT TIME ZONE $2
+                        )) * 1000
+                    )::bigint
+                    "#,
+                )
+                .bind(old_start_ms)
+                .bind(tz)
+                .bind(weeks)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
 
             let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
             let updated = sqlx::query(
@@ -530,6 +683,7 @@ fn row_to_schedule(row: &sqlx::postgres::PgRow) -> ClubGameScheduleRow {
         max_seats: row.get("max_seats"),
         scheduled_start_ms: row.get("scheduled_start_ms"),
         recurrence: row.get("recurrence"),
+        timezone: row.get("timezone"),
         reminder_sent_for_ms: row.get("reminder_sent_for_ms"),
         cancelled_at_ms: row.get("cancelled_at_ms"),
         created_at_ms: row.get("created_at_ms"),
@@ -548,6 +702,7 @@ fn row_to_view(row: &sqlx::postgres::PgRow, can_manage: bool) -> ClubGameSchedul
         max_seats: row.get("max_seats"),
         scheduled_start_ms: row.get("scheduled_start_ms"),
         recurrence: row.get("recurrence"),
+        timezone: row.get("timezone"),
         in_count: row.get("in_count"),
         maybe_count: row.get("maybe_count"),
         out_count: row.get("out_count"),

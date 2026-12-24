@@ -44,6 +44,9 @@ pub struct CreateClubScheduleInput {
     pub scheduled_start_ms: i64,
     /// Recurrence mode (`"once"` or `"weekly"`).
     pub recurrence: String,
+    /// Optional IANA timezone identifier (e.g. `"America/Los_Angeles"`); defaults to `"UTC"`.
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 /// Validated fields ready for persistence.
@@ -63,6 +66,8 @@ pub struct ValidatedCreateSchedule {
     pub scheduled_start_ms: i64,
     /// Recurrence mode (`"once"` or `"weekly"`).
     pub recurrence: String,
+    /// Validated IANA timezone identifier (`"UTC"` if omitted).
+    pub timezone: String,
 }
 
 /// Errors produced by [`ClubScheduleService`] and its validators.
@@ -90,6 +95,128 @@ impl std::fmt::Display for ClubScheduleError {
 }
 
 impl std::error::Error for ClubScheduleError {}
+
+/// Validate and normalize an optional IANA timezone string (`None`/blank -> `"UTC"`).
+pub fn normalize_timezone_format(raw: Option<&str>) -> Result<String, String> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok("UTC".to_owned());
+    };
+    if s.len() > 64
+        || s.contains("..")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'+' | b'-'))
+    {
+        return Err("timezone must be a valid IANA identifier".to_owned());
+    }
+    Ok(s.to_owned())
+}
+
+/// Escape text per RFC 5545 for iCalendar `.ics` property values.
+#[must_use]
+pub fn escape_ics_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ';' => out.push_str("\\;"),
+            ',' => out.push_str("\\,"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Format epoch milliseconds as an RFC 5545 UTC timestamp (`YYYYMMDDTHHMMSSZ`).
+#[must_use]
+pub fn format_ics_utc_timestamp(epoch_ms: i64) -> String {
+    let secs = epoch_ms.div_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+
+    // Howard Hinnant civil-from-days algorithm (UTC, zero dependencies).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
+/// Render an RFC 5545 `.ics` calendar invite with optional weekly recurrence and 15-minute alarm.
+#[must_use]
+pub fn render_ics_calendar(
+    uid: &str,
+    title: &str,
+    description: &str,
+    start_ms: i64,
+    duration_ms: i64,
+    is_weekly: bool,
+    invite_url: &str,
+    now_ms: i64,
+) -> String {
+    let dtstamp = format_ics_utc_timestamp(now_ms);
+    let dtstart = format_ics_utc_timestamp(start_ms);
+    let dtend = format_ics_utc_timestamp(start_ms.saturating_add(duration_ms.max(15 * 60_000)));
+    let summary = escape_ics_text(title);
+    let desc = escape_ics_text(description);
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_owned(),
+        "VERSION:2.0".to_owned(),
+        "PRODID:-//Ace Kicker//Club Poker//EN".to_owned(),
+        "CALSCALE:GREGORIAN".to_owned(),
+        "METHOD:PUBLISH".to_owned(),
+        "BEGIN:VEVENT".to_owned(),
+        format!("UID:{uid}"),
+        format!("DTSTAMP:{dtstamp}"),
+        format!("DTSTART:{dtstart}"),
+        format!("DTEND:{dtend}"),
+    ];
+    if is_weekly {
+        lines.push("RRULE:FREQ=WEEKLY".to_owned());
+    }
+    lines.push(format!("SUMMARY:{summary}"));
+    lines.push(format!("DESCRIPTION:{desc}"));
+    lines.push(format!("URL:{invite_url}"));
+    lines.push("BEGIN:VALARM".to_owned());
+    lines.push("TRIGGER:-PT15M".to_owned());
+    lines.push("ACTION:DISPLAY".to_owned());
+    lines.push(format!("DESCRIPTION:{summary} starts in 15 minutes"));
+    lines.push("END:VALARM".to_owned());
+    lines.push("END:VEVENT".to_owned());
+    lines.push("END:VCALENDAR".to_owned());
+    lines.join("\r\n") + "\r\n"
+}
+
+/// Format epoch ms as a readable UTC fallback label when Postgres is unavailable.
+#[must_use]
+pub fn format_utc_fallback_label(epoch_ms: i64) -> String {
+    let ts = format_ics_utc_timestamp(epoch_ms);
+    let year = &ts[0..4];
+    let month: usize = ts[4..6].parse().unwrap_or(1);
+    let day: u32 = ts[6..8].parse().unwrap_or(1);
+    let hour24: u32 = ts[9..11].parse().unwrap_or(0);
+    let min = &ts[11..13];
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mon = months.get(month.saturating_sub(1)).copied().unwrap_or("Jan");
+    let (h12, ampm) = match hour24 {
+        0 => (12, "AM"),
+        1..=11 => (hour24, "AM"),
+        12 => (12, "PM"),
+        _ => (hour24 - 12, "PM"),
+    };
+    format!("{mon} {day}, {year} · {h12}:{min} {ampm} UTC")
+}
 
 /// Validate creation input against server-authoritative constraints.
 pub fn validate_create_schedule(
@@ -141,6 +268,9 @@ pub fn validate_create_schedule(
         ));
     }
 
+    let timezone = normalize_timezone_format(input.timezone.as_deref())
+        .map_err(ClubScheduleError::Validation)?;
+
     Ok(ValidatedCreateSchedule {
         title: title.to_owned(),
         variant: variant.to_owned(),
@@ -149,6 +279,7 @@ pub fn validate_create_schedule(
         max_seats: input.max_seats,
         scheduled_start_ms: input.scheduled_start_ms,
         recurrence: recurrence.to_owned(),
+        timezone,
     })
 }
 
@@ -219,6 +350,7 @@ impl InMemorySchedules {
             max_seats: row.max_seats,
             scheduled_start_ms: row.scheduled_start_ms,
             recurrence: row.recurrence.clone(),
+            timezone: row.timezone.clone(),
             in_count,
             maybe_count,
             out_count,
@@ -310,6 +442,29 @@ impl ClubScheduleService {
         Ok(found)
     }
 
+    /// Format `epoch_ms` in `tz` using Postgres tzdata when available, or UTC fallback.
+    pub async fn format_event_time_in_tz(&self, epoch_ms: i64, tz: &str) -> String {
+        if let Some(pg) = &self.pg {
+            if let Some(formatted) =
+                poker_pg::format_timestamp_in_tz(pg.pool(), epoch_ms, tz).await
+            {
+                return formatted;
+            }
+        }
+        format_utc_fallback_label(epoch_ms)
+    }
+
+    /// Validate an IANA timezone string against Postgres `pg_timezone_names` when available.
+    pub async fn validate_timezone(&self, raw_tz: Option<&str>) -> Result<String, ClubScheduleError> {
+        let normalized = normalize_timezone_format(raw_tz).map_err(ClubScheduleError::Validation)?;
+        if let Some(pg) = &self.pg {
+            return poker_pg::validate_iana_timezone(pg.pool(), &normalized)
+                .await
+                .map_err(ClubScheduleError::Validation);
+        }
+        Ok(normalized)
+    }
+
     /// Validate and create a new scheduled game for `club_id`.
     pub async fn create_schedule(
         &self,
@@ -318,9 +473,12 @@ impl ClubScheduleService {
         input: &CreateClubScheduleInput,
         now_ms: i64,
     ) -> Result<ClubGameScheduleView, ClubScheduleError> {
-        let valid = validate_create_schedule(input, now_ms)?;
+        let mut valid = validate_create_schedule(input, now_ms)?;
         let invite_code = generate_schedule_invite_code();
         if let Some(pg) = &self.pg {
+            valid.timezone = poker_pg::validate_iana_timezone(pg.pool(), &valid.timezone)
+                .await
+                .map_err(ClubScheduleError::Validation)?;
             let params = CreateClubScheduleParams {
                 club_id,
                 created_by: i64::try_from(created_by).unwrap_or(0),
@@ -331,6 +489,7 @@ impl ClubScheduleService {
                 max_seats: valid.max_seats,
                 scheduled_start_ms: valid.scheduled_start_ms,
                 recurrence: valid.recurrence,
+                timezone: valid.timezone,
                 created_at_ms: now_ms,
                 invite_code,
             };
@@ -353,6 +512,7 @@ impl ClubScheduleService {
                 max_seats: row.max_seats,
                 scheduled_start_ms: row.scheduled_start_ms,
                 recurrence: row.recurrence,
+                timezone: row.timezone,
                 in_count: 0,
                 maybe_count: 0,
                 out_count: 0,
@@ -386,6 +546,7 @@ impl ClubScheduleService {
             max_seats: valid.max_seats,
             scheduled_start_ms: valid.scheduled_start_ms,
             recurrence: valid.recurrence,
+            timezone: valid.timezone,
             reminder_sent_for_ms: None,
             cancelled_at_ms: None,
             created_at_ms: now_ms,
@@ -651,6 +812,7 @@ mod tests {
             max_seats: 6,
             scheduled_start_ms: start_ms,
             recurrence: "weekly".to_owned(),
+            timezone: Some("America/Los_Angeles".to_owned()),
         }
     }
 
@@ -802,5 +964,36 @@ mod tests {
             .await
             .expect_err("21st should fail");
         assert!(matches!(err, ClubScheduleError::LimitExceeded(_)));
+    }
+
+    #[test]
+    fn timezone_format_and_ics_rendering() {
+        assert_eq!(normalize_timezone_format(None).unwrap(), "UTC");
+        assert_eq!(normalize_timezone_format(Some("   ")).unwrap(), "UTC");
+        assert_eq!(
+            normalize_timezone_format(Some("America/Los_Angeles")).unwrap(),
+            "America/Los_Angeles"
+        );
+        assert!(normalize_timezone_format(Some("../etc/passwd")).is_err());
+
+        let ics = render_ics_calendar(
+            "game-test@acekicker.app",
+            "Friday, Play Chips",
+            "Line 1\nLine 2; semi",
+            1_798_261_200_000,
+            2 * 3_600_000,
+            true,
+            "https://acekicker.app/game/ABCDEFGH",
+            1_798_000_000_000,
+        );
+        assert!(ics.contains("BEGIN:VCALENDAR\r\n"));
+        assert!(ics.contains("DTSTART:20261226T050000Z\r\n"));
+        assert!(ics.contains("DTEND:20261226T070000Z\r\n"));
+        assert!(ics.contains("RRULE:FREQ=WEEKLY\r\n"));
+        assert!(ics.contains("SUMMARY:Friday\\, Play Chips\r\n"));
+        assert!(ics.contains("DESCRIPTION:Line 1\\nLine 2\\; semi\r\n"));
+        assert!(ics.contains("URL:https://acekicker.app/game/ABCDEFGH\r\n"));
+        assert!(ics.contains("TRIGGER:-PT15M\r\n"));
+        assert!(ics.ends_with("END:VCALENDAR\r\n"));
     }
 }

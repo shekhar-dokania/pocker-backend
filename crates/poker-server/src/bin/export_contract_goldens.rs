@@ -736,6 +736,7 @@ fn build_tournament_lobby_goldens() -> Result<(Value, Value), Box<dyn std::error
                         buyin_chips: 1_000,
                         start_mode: TournamentStartMode::Sng,
                         scheduled_start_ms: None,
+                        timezone: None,
                         entry_mode: TournamentEntryMode::Reentry,
                         max_reentries: 2,
                         late_reg_levels: 4,

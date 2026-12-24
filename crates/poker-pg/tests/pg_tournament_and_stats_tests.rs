@@ -131,6 +131,7 @@ fn sample_tournament_config(allow_guest_link: bool) -> TournamentConfig {
         require_approval: false,
         club_pool_entry_bps: 0,
         allow_guest_link,
+        timezone: None,
     }
 }
 

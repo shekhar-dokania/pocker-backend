@@ -38,6 +38,7 @@ fn base_config() -> TournamentConfig {
         require_approval: false,
         club_pool_entry_bps: 0,
         allow_guest_link: true,
+        timezone: None,
     }
 }
 

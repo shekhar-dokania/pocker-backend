@@ -107,6 +107,9 @@ pub struct TournamentConfigInput {
     /// Optional scheduled start Unix epoch ms (required when `start_mode == Scheduled`).
     #[serde(default)]
     pub scheduled_start_ms: Option<u64>,
+    /// Optional IANA timezone identifier (e.g. `"America/Los_Angeles"`); defaults to `"UTC"` for scheduled tournaments.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Entry mode (`Freezeout`, `Reentry`, or `RebuyAddon`).
     pub entry_mode: TournamentEntryMode,
     /// Max re-entries per player (`Reentry` mode).
@@ -695,6 +698,8 @@ pub struct PublicTournamentPreview {
     pub allow_guest_link: bool,
     /// Scheduled start timestamp in Unix epoch ms (if any).
     pub scheduled_start_ms: Option<u64>,
+    /// Optional IANA timezone identifier for scheduled start display & calendar invites.
+    pub timezone: Option<String>,
 }
 
 /// Compact summary item returned by `GET /v1/tournaments/mine`.
@@ -722,6 +727,8 @@ pub struct UserTournamentSummary {
     pub total_entries: u32,
     /// Scheduled start epoch ms (if any).
     pub scheduled_start_ms: Option<u64>,
+    /// Optional IANA timezone identifier.
+    pub timezone: Option<String>,
     /// Last updated epoch ms.
     pub updated_at_ms: u64,
     /// Ended epoch ms (if terminal).
@@ -1520,6 +1527,7 @@ impl TournamentManager {
             total_entries: rec.total_entries,
             allow_guest_link: rec.config.allow_guest_link,
             scheduled_start_ms: rec.config.scheduled_start_ms,
+            timezone: rec.config.timezone.clone(),
         })
     }
 
@@ -1614,6 +1622,7 @@ impl TournamentManager {
                             players_remaining: rec.active_player_count() as u32,
                             total_entries: rec.total_entries,
                             scheduled_start_ms: rec.config.scheduled_start_ms,
+                            timezone: rec.config.timezone.clone(),
                             updated_at_ms: rec.updated_at_ms,
                             ended_at_ms: rec.ended_at_ms,
                         },
@@ -1636,6 +1645,7 @@ impl TournamentManager {
                         players_remaining: 0,
                         total_entries: pt.total_entries,
                         scheduled_start_ms: pt.config.scheduled_start_ms,
+                        timezone: pt.config.timezone,
                         updated_at_ms: pt.updated_at_ms,
                         ended_at_ms: pt.ended_at_ms,
                     });
@@ -5194,6 +5204,7 @@ fn build_summary_json(t: &TournamentRecord, is_director: bool) -> Value {
         "starting_stack": t.config.starting_stack,
         "start_mode": t.config.start_mode,
         "scheduled_start_ms": t.config.scheduled_start_ms,
+        "timezone": t.config.timezone,
         "entry_mode": t.config.entry_mode,
         "bounty_mode": t.config.bounty_mode,
         "bounty_chips": t.config.bounty_chips,
@@ -5245,6 +5256,14 @@ fn build_validated_config(
     } else {
         input.blind_levels
     };
+    let normalized_tz = match crate::club_schedules::normalize_timezone_format(
+        input.timezone.as_deref(),
+    ) {
+        Ok(tz) if matches!(input.start_mode, TournamentStartMode::Scheduled) => Some(tz),
+        Ok(tz) if input.timezone.as_deref().is_some_and(|s| !s.trim().is_empty()) => Some(tz),
+        Ok(_) => None,
+        Err(msg) => return Err(TournamentApiError::BadRequest(msg)),
+    };
     let cfg = TournamentConfig {
         variant,
         table_size: input.table_size,
@@ -5254,6 +5273,7 @@ fn build_validated_config(
         buyin_chips: input.buyin_chips,
         start_mode: input.start_mode,
         scheduled_start_ms: input.scheduled_start_ms,
+        timezone: normalized_tz,
         entry_mode: input.entry_mode,
         max_reentries: input.max_reentries,
         late_reg_levels: input.late_reg_levels,

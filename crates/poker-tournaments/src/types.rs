@@ -147,6 +147,9 @@ pub struct TournamentConfig {
     pub start_mode: TournamentStartMode,
     /// Scheduled start timestamp in Unix epoch milliseconds (required when `start_mode == Scheduled`).
     pub scheduled_start_ms: Option<u64>,
+    /// Optional IANA timezone identifier for scheduled start display & calendar invites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     /// Entry format (`Freezeout`, `Reentry`, or `RebuyAddon`).
     pub entry_mode: TournamentEntryMode,
     /// Maximum re-entries permitted per player (`> 0` for `Reentry`, `0` for `Freezeout`).
