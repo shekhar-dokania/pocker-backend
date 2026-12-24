@@ -4012,8 +4012,9 @@ impl TableActor {
             return Err("Invalid player for Co-Host.".to_owned());
         }
         if promote
+            && self.metadata.club_id.is_none()
             && (target_user_id == self.metadata.launched_by
-                || (self.metadata.club_id.is_none() && target_user_id == self.metadata.owner_id))
+                || target_user_id == self.metadata.owner_id)
         {
             return Err("This player is already the primary table host.".to_owned());
         }
@@ -4118,8 +4119,7 @@ impl TableActor {
                 .is_ok()
             {
                 true
-            } else if actor == self.metadata.launched_by || self.co_host_user_ids.contains(&actor)
-            {
+            } else if self.co_host_user_ids.contains(&actor) {
                 self.ports
                     .clubs
                     .verify_table_join_eligible(

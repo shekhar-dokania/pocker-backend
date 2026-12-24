@@ -738,6 +738,22 @@ impl ServerHandle {
             }
         }
 
+        let launcher_is_club_manager = self
+            .services
+            .clubs
+            .authorize_floor_action(
+                poker_auth::ClubId(req.club_id.0),
+                poker_auth::UserId(req.actor_id.0),
+                poker_clubs::FloorPermission::ManageTableFloor,
+            )
+            .await
+            .is_ok();
+        let initial_co_host_user_ids = if launcher_is_club_manager {
+            Vec::new()
+        } else {
+            vec![req.actor_id.0]
+        };
+
         let meta = TableMetadata {
             table_id,
             table_name: req.table_name,
@@ -751,13 +767,13 @@ impl ServerHandle {
             is_quick_seat: false,
             tournament_id: None,
             tournament_name: None,
-            co_host_user_ids: Vec::new(),
+            co_host_user_ids: initial_co_host_user_ids,
         };
 
         let actor_handle = spawn_new_table_actor(
             self.services.wal.clone(),
             meta.clone(),
-            req.config,
+            permit.validated_config,
             self.services.primary_node_id.clone(),
             self.actor_ports(),
         )

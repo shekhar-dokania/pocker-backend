@@ -1751,6 +1751,13 @@ impl ClubPort for PgClubRepo {
                 });
             }
 
+            let mut validated_config = template_or_cfg.clone();
+            if member_hosting_allowed {
+                validated_config.club_pool_bps = guardrails.default_club_pool_bps;
+                validated_config.club_pool_cap_chips = guardrails.default_club_pool_cap_chips;
+                validated_config.club_pool_no_flop_no_drop =
+                    guardrails.default_club_pool_no_flop_no_drop;
+            }
             Ok(ClubLaunchPermit {
                 club_id,
                 launched_by: actor,
@@ -1769,7 +1776,7 @@ impl ClubPort for PgClubRepo {
                 } else {
                     None
                 },
-                validated_config: template_or_cfg.clone(),
+                validated_config,
             })
         })
     }

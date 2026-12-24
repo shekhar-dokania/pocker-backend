@@ -1341,6 +1341,13 @@ impl<A: AuthPort> InMemoryClubService<A> {
             (None, None)
         };
 
+        let mut validated_config = cfg.clone();
+        if member_hosting_allowed {
+            validated_config.club_pool_bps = club.guardrails.default_club_pool_bps;
+            validated_config.club_pool_cap_chips = club.guardrails.default_club_pool_cap_chips;
+            validated_config.club_pool_no_flop_no_drop =
+                club.guardrails.default_club_pool_no_flop_no_drop;
+        }
         Ok(ClubLaunchPermit {
             club_id: club.club_id,
             launched_by: actor,
@@ -1351,7 +1358,7 @@ impl<A: AuthPort> InMemoryClubService<A> {
             },
             manager_daily_credit_cap: daily_cap,
             manager_per_table_credit_cap: per_table_cap,
-            validated_config: cfg.clone(),
+            validated_config,
         })
     }
 

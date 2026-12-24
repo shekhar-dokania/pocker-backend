@@ -2092,7 +2092,7 @@ fn hand_bookmarks_end_to_end_auth_and_50_cap() {
 fn table_host_cohost_and_floor_auth_end_to_end() {
     let (auth, sms, clubs, billing, _notifs, handle) = setup_env();
     let addr = handle.local_addr();
-    let (owner_uid, _owner_jwt) = create_verified_user(&auth, &sms, "+15550009201", "Owner");
+    let (owner_uid, owner_jwt) = create_verified_user(&auth, &sms, "+15550009201", "Owner");
     let (host_uid, host_jwt) = create_verified_user(&auth, &sms, "+15550009202", "HostMember");
     let (cohost_uid, cohost_jwt) = create_verified_user(&auth, &sms, "+15550009203", "CoHostMember");
     let (player_uid, player_jwt) = create_verified_user(&auth, &sms, "+15550009204", "PlayerMember");
@@ -2108,6 +2108,9 @@ fn table_host_cohost_and_floor_auth_end_to_end() {
     let club_id = club.club_id;
     let mut guardrails = club.guardrails.clone();
     guardrails.allow_members_to_host = true;
+    guardrails.default_club_pool_bps = 250;
+    guardrails.default_club_pool_cap_chips = 100;
+    guardrails.default_club_pool_no_flop_no_drop = true;
     clubs
         .update_guardrails(club_id, owner_uid, guardrails)
         .unwrap();
@@ -2144,7 +2147,37 @@ fn table_host_cohost_and_floor_auth_end_to_end() {
     let tid_u64 = created["table_id"].as_u64().unwrap();
     let tid = TableId(tid_u64);
 
-    // Host gets can_manage_floor, can_manage_co_hosts, can_terminate.
+    // Member-launched club table inherits club's default Club Pool server-side.
+    let inherited_view = handle.project_table_view(tid, None).unwrap();
+    assert_eq!(inherited_view.config.club_pool_bps, 250);
+    assert_eq!(inherited_view.config.club_pool_cap_chips, 100);
+    assert!(inherited_view.config.club_pool_no_flop_no_drop);
+
+    // Regular Member cannot override Club Pool on launch.
+    let (override_st, override_resp) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&host_jwt),
+        Some(&format!(
+            r#"{{
+                "club_id": {},
+                "table_name": "Override Attempt",
+                "variant": "nlh",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 100,
+                "max_buyin": 5000,
+                "club_pool_bps": 500,
+                "club_pool_cap_chips": 200
+            }}"#,
+            club_id.0
+        )),
+    );
+    assert_eq!(override_st, 403, "member club pool override must fail: {override_resp}");
+
+    // Host gets can_manage_floor, can_manage_co_hosts, can_terminate, and is seeded as default Co-Host.
     let (st, host_view) = send_http_json(
         addr,
         "GET",
@@ -2156,6 +2189,40 @@ fn table_host_cohost_and_floor_auth_end_to_end() {
     assert_eq!(host_view["can_manage_floor"], true);
     assert_eq!(host_view["can_manage_co_hosts"], true);
     assert_eq!(host_view["can_terminate"], true);
+    assert_eq!(host_view["launched_by_user_id"], host_uid.0);
+    assert_eq!(host_view["launched_by_name"], "HostMember");
+    assert_eq!(
+        host_view["co_host_user_ids"],
+        serde_json::json!([host_uid.0])
+    );
+
+    let (st, active_resp) = send_http_json(addr, "GET", "/v1/tables/active", Some(&host_jwt), None);
+    assert_eq!(st, 200);
+    let active_row = active_resp["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["table_id"].as_u64() == Some(tid_u64))
+        .expect("launched table missing from /v1/tables/active");
+    assert_eq!(active_row["launched_by_user_id"], host_uid.0);
+    assert_eq!(active_row["launched_by_name"], "HostMember");
+
+    let (st, club_tables_resp) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/clubs/{}/tables", club_id.0),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    let club_table_row = club_tables_resp["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["table_id"].as_u64() == Some(tid_u64))
+        .expect("launched table missing from /v1/clubs/:id/tables");
+    assert_eq!(club_table_row["launched_by_user_id"], host_uid.0);
+    assert_eq!(club_table_row["launched_by_name"], "HostMember");
 
     // Seat host, cohost, and player on the table.
     let (st, _) = send_http_json(
@@ -2278,10 +2345,9 @@ fn table_host_cohost_and_floor_auth_end_to_end() {
     );
     assert_eq!(st, 200, "promote co-host failed: {promoted}");
     assert_eq!(promoted["is_co_host"], true);
-    assert_eq!(
-        promoted["co_host_user_ids"],
-        serde_json::json!([cohost_uid.0])
-    );
+    let mut expected_both = vec![host_uid.0, cohost_uid.0];
+    expected_both.sort_unstable();
+    assert_eq!(promoted["co_host_user_ids"], serde_json::json!(expected_both));
     let _ = cohost_ws.recv_until(|e| {
         matches!(
             e.payload,
@@ -2304,8 +2370,51 @@ fn table_host_cohost_and_floor_auth_end_to_end() {
     assert_eq!(cohost_view["can_terminate"], false);
     assert_eq!(
         cohost_view["co_host_user_ids"],
-        serde_json::json!([cohost_uid.0])
+        serde_json::json!(expected_both)
     );
+
+    // Seat club Owner temporarily? Even without seating, Owner can inspect & manage;
+    // targeting Club Owner in /co-hosts must fail with already_club_manager.
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/seat"),
+        Some(&owner_jwt),
+        Some(r#"{"seat": 3, "buyin": 1000}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, owner_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&owner_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        owner_view["club_manager_user_ids"],
+        serde_json::json!([owner_uid.0])
+    );
+    let (st, mgr_reject) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/co-hosts"),
+        Some(&host_jwt),
+        Some(&format!(r#"{{"user_id": {}}}"#, owner_uid.0)),
+    );
+    assert_eq!(st, 400);
+    assert_eq!(mgr_reject["error"], "already_club_manager");
+
+    // Self-revoke by launcher is rejected.
+    let (st, self_revoke) = send_http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/tables/{tid_u64}/co-hosts/{}", host_uid.0),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st, 400);
+    assert_eq!(self_revoke["error"], "cannot_self_revoke");
 
     // 4. Co-Host can WS Pause/Resume and update rules, but CANNOT terminate or promote others.
     cohost_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
@@ -2360,7 +2469,10 @@ fn table_host_cohost_and_floor_auth_end_to_end() {
     );
     assert_eq!(st, 200);
     assert_eq!(revoked["is_co_host"], false);
-    assert_eq!(revoked["co_host_user_ids"], serde_json::json!([]));
+    assert_eq!(
+        revoked["co_host_user_ids"],
+        serde_json::json!([host_uid.0])
+    );
     let (st, cohost_after) = send_http_json(
         addr,
         "GET",
@@ -2384,6 +2496,63 @@ fn table_host_cohost_and_floor_auth_end_to_end() {
             })) if m.message.contains("floor controls")
         )
     });
+
+    // 5b. Club Owner can revoke and later re-promote the Member launcher's default Co-Host status.
+    let (st, host_revoked) = send_http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/tables/{tid_u64}/co-hosts/{}", host_uid.0),
+        Some(&owner_jwt),
+        None,
+    );
+    assert_eq!(st, 200, "owner revoke member-launcher failed: {host_revoked}");
+    assert_eq!(host_revoked["co_host_user_ids"], serde_json::json!([]));
+    let (st, host_after_revoke) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(host_after_revoke["can_manage_floor"], false);
+    assert_eq!(host_after_revoke["can_manage_co_hosts"], false);
+    assert_eq!(host_after_revoke["launched_by_user_id"], host_uid.0);
+    assert_eq!(host_after_revoke["launched_by_name"], "HostMember");
+    host_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Launcher revoked".into(),
+        })),
+    }));
+    let _launcher_revoked_notice = host_ws.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::Moderation(ref m))
+            })) if m.message.contains("floor controls")
+        )
+    });
+    assert!(!handle.project_table_view(tid, None).unwrap().paused);
+
+    let (st, host_repromoted) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/co-hosts"),
+        Some(&owner_jwt),
+        Some(&format!(r#"{{"user_id": {}}}"#, host_uid.0)),
+    );
+    assert_eq!(st, 200, "owner re-promote member-launcher failed: {host_repromoted}");
+    let (st, host_after_repromote) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(host_after_repromote["can_manage_floor"], true);
+    assert_eq!(host_after_repromote["can_manage_co_hosts"], true);
 
     // 6. Banned former launcher immediately loses floor/terminate/co-host access.
     clubs
@@ -2432,6 +2601,8 @@ fn table_host_cohost_and_floor_auth_end_to_end() {
     assert_eq!(st, 200);
     assert_eq!(qs_view["can_manage_floor"], false);
     assert_eq!(qs_view["can_manage_co_hosts"], false);
+    assert_eq!(qs_view["launched_by_user_id"], 0);
+    assert!(qs_view["launched_by_name"].is_null());
     let mut qs_ws = WsClient::connect(addr);
     qs_ws.send_envelope(ClientPayload::Join(JoinOrResume {
         table_id: qs_tid.to_string(),

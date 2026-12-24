@@ -272,6 +272,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "schedule_invite_codes",
                     include_str!("../../../migrations/0036_schedule_invite_codes.sql"),
                 ),
+                (
+                    37,
+                    "seed_member_launcher_co_hosts",
+                    include_str!("../../../migrations/0037_seed_member_launcher_co_hosts.sql"),
+                ),
             ];
             Ok(files
                 .iter()

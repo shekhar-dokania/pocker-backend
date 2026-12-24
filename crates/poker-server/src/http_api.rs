@@ -6836,7 +6836,7 @@ async fn can_terminate_table(
         {
             return true;
         }
-        if meta.launched_by.0 == user_id.0 {
+        if meta.launched_by.0 == user_id.0 && meta.co_host_user_ids.contains(&user_id.0) {
             return state
                 .handle
                 .services()
@@ -8102,6 +8102,76 @@ struct ClubTablesQuery {
     limit: Option<i64>,
 }
 
+async fn resolve_user_display_name_cached(
+    state: &ApiState,
+    user_id: u64,
+    seated_hint: Option<&str>,
+    cache: &mut HashMap<u64, Option<String>>,
+) -> Option<String> {
+    if user_id == 0 {
+        return None;
+    }
+    if let Some(hint) = seated_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format_display_name_for_read(hint));
+    }
+    if let Some(cached) = cache.get(&user_id) {
+        return cached.clone();
+    }
+    let resolved = state
+        .handle
+        .services()
+        .auth
+        .get_display_name(AuthUserId(user_id))
+        .await
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| format_display_name_for_read(&s));
+    cache.insert(user_id, resolved.clone());
+    resolved
+}
+
+async fn resolve_table_club_manager_user_ids(
+    state: &ApiState,
+    club_id: u64,
+    candidate_ids: &std::collections::HashSet<u64>,
+) -> Vec<u64> {
+    if candidate_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut ids: Vec<u64> = if let Some(pg_club) = &state.pg_club {
+        pg_club
+            .list_club_admin_ids(AuthClubId(club_id))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| u.0)
+            .filter(|uid| candidate_ids.contains(uid))
+            .collect()
+    } else {
+        let mut out = Vec::new();
+        for &uid in candidate_ids {
+            if state
+                .handle
+                .services()
+                .clubs
+                .authorize_floor_action(
+                    AuthClubId(club_id),
+                    AuthUserId(uid),
+                    FloorPermission::ManageTableFloor,
+                )
+                .await
+                .is_ok()
+            {
+                out.push(uid);
+            }
+        }
+        out
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 async fn list_club_tables_handler(
     headers: HeaderMap,
     Path(club_id): Path<u64>,
@@ -8132,6 +8202,7 @@ async fn list_club_tables_handler(
     let mut live_rows: Vec<(u64, serde_json::Value)> = Vec::new();
     let mut ended_rows: Vec<(u64, serde_json::Value)> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
+    let mut launcher_names: HashMap<u64, Option<String>> = HashMap::new();
 
     for m in state.handle.list_active_tables() {
         if m.club_id != Some(ClubId(club_id)) || m.is_quick_seat || m.tournament_id.is_some() {
@@ -8183,6 +8254,7 @@ async fn list_club_tables_handler(
             seated_players,
             is_hero_seated,
             is_hero_turn,
+            launcher_hint,
         ) = if let Ok(view) = state
             .handle
             .project_table_view_async(m.table_id, None)
@@ -8194,6 +8266,12 @@ async fn list_club_tables_handler(
                 .flatten()
                 .find(|s| s.player_id.0 == claims.sub.0 && !s.leaving_after_hand)
                 .map(|s| s.seat);
+            let launcher_hint = view
+                .seats
+                .iter()
+                .flatten()
+                .find(|s| s.player_id.0 == m.launched_by.0)
+                .map(|s| s.display_name.clone());
             (
                 format_variant_wire(view.config.variant),
                 view.config.small_blind,
@@ -8204,10 +8282,22 @@ async fn list_club_tables_handler(
                 view.seats.iter().flatten().count(),
                 hero_seat.is_some(),
                 hero_seat.is_some() && view.acting_seat == hero_seat,
+                launcher_hint,
             )
         } else {
             continue;
         };
+        let entry_hint = entries
+            .iter()
+            .find(|e| e.user_id.0 == m.launched_by.0)
+            .map(|e| e.display_name.as_str());
+        let launched_by_name = resolve_user_display_name_cached(
+            &state,
+            m.launched_by.0,
+            launcher_hint.as_deref().or(entry_hint),
+            &mut launcher_names,
+        )
+        .await;
 
         // `list_club_tables_handler` already verified active membership in `club_id` above.
         let can_terminate = can_floor_terminate || m.launched_by.0 == claims.sub.0;
@@ -8240,6 +8330,8 @@ async fn list_club_tables_handler(
                 "is_hero_turn": is_hero_turn,
                 "can_terminate": can_terminate,
                 "terminating": terminating,
+                "launched_by_user_id": m.launched_by.0,
+                "launched_by_name": launched_by_name,
             }),
         ));
     }
@@ -8254,6 +8346,13 @@ async fn list_club_tables_handler(
                     continue;
                 }
                 seen_ids.insert(rec.table_id.0);
+                let launched_by_name = resolve_user_display_name_cached(
+                    &state,
+                    rec.launched_by.0,
+                    None,
+                    &mut launcher_names,
+                )
+                .await;
                 let sort_ts = rec.terminated_at_ms.unwrap_or(rec.created_at_ms);
                 ended_rows.push((
                     sort_ts,
@@ -8279,6 +8378,8 @@ async fn list_club_tables_handler(
                         "is_hero_turn": false,
                         "can_terminate": false,
                         "terminating": false,
+                        "launched_by_user_id": rec.launched_by.0,
+                        "launched_by_name": launched_by_name,
                     }),
                 ));
             }
@@ -8299,6 +8400,18 @@ async fn list_club_tables_handler(
             rec.sessions.iter().map(|e| e.user_id.0).collect();
         let total_buy_in: u64 = rec.sessions.iter().map(|e| e.chips_in).sum();
         let hands_played: u64 = rec.sessions.iter().map(|e| e.hands_played as u64).sum();
+        let session_hint = rec
+            .sessions
+            .iter()
+            .find(|e| e.user_id.0 == rec.meta.launched_by.0)
+            .map(|e| e.display_name.as_str());
+        let launched_by_name = resolve_user_display_name_cached(
+            &state,
+            rec.meta.launched_by.0,
+            session_hint,
+            &mut launcher_names,
+        )
+        .await;
         let sort_ts = rec.terminated_at_ms;
         ended_rows.push((
             sort_ts,
@@ -8324,6 +8437,8 @@ async fn list_club_tables_handler(
                 "is_hero_turn": false,
                 "can_terminate": false,
                 "terminating": false,
+                "launched_by_user_id": rec.meta.launched_by.0,
+                "launched_by_name": launched_by_name,
             }),
         ));
     }
@@ -8703,6 +8818,7 @@ async fn list_active_tables_handler(
     let mut fallback_eligible_cache: HashMap<u64, bool> = HashMap::new();
     let mut club_terminate_cache: HashMap<u64, bool> = HashMap::new();
     let mut club_names: HashMap<u64, Option<String>> = HashMap::new();
+    let mut launcher_names: HashMap<u64, Option<String>> = HashMap::new();
 
     for m in metas {
         let mut preloaded_summary: Option<&UserClubSummary> = None;
@@ -8831,6 +8947,25 @@ async fn list_active_tables_handler(
             } else {
                 resolve_club_name(&state, m.club_id, &mut club_names).await
             };
+            let (launched_by_user_id, launched_by_name) =
+                if m.is_quick_seat || m.tournament_id.is_some() {
+                    (0u64, None)
+                } else {
+                    let hint = view
+                        .seats
+                        .iter()
+                        .flatten()
+                        .find(|s| s.player_id.0 == m.launched_by.0)
+                        .map(|s| s.display_name.as_str());
+                    let name = resolve_user_display_name_cached(
+                        &state,
+                        m.launched_by.0,
+                        hint,
+                        &mut launcher_names,
+                    )
+                    .await;
+                    (m.launched_by.0, name)
+                };
             rows.push(serde_json::json!({
                 "table_id": m.table_id.0,
                 "room_code": m.room_code,
@@ -8856,6 +8991,8 @@ async fn list_active_tables_handler(
                 "tournament_id": m.tournament_id,
                 "tournament_name": m.tournament_name,
                 "created_at_ms": m.created_at_ms,
+                "launched_by_user_id": launched_by_user_id,
+                "launched_by_name": launched_by_name,
             }));
         }
     }
@@ -8893,7 +9030,7 @@ async fn is_table_floor_authorized(
         {
             return true;
         }
-        if meta.launched_by.0 == user_id.0 || meta.co_host_user_ids.contains(&user_id.0) {
+        if meta.co_host_user_ids.contains(&user_id.0) {
             return state
                 .handle
                 .services()
@@ -8933,7 +9070,7 @@ async fn can_manage_table_co_hosts(
         {
             return true;
         }
-        if meta.launched_by.0 == user_id.0 {
+        if meta.launched_by.0 == user_id.0 && meta.co_host_user_ids.contains(&user_id.0) {
             return state
                 .handle
                 .services()
@@ -9019,6 +9156,33 @@ async fn set_table_co_host_inner(
             "already_host",
             "You already have host or manager controls for this table.",
         ));
+    }
+    if !promote && target_user_id == claims.sub.0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "cannot_self_revoke",
+            "You cannot remove your own table host status.",
+        ));
+    }
+    if let Some(cid) = meta.club_id {
+        if state
+            .handle
+            .services()
+            .clubs
+            .authorize_floor_action(
+                AuthClubId(cid.0),
+                AuthUserId(target_user_id),
+                FloorPermission::ManageTableFloor,
+            )
+            .await
+            .is_ok()
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "already_club_manager",
+                "Club owners and managers already have full floor controls.",
+            ));
+        }
     }
 
     let mut display_name_hint: Option<String> = None;
@@ -9711,6 +9875,41 @@ async fn get_table_view_handler(
         Some(m) if !m.is_quick_seat && !is_tournament => m.co_host_user_ids.clone(),
         _ => Vec::new(),
     };
+    let (launched_by_user_id, launched_by_name) = match &meta {
+        Some(m) if !m.is_quick_seat && !is_tournament && m.launched_by.0 > 0 => {
+            let hint = view
+                .seats
+                .iter()
+                .flatten()
+                .find(|s| s.player_id.0 == m.launched_by.0)
+                .map(|s| s.display_name.as_str());
+            let mut cache = HashMap::new();
+            let name =
+                resolve_user_display_name_cached(&state, m.launched_by.0, hint, &mut cache).await;
+            (m.launched_by.0, name)
+        }
+        _ => (0u64, None),
+    };
+    let club_manager_user_ids: Vec<u64> = match &meta {
+        Some(m) if !m.is_quick_seat && !is_tournament => {
+            if let Some(cid) = m.club_id {
+                let mut candidates: std::collections::HashSet<u64> = view
+                    .seats
+                    .iter()
+                    .flatten()
+                    .map(|s| s.player_id.0)
+                    .filter(|&uid| uid > 0)
+                    .collect();
+                if m.launched_by.0 > 0 {
+                    candidates.insert(m.launched_by.0);
+                }
+                resolve_table_club_manager_user_ids(&state, cid.0, &candidates).await
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
     let pot_total: u64 = view.pots.iter().map(|p| p.amount).sum::<u64>()
         + view
             .seats
@@ -9722,6 +9921,9 @@ async fn get_table_view_handler(
         "table_id": view.table_id.0,
         "club_id": view.club_id.map(|c| c.0),
         "owner_id": meta.as_ref().map_or(0, |m| m.owner_id.0),
+        "launched_by_user_id": launched_by_user_id,
+        "launched_by_name": launched_by_name,
+        "club_manager_user_ids": club_manager_user_ids,
         "room_code": meta.as_ref().and_then(|m| m.room_code.clone()),
         "table_name": meta.as_ref().map_or_else(|| format!("Table #{}", view.table_id.0), |m| m.table_name.clone()),
         "variant": format_variant_wire(view.config.variant),
