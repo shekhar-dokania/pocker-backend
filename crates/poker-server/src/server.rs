@@ -677,6 +677,29 @@ impl ServerHandle {
         }
     }
 
+    /// Update a player's display name across all active tables belonging to `club_id`.
+    pub fn update_club_player_display_name(
+        &self,
+        club_id: ClubId,
+        user_id: UserId,
+        display_name: String,
+    ) {
+        if let Ok(guard) = self.registry.read() {
+            for (tid, handle) in &guard.tables {
+                if guard
+                    .table_meta
+                    .get(tid)
+                    .is_some_and(|meta| meta.club_id == Some(club_id))
+                {
+                    let _ = handle.tx.try_send(ActorInput::UpdatePlayerDisplayName {
+                        user_id,
+                        display_name: display_name.clone(),
+                    });
+                }
+            }
+        }
+    }
+
     /// Launch a Club table synchronously (blocking wrapper over [`Self::launch_club_table_async`]).
     pub fn launch_club_table(&self, req: LaunchClubTableRequest) -> Result<TableId, ServerError> {
         block_on(self.launch_club_table_async(req))

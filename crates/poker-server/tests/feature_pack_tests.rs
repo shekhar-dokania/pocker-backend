@@ -2997,3 +2997,163 @@ fn schedule_invite_link_aasa_og_rsvp_auto_join_and_pending_queue() {
 
     handle.shutdown();
 }
+
+#[test]
+fn club_nickname_edit_and_server_authoritative_seat_names() {
+    let (auth, sms, clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+
+    let (owner_uid, owner_jwt) = create_verified_user(&auth, &sms, "+15550009501", "Shekhar");
+    let (member_uid, member_jwt) =
+        create_verified_user(&auth, &sms, "+15550009502", "Shekhar Dokania");
+    let (other_uid, other_jwt) = create_verified_user(&auth, &sms, "+15550009503", "RiverRat");
+
+    billing.seed_balance(poker_billing::UserId::from(owner_uid.0.to_string()), 50_000);
+    billing.seed_balance(poker_billing::UserId::from(member_uid.0.to_string()), 50_000);
+    billing.seed_balance(poker_billing::UserId::from(other_uid.0.to_string()), 50_000);
+
+    // In-memory club setup
+    let (club, invite) =
+        block_on(clubs.create_club(owner_uid, "Nick Edit Club", "Shekhar")).unwrap();
+    let m1 = block_on(clubs.redeem_invite(&invite.code, member_uid, "Shekhar Dokania")).unwrap();
+    if m1.status != poker_clubs::MembershipStatus::Active {
+        clubs
+            .approve_member(club.club_id, owner_uid, member_uid)
+            .unwrap();
+    }
+    let m2 = block_on(clubs.redeem_invite(&invite.code, other_uid, "RiverRat")).unwrap();
+    if m2.status != poker_clubs::MembershipStatus::Active {
+        clubs
+            .approve_member(club.club_id, owner_uid, other_uid)
+            .unwrap();
+    }
+
+    // 1. Self cannot change club nickname to another user's global display_name.
+    let (st, taken_err) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/members/{}/nickname", club.club_id.0, owner_uid.0),
+        Some(&owner_jwt),
+        Some(r#"{"nickname":"Shekhar Dokania"}"#),
+    );
+    assert_eq!(st, 409, "must block global display_name impersonation: {taken_err}");
+    assert_eq!(taken_err["code"], "club_nickname_taken");
+    assert!(!taken_err["suggestions"].as_array().unwrap().is_empty());
+
+    // 2. Self can update club nickname to an available unique name.
+    let (st, updated) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/members/{}/nickname", club.club_id.0, owner_uid.0),
+        Some(&owner_jwt),
+        Some(r#"{"nickname":"BossMan"}"#),
+    );
+    assert_eq!(st, 200, "self club nickname edit failed: {updated}");
+    assert_eq!(updated["nickname"], "BossMan");
+
+    // 3. Server-authoritative /seat ignores forged client display_name on standalone table.
+    let (st, st_tbl) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&owner_jwt),
+        Some(r#"{"table_name":"Auth Seat Standalone","variant":"nlh","max_seats":6,"small_blind":5,"big_blind":10,"min_buyin":100,"max_buyin":2000}"#),
+    );
+    assert_eq!(st, 201, "create standalone failed: {st_tbl}");
+    let st_tid = st_tbl["table_id"].as_u64().unwrap();
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{st_tid}/seat"),
+        Some(&owner_jwt),
+        Some(r#"{"seat":0,"buyin":500,"display_name":"Shekhar Dokania"}"#),
+    );
+    assert_eq!(st, 200);
+    let st_view = block_on(handle.project_table_view_async(TableId(st_tid), None)).unwrap();
+    assert_eq!(
+        st_view.seats[0].as_ref().unwrap().display_name,
+        "Shekhar"
+    );
+
+    // 4. Club table /seat uses authoritative club_nickname (ignoring forged body.display_name).
+    let (st, c_tbl) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&owner_jwt),
+        Some(&format!(
+            r#"{{"club_id":{},"table_name":"Auth Seat Club","variant":"nlh","max_seats":6,"small_blind":5,"big_blind":10,"min_buyin":100,"max_buyin":2000}}"#,
+            club.club_id.0
+        )),
+    );
+    assert_eq!(st, 201, "create club table failed: {c_tbl}");
+    let c_tid = c_tbl["table_id"].as_u64().unwrap();
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{c_tid}/seat"),
+        Some(&owner_jwt),
+        Some(r#"{"seat":0,"buyin":500,"display_name":"SpoofedName"}"#),
+    );
+    assert_eq!(st, 200);
+    let c_view = block_on(handle.project_table_view_async(TableId(c_tid), None)).unwrap();
+    assert_eq!(
+        c_view.seats[0].as_ref().unwrap().display_name,
+        "BossMan"
+    );
+
+    // 5. Seated-at-club-table blocks canonical club nickname change (409 seated_at_active_table),
+    //    while casing/spacing polish stays allowed.
+    let (st, seated_err) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/members/{}/nickname", club.club_id.0, owner_uid.0),
+        Some(&owner_jwt),
+        Some(r#"{"nickname":"AnotherNick"}"#),
+    );
+    assert_eq!(st, 409, "seated club nickname rename must fail: {seated_err}");
+    assert_eq!(seated_err["code"], "seated_at_active_table");
+
+    let (st, polish_ok) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/members/{}/nickname", club.club_id.0, owner_uid.0),
+        Some(&owner_jwt),
+        Some(r#"{"nickname":"boss man"}"#),
+    );
+    assert_eq!(st, 200, "casing polish while seated must succeed: {polish_ok}");
+    assert_eq!(polish_ok["nickname"], "Boss Man");
+
+    // 6. Regular member cannot rename someone else; owner can rename regular member.
+    let (st, _) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/members/{}/nickname", club.club_id.0, owner_uid.0),
+        Some(&member_jwt),
+        Some(r#"{"nickname":"Hijacked"}"#),
+    );
+    assert_eq!(st, 403);
+
+    let (st, owner_edit) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/members/{}/nickname", club.club_id.0, other_uid.0),
+        Some(&owner_jwt),
+        Some(r#"{"nickname":"ClubViper"}"#),
+    );
+    assert_eq!(st, 200, "owner rename member failed: {owner_edit}");
+    assert_eq!(owner_edit["nickname"], "ClubViper");
+
+    // 7. Reserved nickname rejected with 409 + suggestions.
+    let (st, res_err) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/members/{}/nickname", club.club_id.0, other_uid.0),
+        Some(&other_jwt),
+        Some(r#"{"nickname":"Admin"}"#),
+    );
+    assert_eq!(st, 409, "reserved club nickname must fail: {res_err}");
+    assert_eq!(res_err["code"], "club_nickname_reserved");
+
+    handle.shutdown();
+}

@@ -525,3 +525,169 @@ async fn social_login_merges_accounts_with_same_verified_email() {
     assert!(relay_is_new);
     assert_ne!(relay_uid, google_uid);
 }
+
+#[tokio::test]
+async fn cross_table_name_uniqueness_and_club_nickname_editing() {
+    let Some((pool, auth_repo)) = setup_auth_repo().await else {
+        return;
+    };
+    let club_repo = poker_pg::PgClubRepo::new(pool.clone(), auth_repo.clone());
+    let now = Timestamp::from_secs(1_700_000_200);
+    let tag = unique_sub("nick").replace('-', "");
+    let base_a = format!("ShekA{tag}").chars().take(18).collect::<String>();
+    let base_b = format!("ShekB{tag}").chars().take(20).collect::<String>();
+    let club_only_nick = format!("ClubX{tag}").chars().take(20).collect::<String>();
+
+    let (u1, _) = auth_repo
+        .upsert_user_binding("google", &format!("nick-u1-{tag}"), &base_a, None, None, now)
+        .await
+        .unwrap();
+    let (u2, _) = auth_repo
+        .upsert_user_binding("google", &format!("nick-u2-{tag}"), &base_b, None, None, now)
+        .await
+        .unwrap();
+    let (u3, _) = auth_repo
+        .upsert_user_binding(
+            "google",
+            &format!("nick-u3-{tag}"),
+            &format!("Mgr{tag}").chars().take(18).collect::<String>(),
+            None,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+
+    for u in [u1, u2, u3] {
+        auth_repo.confirm_age_18_plus(u, now).await.unwrap();
+    }
+
+    let club_id = poker_auth::ClubId(u1.0.saturating_mul(100).saturating_add(77));
+    club_repo
+        .create_club(club_id, u1, "Cross Unique Club", &base_a, now, None)
+        .await
+        .unwrap();
+    club_repo
+        .join_club(club_id, u2, Some(&club_only_nick), now)
+        .await
+        .unwrap();
+    club_repo
+        .join_club(club_id, u3, None, now)
+        .await
+        .unwrap();
+    club_repo
+        .decide_join_request(club_id, u1, u2, true)
+        .await
+        .unwrap();
+    club_repo
+        .decide_join_request(club_id, u1, u3, true)
+        .await
+        .unwrap();
+    // Make u3 a Manager (with ManageMembers perm by default).
+    club_repo
+        .appoint_manager(club_id, u1, u3)
+        .await
+        .unwrap();
+
+    // 1. Global rename to another user's global display_name is rejected with suggestions.
+    let err = auth_repo
+        .update_user_profile(u1, Some(&base_b), false, None)
+        .await
+        .unwrap_err();
+    match err {
+        poker_auth::AuthError::DisplayNameTaken { suggestions } => {
+            assert!(!suggestions.is_empty(), "expected suggestions for taken global name");
+        }
+        other => panic!("expected DisplayNameTaken for global name clash, got {other:?}"),
+    }
+
+    // 2. Global rename to another user's active club_nickname is also rejected!
+    let err = auth_repo
+        .update_user_profile(u1, Some(&club_only_nick), false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, poker_auth::AuthError::DisplayNameTaken { .. }),
+        "expected DisplayNameTaken for cross-table club_nickname clash, got {err:?}"
+    );
+    let chk = auth_repo
+        .check_display_name_availability_pg(u1, &club_only_nick)
+        .await
+        .unwrap();
+    assert!(!chk.available);
+    assert!(!chk.suggestions.is_empty());
+
+    // 3. Global rename does NOT overwrite u2's custom club_nickname (`club_only_nick`).
+    let new_u2_global = format!("GlobU2{tag}").chars().take(20).collect::<String>();
+    let updated_u2_prof = auth_repo
+        .update_user_profile(u2, Some(&new_u2_global), false, None)
+        .await
+        .unwrap();
+    assert_eq!(updated_u2_prof.display_name, new_u2_global);
+    let (u2_club_nick, _, _, _) = club_repo.get_member_nickname_info(club_id, u2).await.unwrap();
+    assert_eq!(
+        u2_club_nick, club_only_nick,
+        "propagate_user_display_name must preserve intentional custom club nicknames"
+    );
+
+    // 4. u2 can polish casing of their own club nickname.
+    let polished = format!("{} ", club_only_nick.to_lowercase());
+    let res = club_repo
+        .update_club_nickname(club_id, u2, u2, &polished)
+        .await
+        .unwrap();
+    assert_eq!(
+        poker_auth::canonical_player_name_key(&res.nickname),
+        poker_auth::canonical_player_name_key(&club_only_nick)
+    );
+
+    // 5. u2 cannot set club nickname to u1's global display_name.
+    let err = club_repo
+        .update_club_nickname(club_id, u2, u2, &base_a)
+        .await
+        .unwrap_err();
+    match err {
+        poker_pg::UpdateClubNicknameError::NicknameTaken { suggestions } => {
+            assert!(!suggestions.is_empty());
+        }
+        other => panic!("expected NicknameTaken for global impersonation, got {other:?}"),
+    }
+
+    // 6. Manager u3 cannot rename Owner u1, but CAN rename regular Member u2.
+    let mgr_err = club_repo
+        .update_club_nickname(club_id, u3, u1, &format!("BadRen{tag}").chars().take(18).collect::<String>())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mgr_err, poker_pg::UpdateClubNicknameError::Club(poker_clubs::ClubError::Unauthorized(_))),
+        "manager must not rename owner, got {mgr_err:?}"
+    );
+
+    let member_renamed = format!("MemRen{tag}").chars().take(18).collect::<String>();
+    let ok = club_repo
+        .update_club_nickname(club_id, u3, u2, &member_renamed)
+        .await
+        .unwrap();
+    assert_eq!(ok.nickname, member_renamed);
+
+    // 7. Nickname lock blocks member self-rename, while owner override succeeds.
+    sqlx::query("UPDATE club_memberships SET nickname_locked = TRUE WHERE club_id = $1 AND user_id = $2")
+        .bind(club_id.0 as i64)
+        .bind(u2.0 as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lock_err = club_repo
+        .update_club_nickname(club_id, u2, u2, &format!("TryLk{tag}").chars().take(18).collect::<String>())
+        .await
+        .unwrap_err();
+    assert_eq!(lock_err, poker_pg::UpdateClubNicknameError::NicknameLocked);
+
+    let owner_override = format!("OwnOv{tag}").chars().take(18).collect::<String>();
+    let ov = club_repo
+        .update_club_nickname(club_id, u1, u2, &owner_override)
+        .await
+        .unwrap();
+    assert_eq!(ov.nickname, owner_override);
+    assert!(ov.nickname_locked);
+}

@@ -277,6 +277,13 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "seed_member_launcher_co_hosts",
                     include_str!("../../../migrations/0037_seed_member_launcher_co_hosts.sql"),
                 ),
+                (
+                    38,
+                    "club_nickname_edit_and_cross_uniqueness",
+                    include_str!(
+                        "../../../migrations/0038_club_nickname_edit_and_cross_uniqueness.sql"
+                    ),
+                ),
             ];
             Ok(files
                 .iter()

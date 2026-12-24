@@ -617,7 +617,17 @@ impl PgAuthRepo {
             "SELECT canonical_name_key(display_name)
              FROM users
              WHERE user_id <> $1
-               AND canonical_name_key(display_name) = ANY($2)",
+               AND canonical_name_key(display_name) <> ''
+               AND canonical_name_key(display_name) <> 'deleteduser'
+               AND canonical_name_key(display_name) = ANY($2)
+             UNION
+             SELECT canonical_name_key(club_nickname)
+             FROM club_memberships
+             WHERE user_id <> $1
+               AND status IN ('Active', 'Pending')
+               AND canonical_name_key(club_nickname) <> ''
+               AND canonical_name_key(club_nickname) <> 'deleteduser'
+               AND canonical_name_key(club_nickname) = ANY($2)",
         )
         .bind(user_id.0 as i64)
         .bind(&keys)
@@ -701,12 +711,22 @@ impl PgAuthRepo {
         }
         let key = canonical_player_name_key(&normalized);
         let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1 FROM users
-                WHERE user_id <> $1
-                  AND canonical_name_key(display_name) <> ''
-                  AND canonical_name_key(display_name) <> 'deleteduser'
-                  AND canonical_name_key(display_name) = $2
+            "SELECT (
+                EXISTS(
+                    SELECT 1 FROM users
+                    WHERE user_id <> $1
+                      AND canonical_name_key(display_name) <> ''
+                      AND canonical_name_key(display_name) <> 'deleteduser'
+                      AND canonical_name_key(display_name) = $2
+                )
+                OR EXISTS(
+                    SELECT 1 FROM club_memberships
+                    WHERE user_id <> $1
+                      AND status IN ('Active', 'Pending')
+                      AND canonical_name_key(club_nickname) <> ''
+                      AND canonical_name_key(club_nickname) <> 'deleteduser'
+                      AND canonical_name_key(club_nickname) = $2
+                )
             )",
         )
         .bind(user_id.0 as i64)
@@ -844,12 +864,22 @@ impl PgAuthRepo {
                     }
 
                     let taken: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM users
-                            WHERE user_id <> $1
-                              AND canonical_name_key(display_name) <> ''
-                              AND canonical_name_key(display_name) <> 'deleteduser'
-                              AND canonical_name_key(display_name) = $2
+                        "SELECT (
+                            EXISTS(
+                                SELECT 1 FROM users
+                                WHERE user_id <> $1
+                                  AND canonical_name_key(display_name) <> ''
+                                  AND canonical_name_key(display_name) <> 'deleteduser'
+                                  AND canonical_name_key(display_name) = $2
+                            )
+                            OR EXISTS(
+                                SELECT 1 FROM club_memberships
+                                WHERE user_id <> $1
+                                  AND status IN ('Active', 'Pending')
+                                  AND canonical_name_key(club_nickname) <> ''
+                                  AND canonical_name_key(club_nickname) <> 'deleteduser'
+                                  AND canonical_name_key(club_nickname) = $2
+                            )
                         )",
                     )
                     .bind(user_id.0 as i64)

@@ -28,7 +28,7 @@ pub use auth_repo::PgAuthRepo;
 pub use billing_repo::PgBillingRepo;
 pub use club_repo::{
     ClubInvitePreview, ClubInviteSummary, ClubMemberEntry, ClubSettingsView, PgClubRepo,
-    UpdateClubSettingsPatch, UserClubSummary,
+    UpdateClubNicknameError, UpdateClubSettingsPatch, UpdatedClubNickname, UserClubSummary,
 };
 pub use club_schedules::{
     ClubGameScheduleRow, ClubGameScheduleView, CreateClubScheduleParams, PgClubScheduleRepo,

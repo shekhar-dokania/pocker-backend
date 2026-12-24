@@ -112,6 +112,44 @@ pub struct ClubMemberEntry {
     pub status: String,
     /// Unix timestamp in seconds when the member joined or requested to join.
     pub joined_at_secs: u64,
+    /// Whether this member's club nickname is locked against self-changes.
+    pub nickname_locked: bool,
+}
+
+/// Result returned after updating a member's club-level nickname.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedClubNickname {
+    /// Club identifier.
+    pub club_id: ClubId,
+    /// Target member user ID.
+    pub user_id: UserId,
+    /// Persisted canonical club nickname.
+    pub nickname: String,
+    /// Whether the member's club nickname is locked against self-changes.
+    pub nickname_locked: bool,
+}
+
+/// Typed error returned by [`PgClubRepo::update_club_nickname`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateClubNicknameError {
+    /// Nickname failed length, control-char, or moderation checks.
+    InvalidNickname(String),
+    /// Nickname matched a reserved staff/brand/system name.
+    NicknameReserved {
+        /// Human-readable rejection reason.
+        reason: String,
+        /// Available alternative suggestions.
+        suggestions: Vec<String>,
+    },
+    /// Nickname collides canonically within the club or with another user's global display name.
+    NicknameTaken {
+        /// Available alternative suggestions.
+        suggestions: Vec<String>,
+    },
+    /// Member tried to self-rename while club nickname lock is enabled.
+    NicknameLocked,
+    /// Underlying RBAC, membership, or database error.
+    Club(ClubError),
 }
 
 /// Active invite link / 8-character club code summary.
@@ -195,11 +233,28 @@ impl PgClubRepo {
                 "club name must be 1..=64 characters".to_owned(),
             ));
         }
+        if owner_nickname.chars().any(char::is_control) {
+            return Err(ClubError::InvalidOperation(
+                "owner_nickname contains invalid control characters".to_owned(),
+            ));
+        }
         let trimmed_nick = poker_auth::normalize_player_name(owner_nickname).ok_or_else(|| {
-            ClubError::InvalidOperation(
-                "owner_nickname must be 1..=32 letters or numbers".to_owned(),
-            )
+            ClubError::InvalidOperation(format!(
+                "owner_nickname must be {}..={} letters or numbers",
+                poker_auth::MIN_PLAYER_NAME_LEN,
+                poker_auth::MAX_PLAYER_NAME_LEN
+            ))
         })?;
+        if !(poker_auth::MIN_PLAYER_NAME_LEN..=poker_auth::MAX_PLAYER_NAME_LEN)
+            .contains(&trimmed_nick.chars().count())
+        {
+            return Err(ClubError::InvalidOperation(format!(
+                "owner_nickname must be {}..={} letters or numbers",
+                poker_auth::MIN_PLAYER_NAME_LEN,
+                poker_auth::MAX_PLAYER_NAME_LEN
+            )));
+        }
+        // Reserved/colliding nicknames fall back cleanly inside `resolve_unique_club_nickname`.
 
         let mut guardrails = ClubGuardrails::default();
         if let Some(patch) = initial_settings {
@@ -213,6 +268,23 @@ impl PgClubRepo {
             .begin()
             .await
             .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
+
+        // Serialize global display_name and club_nickname checks across concurrent writes.
+        sqlx::query("SELECT pg_advisory_xact_lock(1112231244)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg lock create club: {e}")))?;
+
+        let resolved_owner_nick: String =
+            sqlx::query_scalar("SELECT resolve_unique_club_nickname($1, $2, $3)")
+                .bind(club_id.0 as i64)
+                .bind(owner_id.0 as i64)
+                .bind(&trimmed_nick)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    ClubError::InvalidOperation(format!("pg resolve owner nickname: {e}"))
+                })?;
 
         sqlx::query(
             "INSERT INTO clubs (club_id, name, owner_id, nickname_lock_enabled, guardrails_json, created_at_secs)
@@ -244,7 +316,7 @@ impl PgClubRepo {
         )
         .bind(club_id.0 as i64)
         .bind(owner_id.0 as i64)
-        .bind(trimmed_nick)
+        .bind(&resolved_owner_nick)
         .bind(now_secs.as_secs() as i64)
         .execute(&mut *tx)
         .await
@@ -1229,7 +1301,7 @@ impl PgClubRepo {
         }
 
         let sql = if can_manage {
-            "SELECT user_id, club_nickname, role, status, joined_at_secs
+            "SELECT user_id, club_nickname, role, status, joined_at_secs, nickname_locked
              FROM club_memberships
              WHERE club_id = $1 AND status IN ('Active', 'Pending')
              ORDER BY
@@ -1237,7 +1309,7 @@ impl PgClubRepo {
                CASE role WHEN 'Owner' THEN 0 WHEN 'Manager' THEN 1 ELSE 2 END,
                joined_at_secs ASC"
         } else {
-            "SELECT user_id, club_nickname, role, status, joined_at_secs
+            "SELECT user_id, club_nickname, role, status, joined_at_secs, nickname_locked
              FROM club_memberships
              WHERE club_id = $1 AND status = 'Active'
              ORDER BY
@@ -1272,9 +1344,356 @@ impl PgClubRepo {
                     .try_get::<i64, _>("joined_at_secs")
                     .map_err(|e| ClubError::InvalidOperation(format!("joined col: {e}")))?
                     as u64,
+                nickname_locked: row
+                    .try_get("nickname_locked")
+                    .map_err(|e| ClubError::InvalidOperation(format!("locked col: {e}")))?,
             });
         }
         Ok(out)
+    }
+
+    /// Generate up to 3 available club nickname suggestions that do not collide with any
+    /// active/pending member in `club_id` or any other user's global `users.display_name`.
+    pub async fn available_club_nickname_suggestions(
+        &self,
+        club_id: ClubId,
+        target_user_id: UserId,
+        base: &str,
+        seed: u64,
+    ) -> Result<Vec<String>, ClubError> {
+        let mod_filter = poker_auth::ModerationFilter::new();
+        let mut candidates = Vec::new();
+        let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for cand in poker_auth::candidate_name_suggestions(base, seed) {
+            let key = poker_auth::canonical_player_name_key(&cand);
+            if key.is_empty()
+                || poker_auth::is_reserved_player_name(&cand)
+                || mod_filter.contains_profanity(&cand)
+                || !seen.insert(key.clone())
+            {
+                continue;
+            }
+            candidates.push(cand);
+            keys.push(key);
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let taken_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT canonical_name_key(club_nickname)
+             FROM club_memberships
+             WHERE club_id = $1
+               AND user_id <> $2
+               AND status IN ('Active', 'Pending')
+               AND canonical_name_key(club_nickname) <> ''
+               AND canonical_name_key(club_nickname) <> 'deleteduser'
+               AND canonical_name_key(club_nickname) = ANY($3)
+             UNION
+             SELECT canonical_name_key(display_name)
+             FROM users
+             WHERE user_id <> $2
+               AND canonical_name_key(display_name) <> ''
+               AND canonical_name_key(display_name) <> 'deleteduser'
+               AND canonical_name_key(display_name) = ANY($3)",
+        )
+        .bind(club_id.0 as i64)
+        .bind(target_user_id.0 as i64)
+        .bind(&keys)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg check club nick suggestions: {e}")))?;
+        let taken_set: std::collections::HashSet<String> = taken_keys.into_iter().collect();
+
+        let mut out = Vec::with_capacity(3);
+        for (cand, key) in candidates.into_iter().zip(keys.into_iter()) {
+            if !taken_set.contains(&key) {
+                out.push(cand);
+                if out.len() == 3 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch `(club_nickname, role, status, nickname_locked)` for a member without failing on Pending.
+    pub async fn get_member_nickname_info(
+        &self,
+        club_id: ClubId,
+        user_id: UserId,
+    ) -> Result<(String, ClubRole, MembershipStatus, bool), ClubError> {
+        let (m, _) = self.fetch_membership(club_id, user_id).await?;
+        Ok((m.club_nickname, m.role, m.status, m.nickname_locked))
+    }
+
+    /// Update `target_user_id`'s club-level nickname in `club_id`, enforcing RBAC,
+    /// nickname lock, reserved-name guards, and cross-table canonical uniqueness against
+    /// both `club_memberships.club_nickname` (in `club_id`) and other users' global
+    /// `users.display_name`.
+    pub async fn update_club_nickname(
+        &self,
+        club_id: ClubId,
+        actor_id: UserId,
+        target_user_id: UserId,
+        new_nickname: &str,
+    ) -> Result<UpdatedClubNickname, UpdateClubNicknameError> {
+        let seed = target_user_id.0 ^ SystemClock.now().as_secs();
+        if new_nickname.chars().any(char::is_control) {
+            return Err(UpdateClubNicknameError::InvalidNickname(
+                "Club nickname contains invalid control characters.".to_owned(),
+            ));
+        }
+        let Some(clean) = poker_auth::normalize_player_name(new_nickname) else {
+            return Err(UpdateClubNicknameError::InvalidNickname(format!(
+                "Club nickname must be {} to {} letters or numbers.",
+                poker_auth::MIN_PLAYER_NAME_LEN,
+                poker_auth::MAX_PLAYER_NAME_LEN
+            )));
+        };
+        if !(poker_auth::MIN_PLAYER_NAME_LEN..=poker_auth::MAX_PLAYER_NAME_LEN)
+            .contains(&clean.chars().count())
+        {
+            return Err(UpdateClubNicknameError::InvalidNickname(format!(
+                "Club nickname must be {} to {} letters or numbers.",
+                poker_auth::MIN_PLAYER_NAME_LEN,
+                poker_auth::MAX_PLAYER_NAME_LEN
+            )));
+        }
+        if poker_auth::ModerationFilter::new().contains_profanity(&clean) {
+            return Err(UpdateClubNicknameError::InvalidNickname(
+                "Club nickname contains disallowed words.".to_owned(),
+            ));
+        }
+        if poker_auth::is_reserved_player_name(&clean) {
+            let suggestions = self
+                .available_club_nickname_suggestions(club_id, target_user_id, "Player", seed)
+                .await
+                .map_err(UpdateClubNicknameError::Club)?;
+            return Err(UpdateClubNicknameError::NicknameReserved {
+                reason: "That nickname is reserved and cannot be used.".to_owned(),
+                suggestions,
+            });
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("pg begin club nick: {e}"))))?;
+
+        // Share advisory lock with `auth_repo::update_user_profile` & `create_club`.
+        sqlx::query("SELECT pg_advisory_xact_lock(1112231244)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("pg lock club nick: {e}"))))?;
+
+        let target_row = sqlx::query(
+            "SELECT role, club_nickname, nickname_locked, status
+             FROM club_memberships
+             WHERE club_id = $1 AND user_id = $2
+             FOR UPDATE",
+        )
+        .bind(club_id.0 as i64)
+        .bind(target_user_id.0 as i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("pg select target member: {e}"))))?;
+
+        let Some(target_row) = target_row else {
+            return Err(UpdateClubNicknameError::Club(ClubError::NotAMember(
+                target_user_id,
+            )));
+        };
+
+        let target_role_str: String = target_row
+            .try_get("role")
+            .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("role col: {e}"))))?;
+        let prev_nickname: String = target_row
+            .try_get("club_nickname")
+            .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("nick col: {e}"))))?;
+        let target_locked: bool = target_row
+            .try_get("nickname_locked")
+            .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("locked col: {e}"))))?;
+        let target_status_str: String = target_row
+            .try_get("status")
+            .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("status col: {e}"))))?;
+
+        if actor_id == target_user_id {
+            match target_status_str.as_str() {
+                "Banned" => {
+                    return Err(UpdateClubNicknameError::Club(ClubError::MemberBanned(
+                        actor_id,
+                    )));
+                }
+                "Active" => {}
+                _ => {
+                    return Err(UpdateClubNicknameError::Club(ClubError::MembershipPending(
+                        actor_id,
+                    )));
+                }
+            }
+            if target_locked && target_role_str == "Member" {
+                return Err(UpdateClubNicknameError::NicknameLocked);
+            }
+        } else {
+            let actor_row = sqlx::query(
+                "SELECT role, status, manager_perms_json, club_nickname, nickname_locked, admin_alias_note, joined_at_secs
+                 FROM club_memberships
+                 WHERE club_id = $1 AND user_id = $2",
+            )
+            .bind(club_id.0 as i64)
+            .bind(actor_id.0 as i64)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("pg select actor member: {e}"))))?;
+
+            let Some(actor_row) = actor_row else {
+                return Err(UpdateClubNicknameError::Club(ClubError::NotAMember(
+                    actor_id,
+                )));
+            };
+            let actor_role_str: String = actor_row
+                .try_get("role")
+                .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("actor role col: {e}"))))?;
+            let actor_status_str: String = actor_row
+                .try_get("status")
+                .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("actor status col: {e}"))))?;
+            let perms_val: Option<serde_json::Value> = actor_row
+                .try_get("manager_perms_json")
+                .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("actor perms col: {e}"))))?;
+            let actor_role = match actor_role_str.as_str() {
+                "Owner" => ClubRole::Owner,
+                "Manager" => ClubRole::Manager,
+                _ => ClubRole::Member,
+            };
+            let actor_status = match actor_status_str.as_str() {
+                "Active" => MembershipStatus::Active,
+                "Banned" => MembershipStatus::Banned,
+                _ => MembershipStatus::Pending,
+            };
+            let perms = match perms_val {
+                Some(v) => Some(
+                    serde_json::from_value::<ManagerPermissionsDto>(v)
+                        .map_err(|e| {
+                            UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!(
+                                "parse actor manager perms: {e}"
+                            )))
+                        })?
+                        .into(),
+                ),
+                None => None,
+            };
+            let actor_membership = ClubMembership {
+                club_id,
+                user_id: actor_id,
+                role: actor_role,
+                club_nickname: actor_row.try_get("club_nickname").unwrap_or_default(),
+                nickname_locked: actor_row.try_get("nickname_locked").unwrap_or(false),
+                admin_alias_note: actor_row.try_get("admin_alias_note").ok().flatten(),
+                status: actor_status,
+                joined_at: Timestamp::from_secs(
+                    actor_row.try_get::<i64, _>("joined_at_secs").unwrap_or(0) as u64,
+                ),
+            };
+            check_floor_permission(
+                &actor_membership,
+                perms.as_ref(),
+                FloorPermission::ManageMembers,
+            )
+            .map_err(UpdateClubNicknameError::Club)?;
+
+            if !matches!(target_status_str.as_str(), "Active" | "Pending") {
+                return Err(UpdateClubNicknameError::Club(ClubError::NotAMember(
+                    target_user_id,
+                )));
+            }
+            if actor_role == ClubRole::Manager && target_role_str != "Member" {
+                return Err(UpdateClubNicknameError::Club(ClubError::Unauthorized(
+                    "managers can only rename regular club members".to_owned(),
+                )));
+            }
+        }
+
+        let prev_key = poker_auth::canonical_player_name_key(&prev_nickname);
+        let next_key = poker_auth::canonical_player_name_key(&clean);
+        if next_key != prev_key {
+            let taken: bool = sqlx::query_scalar(
+                "SELECT (
+                    EXISTS (
+                        SELECT 1 FROM club_memberships
+                        WHERE club_id = $1
+                          AND user_id <> $2
+                          AND status IN ('Active', 'Pending')
+                          AND canonical_name_key(club_nickname) <> ''
+                          AND canonical_name_key(club_nickname) <> 'deleteduser'
+                          AND canonical_name_key(club_nickname) = $3
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM users
+                        WHERE user_id <> $2
+                          AND canonical_name_key(display_name) <> ''
+                          AND canonical_name_key(display_name) <> 'deleteduser'
+                          AND canonical_name_key(display_name) = $3
+                    )
+                )",
+            )
+            .bind(club_id.0 as i64)
+            .bind(target_user_id.0 as i64)
+            .bind(&next_key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!("pg check club nick unique: {e}"))))?;
+
+            if taken {
+                drop(tx);
+                let suggestions = self
+                    .available_club_nickname_suggestions(club_id, target_user_id, &clean, seed)
+                    .await
+                    .map_err(UpdateClubNicknameError::Club)?;
+                return Err(UpdateClubNicknameError::NicknameTaken { suggestions });
+            }
+        }
+
+        let update_res = sqlx::query(
+            "UPDATE club_memberships
+             SET club_nickname = $3
+             WHERE club_id = $1 AND user_id = $2",
+        )
+        .bind(club_id.0 as i64)
+        .bind(target_user_id.0 as i64)
+        .bind(&clean)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(e) = update_res {
+            if let sqlx::Error::Database(db_err) = &e {
+                if db_err.code().as_deref() == Some("23505") {
+                    drop(tx);
+                    let suggestions = self
+                        .available_club_nickname_suggestions(club_id, target_user_id, &clean, seed)
+                        .await
+                        .map_err(UpdateClubNicknameError::Club)?;
+                    return Err(UpdateClubNicknameError::NicknameTaken { suggestions });
+                }
+            }
+            return Err(UpdateClubNicknameError::Club(ClubError::InvalidOperation(
+                format!("pg update club nickname: {e}"),
+            )));
+        }
+
+        tx.commit().await.map_err(|e| {
+            UpdateClubNicknameError::Club(ClubError::InvalidOperation(format!(
+                "pg commit club nick: {e}"
+            )))
+        })?;
+
+        Ok(UpdatedClubNickname {
+            club_id,
+            user_id: target_user_id,
+            nickname: clean,
+            nickname_locked: target_locked,
+        })
     }
 
     /// Approve (`Pending` -> `Active`) or reject (delete `Pending` row) a club join request.

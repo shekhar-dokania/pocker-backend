@@ -77,6 +77,18 @@ pub trait ClubPort: Send + Sync {
     ) -> BoxFuture<'a, Result<ScheduleMemberJoinOutcome, ClubError>> {
         Box::pin(async move { Err(ClubError::ClubNotFound(club_id)) })
     }
+
+    /// Updates `target_user_id`'s club-level nickname in `club_id` (used in in-memory mode;
+    /// PostgreSQL callers use `PgClubRepo::update_club_nickname` directly).
+    fn update_member_nickname<'a>(
+        &'a self,
+        club_id: ClubId,
+        _actor: UserId,
+        _target_user_id: UserId,
+        _new_nickname: &'a str,
+    ) -> BoxFuture<'a, Result<ClubMembership, ClubError>> {
+        Box::pin(async move { Err(ClubError::ClubNotFound(club_id)) })
+    }
 }
 
 /// Public metadata snapshot for club invite and scheduled game invite flows.
@@ -790,6 +802,22 @@ impl<A: AuthPort> InMemoryClubService<A> {
 
         if actor != target_user_id {
             club.check_permission(actor, FloorPermission::ManageMembers)?;
+            let actor_role = club
+                .members
+                .get(&actor)
+                .map(|m| m.role)
+                .ok_or(ClubError::NotAMember(actor))?;
+            let target_role = club
+                .members
+                .get(&target_user_id)
+                .filter(|m| matches!(m.status, MembershipStatus::Active | MembershipStatus::Pending))
+                .map(|m| m.role)
+                .ok_or(ClubError::NotAMember(target_user_id))?;
+            if actor_role == ClubRole::Manager && target_role != ClubRole::Member {
+                return Err(ClubError::Unauthorized(
+                    "managers can only rename regular club members".to_owned(),
+                ));
+            }
         } else {
             let self_member = club
                 .members
@@ -1551,6 +1579,18 @@ impl<A: AuthPort> ClubPort for InMemoryClubService<A> {
                 newly_active,
                 newly_pending,
             })
+        })
+    }
+
+    fn update_member_nickname<'a>(
+        &'a self,
+        club_id: ClubId,
+        actor: UserId,
+        target_user_id: UserId,
+        new_nickname: &'a str,
+    ) -> BoxFuture<'a, Result<ClubMembership, ClubError>> {
+        Box::pin(async move {
+            self.update_club_nickname(club_id, actor, target_user_id, new_nickname)
         })
     }
 }
