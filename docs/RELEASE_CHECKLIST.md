@@ -36,13 +36,14 @@ APP_STORE_RELEASE=1 BUILD_NUMBER=<NEXT_BUILD_NUMBER> ./scripts/archive_testfligh
 rm -rf ./build/TestFlight
 ```
 
-### ⚠️ CRITICAL: External TestFlight Step
-New builds are **NOT** automatically shared with external testers (`Dealers Beta External`, ID `ffa16ea2-748b-4bb8-a93d-99f396a22174`).
+### External TestFlight Group (Automated)
+`scripts/archive_testflight.sh` now automatically invokes `scripts/publish_testflight_external.py` after upload to:
+1. Poll App Store Connect until the build reaches `processingState = VALID`.
+2. Attach it to **`Dealers Beta External`** (`ffa16ea2-748b-4bb8-a93d-99f396a22174`, `POST /v1/betaGroups/.../relationships/builds`).
+3. Submit it for Beta App Review (`POST /v1/betaAppReviewSubmissions`).
+4. Print `internalBuildState`, `externalBuildState`, and `betaReviewState`.
 
-Once the build reaches `processingState = VALID` in App Store Connect:
-1. Attach it to **`Dealers Beta External`** (`POST /v1/betaGroups/ffa16ea2-748b-4bb8-a93d-99f396a22174/relationships/builds`).
-2. Submit it for Beta App Review (`POST /v1/betaAppReviewSubmissions`).
-3. Confirm both `internalBuildState` and `externalBuildState` reach **`IN_BETA_TESTING`**.
+To opt out for an internal-only upload, pass `SKIP_EXTERNAL_BETA=1`. To attach an already-uploaded build manually, run `python3 scripts/publish_testflight_external.py --build-number <BUILD_NUMBER>`.
 
 ---
 

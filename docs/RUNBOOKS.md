@@ -150,8 +150,8 @@ Share links (`/h/{slug}`, `/t/{code}`, `/join/{code}`) use `https://acekicker.ap
 ## 6. Incident Quick Playbooks
 
 ### External TestFlight testers still see an old build
-- `Dealers Beta External` does **NOT** auto-receive new uploads.
-- After a TestFlight upload reaches `processingState = VALID`, attach it to group `ffa16ea2-748b-4bb8-a93d-99f396a22174` and submit `POST /v1/betaAppReviewSubmissions` (see [RELEASE_CHECKLIST.md](./RELEASE_CHECKLIST.md)).
+- `poker-ios/scripts/archive_testflight.sh` now automatically runs `scripts/publish_testflight_external.py` to wait for `processingState = VALID`, attach to `Dealers Beta External` (`ffa16ea2-748b-4bb8-a93d-99f396a22174`), and submit `POST /v1/betaAppReviewSubmissions`.
+- If a prior upload skipped that step (e.g., `SKIP_EXTERNAL_BETA=1`), run `python3 scripts/publish_testflight_external.py --build-number <BUILD_NUMBER>` (see [RELEASE_CHECKLIST.md](./RELEASE_CHECKLIST.md)).
 
 ### Android install fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`
 - The device has the **Play Store** build installed (different signing cert from local debug).
