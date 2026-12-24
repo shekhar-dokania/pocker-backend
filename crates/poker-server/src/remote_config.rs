@@ -566,7 +566,7 @@ pub fn build_base_remote_config_json(
         "platforms": {
             "ios": {
                 "min_supported_build": 1,
-                "recommended_build": 49,
+                "recommended_build": 50,
                 "min_supported_version": "1.0",
                 "latest_version": "1.0",
                 "force_update_title": "Update Required",
@@ -576,9 +576,9 @@ pub fn build_base_remote_config_json(
             },
             "android": {
                 "min_supported_build": 1,
-                "recommended_build": 41,
+                "recommended_build": 42,
                 "min_supported_version": "1.0.37",
-                "latest_version": "1.0.40",
+                "latest_version": "1.0.41",
                 "force_update_title": "Update Required",
                 "force_update_message": "Please update Ace Kicker from Google Play to continue playing.",
                 "soft_update_message": "A newer version of Ace Kicker is available.",
@@ -724,10 +724,10 @@ mod tests {
             json["auth"]["providers"]["facebook"]["enabled"],
             serde_json::json!(false)
         );
-        assert_eq!(json["platforms"]["ios"]["recommended_build"], 49);
+        assert_eq!(json["platforms"]["ios"]["recommended_build"], 50);
         assert_eq!(json["platforms"]["ios"]["latest_version"], "1.0");
-        assert_eq!(json["platforms"]["android"]["recommended_build"], 41);
-        assert_eq!(json["platforms"]["android"]["latest_version"], "1.0.40");
+        assert_eq!(json["platforms"]["android"]["recommended_build"], 42);
+        assert_eq!(json["platforms"]["android"]["latest_version"], "1.0.41");
     }
 
     #[test]
