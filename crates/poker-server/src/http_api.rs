@@ -94,6 +94,11 @@ pub struct ProductionExtras {
     pub tournament_manager: Option<Arc<crate::tournament::TournamentManager>>,
     /// PostgreSQL Player & Opponent Stats repository ("Table Intel & Smart HUD").
     pub pg_stats: Option<Arc<poker_pg::PgStatsRepo>>,
+    /// PostgreSQL club game schedules repository (UX Delight Wave 3).
+    pub pg_club_schedules: Option<Arc<poker_pg::PgClubScheduleRepo>>,
+    /// Optional shared [`ClubScheduleService`](crate::club_schedules::ClubScheduleService)
+    /// wired by `poker-serverd` so the 60s reminder/rollover loop shares the same instance.
+    pub club_schedule_service: Option<Arc<crate::club_schedules::ClubScheduleService>>,
     /// Optional shared [`StatsService`](crate::stats::StatsService) wired by
     /// `PokerServer::prepare_production` for in-memory hand ingestion.
     pub stats_service: Option<Arc<crate::stats::StatsService>>,
@@ -129,6 +134,7 @@ struct ApiState {
     remote_config: Arc<crate::remote_config::RemoteConfigService>,
     tournaments: Arc<crate::tournament::TournamentManager>,
     stats: Arc<crate::stats::StatsService>,
+    club_schedules: Arc<crate::club_schedules::ClubScheduleService>,
     rate_limiter: Arc<IpRateLimiter>,
     redeem_limiter: Arc<RedeemRateLimiter>,
     stats_user_limiter: Arc<UserRateLimiter>,
@@ -906,6 +912,11 @@ pub fn build_router(
     let stats = extras
         .stats_service
         .unwrap_or_else(|| Arc::new(crate::stats::StatsService::new(extras.pg_stats)));
+    let club_schedules = extras.club_schedule_service.unwrap_or_else(|| {
+        Arc::new(crate::club_schedules::ClubScheduleService::new(
+            extras.pg_club_schedules,
+        ))
+    });
     let cors = build_cors_layer(&config_arc.cors_allowed_origins);
 
     let state = ApiState {
@@ -925,6 +936,7 @@ pub fn build_router(
         remote_config,
         tournaments,
         stats,
+        club_schedules,
         rate_limiter,
         redeem_limiter,
         stats_user_limiter,
@@ -996,6 +1008,18 @@ pub fn build_router(
             get(list_club_cycle_tables_handler),
         )
         .route("/v1/clubs/{club_id}/tables", get(list_club_tables_handler))
+        .route(
+            "/v1/clubs/{club_id}/schedules",
+            get(list_club_schedules_handler).post(create_club_schedule_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/schedules/{schedule_id}/rsvp",
+            post(rsvp_club_schedule_handler),
+        )
+        .route(
+            "/v1/clubs/{club_id}/schedules/{schedule_id}",
+            delete(cancel_club_schedule_handler),
+        )
         .route(
             "/v1/clubs/{club_id}/tournaments",
             post(create_club_tournament_handler).get(list_club_tournaments_handler),
@@ -13050,6 +13074,203 @@ async fn upsert_player_note_handler(
         )
         .await?;
     Ok((StatusCode::OK, Json(resp)))
+}
+
+// ---------------------------------------------------------------------------
+// Club Game Schedules & RSVPs (UX Delight Wave 3)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ClubScheduleRsvpRequest {
+    status: String,
+}
+
+async fn is_active_club_member(
+    state: &ApiState,
+    club_id: u64,
+    user_id: AuthUserId,
+) -> bool {
+    if let Some(pg_club) = &state.pg_club {
+        pg_club.is_active_member(AuthClubId(club_id), user_id).await
+    } else if is_club_owner_or_manager(state, club_id, user_id).await {
+        true
+    } else {
+        state
+            .handle
+            .services()
+            .clubs
+            .verify_table_join_eligible(AuthClubId(club_id), user_id)
+            .await
+            .is_ok()
+    }
+}
+
+fn map_club_schedule_error(err: crate::club_schedules::ClubScheduleError) -> ApiError {
+    match err {
+        crate::club_schedules::ClubScheduleError::Validation(msg) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "validation_error", msg)
+        }
+        crate::club_schedules::ClubScheduleError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "scheduled game not found")
+        }
+        crate::club_schedules::ClubScheduleError::LimitExceeded(msg) => {
+            ApiError::new(StatusCode::CONFLICT, "limit_exceeded", msg)
+        }
+        crate::club_schedules::ClubScheduleError::Internal(msg) => {
+            tracing::error!(error = %msg, "club schedule storage error");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to process scheduled game request",
+            )
+        }
+    }
+}
+
+async fn list_club_schedules_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let can_manage = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    if !can_manage && !is_active_club_member(&state, club_id, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only active club members can view scheduled games",
+        ));
+    }
+    let club_id_i64 = i64::try_from(club_id).map_err(|_| {
+        ApiError::new(StatusCode::BAD_REQUEST, "validation_error", "invalid club_id")
+    })?;
+    let schedules = state
+        .club_schedules
+        .list_schedules(club_id_i64, claims.sub.0, can_manage)
+        .await
+        .map_err(map_club_schedule_error)?;
+    Ok((StatusCode::OK, Json(serde_json::json!({ "schedules": schedules }))))
+}
+
+async fn create_club_schedule_handler(
+    headers: HeaderMap,
+    Path(club_id): Path<u64>,
+    State(state): State<ApiState>,
+    Json(body): Json<crate::club_schedules::CreateClubScheduleInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if !is_club_owner_or_manager(&state, club_id, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only club owners or managers can schedule games",
+        ));
+    }
+    let club_id_i64 = i64::try_from(club_id).map_err(|_| {
+        ApiError::new(StatusCode::BAD_REQUEST, "validation_error", "invalid club_id")
+    })?;
+    let cur_ms = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+    let schedule = state
+        .club_schedules
+        .create_schedule(club_id_i64, claims.sub.0, &body, cur_ms)
+        .await
+        .map_err(map_club_schedule_error)?;
+
+    if let Some(pg_club) = state.pg_club.clone() {
+        let hub = Arc::clone(&state.notification_hub);
+        let creator_id = claims.sub;
+        let sched_id = schedule.id;
+        let title_text = schedule.title.clone();
+        let variant = schedule.variant.clone();
+        let sb = schedule.small_blind;
+        let bb = schedule.big_blind;
+        let start_ms = schedule.scheduled_start_ms;
+        tokio::spawn(async move {
+            if let Ok(members) = pg_club.list_active_member_ids(AuthClubId(club_id)).await {
+                let recipients: Vec<u64> = members
+                    .into_iter()
+                    .filter(|uid| *uid != creator_id)
+                    .map(|uid| uid.0)
+                    .collect();
+                if !recipients.is_empty() {
+                    let title = format!("New game scheduled: {title_text}");
+                    let body = format!(
+                        "{variant} {sb}/{bb} Play Chips game added to your club schedule."
+                    );
+                    let payload = serde_json::json!({
+                        "schedule_id": sched_id,
+                        "club_id": club_id,
+                        "scheduled_start_ms": start_ms,
+                        "variant": variant,
+                    });
+                    hub.notify_users(
+                        recipients,
+                        crate::club_schedules::NOTIFICATION_KIND_SCHEDULED,
+                        Some(club_id),
+                        None,
+                        title,
+                        body,
+                        payload,
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "schedule": schedule }))))
+}
+
+async fn rsvp_club_schedule_handler(
+    headers: HeaderMap,
+    Path((club_id, schedule_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+    Json(body): Json<ClubScheduleRsvpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let can_manage = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    if !can_manage && !is_active_club_member(&state, club_id, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only active club members can RSVP to scheduled games",
+        ));
+    }
+    let club_id_i64 = i64::try_from(club_id).map_err(|_| {
+        ApiError::new(StatusCode::BAD_REQUEST, "validation_error", "invalid club_id")
+    })?;
+    let cur_ms = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+    let schedule = state
+        .club_schedules
+        .rsvp_schedule(club_id_i64, schedule_id, claims.sub.0, &body.status, can_manage, cur_ms)
+        .await
+        .map_err(map_club_schedule_error)?;
+    Ok((StatusCode::OK, Json(serde_json::json!({ "schedule": schedule }))))
+}
+
+async fn cancel_club_schedule_handler(
+    headers: HeaderMap,
+    Path((club_id, schedule_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if !is_club_owner_or_manager(&state, club_id, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only club owners or managers can cancel scheduled games",
+        ));
+    }
+    let club_id_i64 = i64::try_from(club_id).map_err(|_| {
+        ApiError::new(StatusCode::BAD_REQUEST, "validation_error", "invalid club_id")
+    })?;
+    let cur_ms = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+    state
+        .club_schedules
+        .cancel_schedule(club_id_i64, schedule_id, cur_ms)
+        .await
+        .map_err(map_club_schedule_error)?;
+    Ok((StatusCode::OK, Json(serde_json::json!({ "cancelled": true }))))
 }
 
 #[cfg(test)]

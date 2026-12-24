@@ -124,6 +124,7 @@ async fn async_main() {
     let pg_club_for_restore = extras.pg_club.clone();
     let pg_remote_config_for_restore = extras.pg_remote_config.clone();
     let notification_hub_for_restore = extras.notification_hub.clone();
+    let club_schedule_service_for_loop = extras.club_schedule_service.clone();
     let config_for_tournaments = Arc::new(config.clone());
     let grace_secs = config.shutdown_grace_secs;
     let (handle, mut runner) = match PokerServer::prepare_production(config, services, extras) {
@@ -187,6 +188,7 @@ async fn async_main() {
         let cached_rc = rc.get_cached(&config_for_tournaments).await;
         poker_server::telemetry::tag_sentry_remote_config_bytes(&cached_rc.json_bytes);
         let hub = notification_hub_for_restore
+            .clone()
             .unwrap_or_else(|| Arc::new(NotificationHub::in_memory()));
         let tm = Arc::new(poker_server::TournamentManager::new(
             handle.clone(),
@@ -234,6 +236,29 @@ async fn async_main() {
         watchdog_path,
         Arc::clone(&shutdown_flag),
     );
+
+    if let (Some(club_schedules), Some(notify_hub)) = (
+        club_schedule_service_for_loop,
+        notification_hub_for_restore,
+    ) {
+        let stop = Arc::clone(&shutdown_flag);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let (reminders, rolled) = club_schedules
+                    .run_reminder_and_rollover_tick(&notify_hub, now_ms() as i64)
+                    .await;
+                if reminders > 0 || rolled > 0 {
+                    tracing::info!(reminders, rolled, "club game schedule tick completed");
+                }
+            }
+        });
+    }
 
     wait_for_shutdown_signal().await;
     shutdown_flag.store(true, Ordering::Release);
@@ -522,6 +547,10 @@ async fn build_production_services(
 
         let pg_remote_config = Arc::new(PgRemoteConfigRepo::new(pool.clone()));
         let pg_tournaments = Arc::new(poker_pg::PgTournamentRepo::new(pool.clone()));
+        let pg_club_schedules = Arc::new(poker_pg::PgClubScheduleRepo::new(pool.clone()));
+        let club_schedule_service = Arc::new(poker_server::club_schedules::ClubScheduleService::new(
+            Some(Arc::clone(&pg_club_schedules)),
+        ));
         let extras = ProductionExtras {
             prometheus: None,
             pg_auth: Some(pg_auth),
@@ -532,6 +561,8 @@ async fn build_production_services(
             pg_tournaments: Some(pg_tournaments),
             tournament_manager: None,
             pg_stats: Some(pg_stats),
+            pg_club_schedules: Some(pg_club_schedules),
+            club_schedule_service: Some(club_schedule_service),
             stats_service: None,
             readiness_probe: Some(readiness),
             pg_pool_stats: Some(pg_pool_stats),

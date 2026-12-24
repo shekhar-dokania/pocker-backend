@@ -690,6 +690,14 @@ impl PgClubRepo {
         }
     }
 
+    /// Return `true` iff `actor_id` is an Active member (`Owner`, `Manager`, or `Member`) of `club_id`.
+    pub async fn is_active_member(&self, club_id: ClubId, actor_id: UserId) -> bool {
+        match self.fetch_membership(club_id, actor_id).await {
+            Ok((membership, _)) => membership.status == MembershipStatus::Active,
+            Err(_) => false,
+        }
+    }
+
     /// Check whether `actor_id` is authorized to view the full Club Ledger
     /// (Owner/Manager with `ViewFullLedger`, OR any Active member when `show_ledger_to_all` is enabled).
     pub async fn authorize_view_club_ledger(

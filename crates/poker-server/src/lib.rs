@@ -7,6 +7,7 @@
 
 pub mod actor;
 pub mod anti_collusion;
+pub mod club_schedules;
 pub mod config;
 pub mod executor;
 pub mod fairness;

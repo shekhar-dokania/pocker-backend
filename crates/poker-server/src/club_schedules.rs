@@ -1,0 +1,768 @@
+//! Club game scheduling, RSVPs, 15-minute reminders, and weekly recurrence rollover.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use poker_pg::{ClubGameScheduleRow, ClubGameScheduleView, CreateClubScheduleParams, PgClubScheduleRepo};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::notifications::NotificationHub;
+
+/// Maximum number of active (non-cancelled) schedules allowed per club.
+pub const MAX_ACTIVE_SCHEDULES_PER_CLUB: usize = 20;
+
+/// Lead time (15 minutes) before `scheduled_start_ms` when reminder notifications fire.
+pub const SCHEDULE_REMINDER_WINDOW_MS: i64 = 15 * 60_000;
+
+/// Weekly recurrence interval in milliseconds (7 days).
+pub const WEEKLY_INTERVAL_MS: i64 = 7 * 86_400_000;
+
+/// Grace period (2 hours) after `scheduled_start_ms` before a weekly schedule rolls over.
+pub const WEEKLY_ROLLOVER_GRACE_MS: i64 = 2 * 3_600 * 1_000;
+
+/// Notification kind sent to active club members when a new game is scheduled.
+pub const NOTIFICATION_KIND_SCHEDULED: &str = "CLUB_GAME_SCHEDULED";
+
+/// Notification kind sent to `"in"` / `"maybe"` RSVPs 15 minutes before start.
+pub const NOTIFICATION_KIND_REMINDER: &str = "CLUB_GAME_REMINDER";
+
+/// Request payload for creating a scheduled club game.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CreateClubScheduleInput {
+    /// Display title (`2..=80` trimmed characters).
+    pub title: String,
+    /// Poker variant (`"NLH"`, `"PLO4"`, or `"ROE"`).
+    pub variant: String,
+    /// Play Chips small blind (`> 0`).
+    pub small_blind: i64,
+    /// Play Chips big blind (`>= small_blind`).
+    pub big_blind: i64,
+    /// Maximum seats (`2..=9`).
+    pub max_seats: i32,
+    /// Scheduled start timestamp in epoch milliseconds.
+    pub scheduled_start_ms: i64,
+    /// Recurrence mode (`"once"` or `"weekly"`).
+    pub recurrence: String,
+}
+
+/// Validated fields ready for persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedCreateSchedule {
+    /// Trimmed game title.
+    pub title: String,
+    /// Normalized variant (`"NLH"`, `"PLO4"`, or `"ROE"`).
+    pub variant: String,
+    /// Play Chips small blind.
+    pub small_blind: i64,
+    /// Play Chips big blind.
+    pub big_blind: i64,
+    /// Maximum seats (`2..=9`).
+    pub max_seats: i32,
+    /// Scheduled start timestamp in epoch milliseconds.
+    pub scheduled_start_ms: i64,
+    /// Recurrence mode (`"once"` or `"weekly"`).
+    pub recurrence: String,
+}
+
+/// Errors produced by [`ClubScheduleService`] and its validators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClubScheduleError {
+    /// Caller supplied invalid input fields.
+    Validation(String),
+    /// Schedule does not exist, was cancelled, or belongs to a different club.
+    NotFound,
+    /// Club has already reached [`MAX_ACTIVE_SCHEDULES_PER_CLUB`].
+    LimitExceeded(String),
+    /// Backing store failure.
+    Internal(String),
+}
+
+impl std::fmt::Display for ClubScheduleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(msg) => f.write_str(msg),
+            Self::NotFound => f.write_str("scheduled game not found"),
+            Self::LimitExceeded(msg) => f.write_str(msg),
+            Self::Internal(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ClubScheduleError {}
+
+/// Validate creation input against server-authoritative constraints.
+pub fn validate_create_schedule(
+    input: &CreateClubScheduleInput,
+    now_ms: i64,
+) -> Result<ValidatedCreateSchedule, ClubScheduleError> {
+    let title = input.title.trim();
+    let title_len = title.chars().count();
+    if !(2..=80).contains(&title_len) {
+        return Err(ClubScheduleError::Validation(
+            "title must be between 2 and 80 characters".to_owned(),
+        ));
+    }
+
+    let variant = input.variant.trim();
+    if !matches!(variant, "NLH" | "PLO4" | "ROE") {
+        return Err(ClubScheduleError::Validation(
+            "variant must be one of NLH, PLO4, or ROE".to_owned(),
+        ));
+    }
+
+    if input.small_blind <= 0 {
+        return Err(ClubScheduleError::Validation(
+            "small_blind must be greater than 0".to_owned(),
+        ));
+    }
+    if input.big_blind < input.small_blind {
+        return Err(ClubScheduleError::Validation(
+            "big_blind must be greater than or equal to small_blind".to_owned(),
+        ));
+    }
+
+    if !(2..=9).contains(&input.max_seats) {
+        return Err(ClubScheduleError::Validation(
+            "max_seats must be between 2 and 9".to_owned(),
+        ));
+    }
+
+    if input.scheduled_start_ms <= now_ms.saturating_sub(60_000) {
+        return Err(ClubScheduleError::Validation(
+            "scheduled_start_ms must be in the future".to_owned(),
+        ));
+    }
+
+    let recurrence = input.recurrence.trim();
+    if !matches!(recurrence, "once" | "weekly") {
+        return Err(ClubScheduleError::Validation(
+            "recurrence must be once or weekly".to_owned(),
+        ));
+    }
+
+    Ok(ValidatedCreateSchedule {
+        title: title.to_owned(),
+        variant: variant.to_owned(),
+        small_blind: input.small_blind,
+        big_blind: input.big_blind,
+        max_seats: input.max_seats,
+        scheduled_start_ms: input.scheduled_start_ms,
+        recurrence: recurrence.to_owned(),
+    })
+}
+
+/// Validate RSVP status string (`"in"`, `"maybe"`, or `"out"`).
+pub fn validate_rsvp_status(status: &str) -> Result<&'static str, ClubScheduleError> {
+    match status.trim() {
+        "in" => Ok("in"),
+        "maybe" => Ok("maybe"),
+        "out" => Ok("out"),
+        _ => Err(ClubScheduleError::Validation(
+            "status must be one of in, maybe, or out".to_owned(),
+        )),
+    }
+}
+
+/// Advance a weekly `scheduled_start_ms` forward in 7-day increments until strictly `> now_ms`.
+#[must_use]
+pub fn advance_weekly_start_ms(current_start_ms: i64, now_ms: i64) -> i64 {
+    if current_start_ms > now_ms {
+        return current_start_ms;
+    }
+    let diff = now_ms.saturating_sub(current_start_ms);
+    let weeks = diff / WEEKLY_INTERVAL_MS + 1;
+    current_start_ms.saturating_add(weeks.saturating_mul(WEEKLY_INTERVAL_MS))
+}
+
+#[derive(Default)]
+struct InMemorySchedules {
+    next_id: i64,
+    schedules: HashMap<i64, ClubGameScheduleRow>,
+    rsvps: HashMap<i64, HashMap<u64, (String, i64)>>,
+}
+
+impl InMemorySchedules {
+    fn to_view(&self, row: &ClubGameScheduleRow, viewer_user_id: u64, can_manage: bool) -> ClubGameScheduleView {
+        let mut in_count = 0i64;
+        let mut maybe_count = 0i64;
+        let mut out_count = 0i64;
+        let mut viewer_rsvp = None;
+
+        if let Some(map) = self.rsvps.get(&row.id) {
+            for (uid, (status, _)) in map {
+                match status.as_str() {
+                    "in" => in_count += 1,
+                    "maybe" => maybe_count += 1,
+                    "out" => out_count += 1,
+                    _ => {}
+                }
+                if *uid == viewer_user_id {
+                    viewer_rsvp = Some(status.clone());
+                }
+            }
+        }
+
+        ClubGameScheduleView {
+            id: row.id,
+            club_id: row.club_id,
+            title: row.title.clone(),
+            variant: row.variant.clone(),
+            small_blind: row.small_blind,
+            big_blind: row.big_blind,
+            max_seats: row.max_seats,
+            scheduled_start_ms: row.scheduled_start_ms,
+            recurrence: row.recurrence.clone(),
+            in_count,
+            maybe_count,
+            out_count,
+            viewer_rsvp,
+            can_manage,
+        }
+    }
+}
+
+/// Service managing club game schedules in PostgreSQL or in-memory test mode.
+///
+/// In-memory locks are never held across `.await`.
+pub struct ClubScheduleService {
+    pg: Option<Arc<PgClubScheduleRepo>>,
+    mem: Mutex<InMemorySchedules>,
+}
+
+impl ClubScheduleService {
+    /// Create a service backed by `pg` when provided, or in-memory storage otherwise.
+    #[must_use]
+    pub fn new(pg: Option<Arc<PgClubScheduleRepo>>) -> Self {
+        Self {
+            pg,
+            mem: Mutex::new(InMemorySchedules {
+                next_id: 1,
+                schedules: HashMap::new(),
+                rsvps: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Create an in-memory service instance suitable for unit and integration tests.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::new(None)
+    }
+
+    /// List all active (non-cancelled) schedules for `club_id`.
+    pub async fn list_schedules(
+        &self,
+        club_id: i64,
+        viewer_user_id: u64,
+        can_manage: bool,
+    ) -> Result<Vec<ClubGameScheduleView>, ClubScheduleError> {
+        if let Some(pg) = &self.pg {
+            let viewer_i64 = i64::try_from(viewer_user_id).unwrap_or(i64::MAX);
+            return pg
+                .list_active_for_club(club_id, viewer_i64, can_manage)
+                .await
+                .map_err(ClubScheduleError::Internal);
+        }
+
+        let guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let mut views: Vec<ClubGameScheduleView> = guard
+            .schedules
+            .values()
+            .filter(|s| s.club_id == club_id && s.cancelled_at_ms.is_none())
+            .map(|s| guard.to_view(s, viewer_user_id, can_manage))
+            .collect();
+        views.sort_by_key(|v| (v.scheduled_start_ms, v.id));
+        Ok(views)
+    }
+
+    /// Validate and create a new scheduled game for `club_id`.
+    pub async fn create_schedule(
+        &self,
+        club_id: i64,
+        created_by: u64,
+        input: &CreateClubScheduleInput,
+        now_ms: i64,
+    ) -> Result<ClubGameScheduleView, ClubScheduleError> {
+        let valid = validate_create_schedule(input, now_ms)?;
+        if let Some(pg) = &self.pg {
+            let params = CreateClubScheduleParams {
+                club_id,
+                created_by: i64::try_from(created_by).unwrap_or(0),
+                title: valid.title,
+                variant: valid.variant,
+                small_blind: valid.small_blind,
+                big_blind: valid.big_blind,
+                max_seats: valid.max_seats,
+                scheduled_start_ms: valid.scheduled_start_ms,
+                recurrence: valid.recurrence,
+                created_at_ms: now_ms,
+            };
+            let Some(row) = pg
+                .create_schedule(&params, MAX_ACTIVE_SCHEDULES_PER_CLUB as i64)
+                .await
+                .map_err(ClubScheduleError::Internal)?
+            else {
+                return Err(ClubScheduleError::LimitExceeded(format!(
+                    "club cannot have more than {MAX_ACTIVE_SCHEDULES_PER_CLUB} active scheduled games"
+                )));
+            };
+            return Ok(ClubGameScheduleView {
+                id: row.id,
+                club_id: row.club_id,
+                title: row.title,
+                variant: row.variant,
+                small_blind: row.small_blind,
+                big_blind: row.big_blind,
+                max_seats: row.max_seats,
+                scheduled_start_ms: row.scheduled_start_ms,
+                recurrence: row.recurrence,
+                in_count: 0,
+                maybe_count: 0,
+                out_count: 0,
+                viewer_rsvp: None,
+                can_manage: true,
+            });
+        }
+
+        let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let active_count = guard
+            .schedules
+            .values()
+            .filter(|s| s.club_id == club_id && s.cancelled_at_ms.is_none())
+            .count();
+        if active_count >= MAX_ACTIVE_SCHEDULES_PER_CLUB {
+            return Err(ClubScheduleError::LimitExceeded(format!(
+                "club cannot have more than {MAX_ACTIVE_SCHEDULES_PER_CLUB} active scheduled games"
+            )));
+        }
+        let id = guard.next_id;
+        guard.next_id += 1;
+        let row = ClubGameScheduleRow {
+            id,
+            club_id,
+            created_by: i64::try_from(created_by).unwrap_or(0),
+            title: valid.title,
+            variant: valid.variant,
+            small_blind: valid.small_blind,
+            big_blind: valid.big_blind,
+            max_seats: valid.max_seats,
+            scheduled_start_ms: valid.scheduled_start_ms,
+            recurrence: valid.recurrence,
+            reminder_sent_for_ms: None,
+            cancelled_at_ms: None,
+            created_at_ms: now_ms,
+        };
+        let view = guard.to_view(&row, created_by, true);
+        guard.schedules.insert(id, row);
+        Ok(view)
+    }
+
+    /// Upsert a member's RSVP status for an active schedule belonging to `club_id`.
+    pub async fn rsvp_schedule(
+        &self,
+        club_id: i64,
+        schedule_id: i64,
+        user_id: u64,
+        status: &str,
+        can_manage: bool,
+        now_ms: i64,
+    ) -> Result<ClubGameScheduleView, ClubScheduleError> {
+        let valid_status = validate_rsvp_status(status)?;
+        if let Some(pg) = &self.pg {
+            let user_i64 = i64::try_from(user_id).unwrap_or(i64::MAX);
+            return pg
+                .upsert_rsvp(schedule_id, club_id, user_i64, valid_status, now_ms, can_manage)
+                .await
+                .map_err(ClubScheduleError::Internal)?
+                .ok_or(ClubScheduleError::NotFound);
+        }
+
+        let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(row) = guard.schedules.get(&schedule_id).cloned() else {
+            return Err(ClubScheduleError::NotFound);
+        };
+        if row.club_id != club_id || row.cancelled_at_ms.is_some() {
+            return Err(ClubScheduleError::NotFound);
+        }
+        guard
+            .rsvps
+            .entry(schedule_id)
+            .or_default()
+            .insert(user_id, (valid_status.to_owned(), now_ms));
+        Ok(guard.to_view(&row, user_id, can_manage))
+    }
+
+    /// Soft-cancel an active schedule belonging to `club_id`.
+    pub async fn cancel_schedule(
+        &self,
+        club_id: i64,
+        schedule_id: i64,
+        now_ms: i64,
+    ) -> Result<(), ClubScheduleError> {
+        if let Some(pg) = &self.pg {
+            let cancelled = pg
+                .cancel_schedule(schedule_id, club_id, now_ms)
+                .await
+                .map_err(ClubScheduleError::Internal)?;
+            return if cancelled {
+                Ok(())
+            } else {
+                Err(ClubScheduleError::NotFound)
+            };
+        }
+
+        let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(row) = guard.schedules.get_mut(&schedule_id) else {
+            return Err(ClubScheduleError::NotFound);
+        };
+        if row.club_id != club_id || row.cancelled_at_ms.is_some() {
+            return Err(ClubScheduleError::NotFound);
+        }
+        row.cancelled_at_ms = Some(now_ms);
+        Ok(())
+    }
+
+    /// Execute one bounded reminder + weekly rollover tick.
+    ///
+    /// Returns `(reminders_sent, weekly_schedules_rolled_over)`.
+    pub async fn run_reminder_and_rollover_tick(
+        &self,
+        hub: &NotificationHub,
+        now_ms: i64,
+    ) -> (usize, u64) {
+        let mut reminders_sent = 0usize;
+
+        if let Some(pg) = &self.pg {
+            let due = match pg
+                .list_due_reminders(now_ms, SCHEDULE_REMINDER_WINDOW_MS)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to list due club game reminders");
+                    Vec::new()
+                }
+            };
+
+            for sched in due {
+                let recipients = match pg.list_reminder_recipient_ids(sched.id).await {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        tracing::warn!(schedule_id = sched.id, error = %e, "failed to list RSVP recipients");
+                        continue;
+                    }
+                };
+                match pg
+                    .mark_reminder_sent(sched.id, sched.scheduled_start_ms)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        tracing::warn!(schedule_id = sched.id, error = %e, "failed to mark reminder sent");
+                        continue;
+                    }
+                }
+                if !recipients.is_empty() {
+                    let club_id = u64::try_from(sched.club_id).ok();
+                    let title = format!("Starting soon: {}", sched.title);
+                    let body = format!(
+                        "{} {}/{} Play Chips game starts in about 15 minutes.",
+                        sched.variant, sched.small_blind, sched.big_blind
+                    );
+                    let payload = json!({
+                        "schedule_id": sched.id,
+                        "club_id": sched.club_id,
+                        "scheduled_start_ms": sched.scheduled_start_ms,
+                        "variant": sched.variant,
+                    });
+                    hub.notify_users(
+                        recipients,
+                        NOTIFICATION_KIND_REMINDER,
+                        club_id,
+                        None,
+                        title,
+                        body,
+                        payload,
+                    )
+                    .await;
+                    reminders_sent += 1;
+                }
+            }
+
+            let rolled = match pg
+                .rollover_expired_weekly(now_ms, WEEKLY_ROLLOVER_GRACE_MS, WEEKLY_INTERVAL_MS)
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to roll over expired weekly club schedules");
+                    0
+                }
+            };
+            return (reminders_sent, rolled);
+        }
+
+        // In-memory path: gather work under lock, drop lock before any `.await`.
+        let (pending_notifications, rolled) = {
+            let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+            let upper = now_ms.saturating_add(SCHEDULE_REMINDER_WINDOW_MS);
+            let mut to_notify: Vec<(ClubGameScheduleRow, Vec<u64>)> = Vec::new();
+            let mut due_ids: Vec<(i64, i64)> = Vec::new();
+
+            for sched in guard.schedules.values() {
+                if sched.cancelled_at_ms.is_some() {
+                    continue;
+                }
+                if sched.scheduled_start_ms >= now_ms
+                    && sched.scheduled_start_ms <= upper
+                    && sched.reminder_sent_for_ms != Some(sched.scheduled_start_ms)
+                {
+                    due_ids.push((sched.id, sched.scheduled_start_ms));
+                }
+            }
+
+            for (sched_id, start_ms) in due_ids {
+                if let Some(sched) = guard.schedules.get_mut(&sched_id) {
+                    sched.reminder_sent_for_ms = Some(start_ms);
+                    let cloned = sched.clone();
+                    let recipients = guard
+                        .rsvps
+                        .get(&sched_id)
+                        .map(|m| {
+                            m.iter()
+                                .filter(|(_, (status, _))| status == "in" || status == "maybe")
+                                .map(|(uid, _)| *uid)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    to_notify.push((cloned, recipients));
+                }
+            }
+
+            let cutoff = now_ms.saturating_sub(WEEKLY_ROLLOVER_GRACE_MS);
+            let expired_ids: Vec<i64> = guard
+                .schedules
+                .values()
+                .filter(|s| {
+                    s.cancelled_at_ms.is_none()
+                        && s.recurrence == "weekly"
+                        && s.scheduled_start_ms < cutoff
+                })
+                .map(|s| s.id)
+                .collect();
+
+            let mut rolled_count = 0u64;
+            for id in expired_ids {
+                if let Some(sched) = guard.schedules.get_mut(&id) {
+                    sched.scheduled_start_ms =
+                        advance_weekly_start_ms(sched.scheduled_start_ms, now_ms);
+                    sched.reminder_sent_for_ms = None;
+                    rolled_count += 1;
+                }
+                guard.rsvps.remove(&id);
+            }
+
+            (to_notify, rolled_count)
+        };
+
+        for (sched, recipients) in pending_notifications {
+            if recipients.is_empty() {
+                continue;
+            }
+            let club_id = u64::try_from(sched.club_id).ok();
+            let title = format!("Starting soon: {}", sched.title);
+            let body = format!(
+                "{} {}/{} Play Chips game starts in about 15 minutes.",
+                sched.variant, sched.small_blind, sched.big_blind
+            );
+            let payload = json!({
+                "schedule_id": sched.id,
+                "club_id": sched.club_id,
+                "scheduled_start_ms": sched.scheduled_start_ms,
+                "variant": sched.variant,
+            });
+            hub.notify_users(
+                recipients,
+                NOTIFICATION_KIND_REMINDER,
+                club_id,
+                None,
+                title,
+                body,
+                payload,
+            )
+            .await;
+            reminders_sent += 1;
+        }
+
+        (reminders_sent, rolled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_input(start_ms: i64) -> CreateClubScheduleInput {
+        CreateClubScheduleInput {
+            title: "Friday Night Play Chips".to_owned(),
+            variant: "NLH".to_owned(),
+            small_blind: 10,
+            big_blind: 20,
+            max_seats: 6,
+            scheduled_start_ms: start_ms,
+            recurrence: "weekly".to_owned(),
+        }
+    }
+
+    #[test]
+    fn validation_accepts_valid_input_and_trims_title() {
+        let now = 1_700_000_000_000i64;
+        let mut input = sample_input(now + 3_600_000);
+        input.title = "  Sunday Deep Stack  ".to_owned();
+        let valid = validate_create_schedule(&input, now).expect("should validate");
+        assert_eq!(valid.title, "Sunday Deep Stack");
+        assert_eq!(valid.variant, "NLH");
+        assert_eq!(valid.recurrence, "weekly");
+    }
+
+    #[test]
+    fn validation_rejects_bad_fields() {
+        let now = 1_700_000_000_000i64;
+        let base = sample_input(now + 3_600_000);
+
+        let mut short_title = base.clone();
+        short_title.title = " A ".to_owned();
+        assert!(validate_create_schedule(&short_title, now).is_err());
+
+        let mut long_title = base.clone();
+        long_title.title = "x".repeat(81);
+        assert!(validate_create_schedule(&long_title, now).is_err());
+
+        let mut bad_variant = base.clone();
+        bad_variant.variant = "STUD".to_owned();
+        assert!(validate_create_schedule(&bad_variant, now).is_err());
+
+        let mut bad_sb = base.clone();
+        bad_sb.small_blind = 0;
+        assert!(validate_create_schedule(&bad_sb, now).is_err());
+
+        let mut bad_bb = base.clone();
+        bad_bb.small_blind = 20;
+        bad_bb.big_blind = 10;
+        assert!(validate_create_schedule(&bad_bb, now).is_err());
+
+        let mut bad_seats_low = base.clone();
+        bad_seats_low.max_seats = 1;
+        assert!(validate_create_schedule(&bad_seats_low, now).is_err());
+
+        let mut bad_seats_high = base.clone();
+        bad_seats_high.max_seats = 10;
+        assert!(validate_create_schedule(&bad_seats_high, now).is_err());
+
+        let mut past_start = base.clone();
+        past_start.scheduled_start_ms = now - 60_000;
+        assert!(validate_create_schedule(&past_start, now).is_err());
+
+        let mut bad_rec = base;
+        bad_rec.recurrence = "daily".to_owned();
+        assert!(validate_create_schedule(&bad_rec, now).is_err());
+
+        assert_eq!(validate_rsvp_status("in"), Ok("in"));
+        assert_eq!(validate_rsvp_status("maybe"), Ok("maybe"));
+        assert_eq!(validate_rsvp_status("out"), Ok("out"));
+        assert!(validate_rsvp_status("going").is_err());
+    }
+
+    #[test]
+    fn weekly_rollover_advances_into_future() {
+        let now = 1_700_000_000_000i64;
+        // 3 hours ago -> advances by 1 week
+        let one_week_later = advance_weekly_start_ms(now - 3 * 3_600_000, now);
+        assert_eq!(one_week_later, now - 3 * 3_600_000 + WEEKLY_INTERVAL_MS);
+        assert!(one_week_later > now);
+
+        // 2.5 weeks ago -> advances by 3 weeks
+        let old = now - (2 * WEEKLY_INTERVAL_MS + WEEKLY_INTERVAL_MS / 2);
+        let rolled = advance_weekly_start_ms(old, now);
+        assert_eq!(rolled, old + 3 * WEEKLY_INTERVAL_MS);
+        assert!(rolled > now);
+
+        // Already in the future -> unchanged
+        let future = now + 5_000;
+        assert_eq!(advance_weekly_start_ms(future, now), future);
+    }
+
+    #[tokio::test]
+    async fn reminder_window_and_weekly_rollover_tick_work_in_memory() {
+        let svc = ClubScheduleService::in_memory();
+        let hub = NotificationHub::in_memory();
+        let now = 1_700_000_000_000i64;
+
+        // Due in 10 minutes
+        let created = svc
+            .create_schedule(7, 1, &sample_input(now + 10 * 60_000), now)
+            .await
+            .expect("create due schedule");
+        svc.rsvp_schedule(7, created.id, 10, "in", false, now)
+            .await
+            .expect("rsvp in");
+        svc.rsvp_schedule(7, created.id, 11, "maybe", false, now)
+            .await
+            .expect("rsvp maybe");
+        svc.rsvp_schedule(7, created.id, 12, "out", false, now)
+            .await
+            .expect("rsvp out");
+
+        // Outside reminder window (2 hours out)
+        let later = svc
+            .create_schedule(7, 1, &sample_input(now + 120 * 60_000), now)
+            .await
+            .expect("create later schedule");
+        svc.rsvp_schedule(7, later.id, 10, "in", false, now)
+            .await
+            .expect("rsvp later");
+
+        let (sent, rolled) = svc.run_reminder_and_rollover_tick(&hub, now).await;
+        assert_eq!(sent, 1);
+        assert_eq!(rolled, 0);
+
+        // Running tick again must not re-send for same start timestamp
+        let (sent2, rolled2) = svc.run_reminder_and_rollover_tick(&hub, now).await;
+        assert_eq!(sent2, 0);
+        assert_eq!(rolled2, 0);
+
+        // Advance time 3 hours past first schedule -> weekly rollover clears RSVPs
+        let after_grace = now + 10 * 60_000 + WEEKLY_ROLLOVER_GRACE_MS + 1_000;
+        let (_sent3, rolled3) = svc.run_reminder_and_rollover_tick(&hub, after_grace).await;
+        assert_eq!(rolled3, 1);
+
+        let list = svc.list_schedules(7, 10, false).await.expect("list");
+        let rolled_sched = list.iter().find(|s| s.id == created.id).expect("found");
+        assert_eq!(
+            rolled_sched.scheduled_start_ms,
+            created.scheduled_start_ms + WEEKLY_INTERVAL_MS
+        );
+        assert_eq!(rolled_sched.in_count, 0);
+        assert_eq!(rolled_sched.maybe_count, 0);
+        assert_eq!(rolled_sched.out_count, 0);
+        assert_eq!(rolled_sched.viewer_rsvp, None);
+    }
+
+    #[tokio::test]
+    async fn enforces_per_club_cap_of_20_active_schedules() {
+        let svc = ClubScheduleService::in_memory();
+        let now = 1_700_000_000_000i64;
+        for i in 0..MAX_ACTIVE_SCHEDULES_PER_CLUB {
+            svc.create_schedule(1, 1, &sample_input(now + (i as i64 + 1) * 60_000), now)
+                .await
+                .expect("create within cap");
+        }
+        let err = svc
+            .create_schedule(1, 1, &sample_input(now + 999 * 60_000), now)
+            .await
+            .expect_err("21st should fail");
+        assert!(matches!(err, ClubScheduleError::LimitExceeded(_)));
+    }
+}

@@ -1123,7 +1123,10 @@ pub fn should_deliver_notification(
         }
     }
     match kind {
-        "CLUB_TABLE_STARTED" | "TOURNAMENT_CREATED" => prefs.club_table_started,
+        "CLUB_TABLE_STARTED"
+        | "TOURNAMENT_CREATED"
+        | "CLUB_GAME_SCHEDULED"
+        | "CLUB_GAME_REMINDER" => prefs.club_table_started,
         "TABLE_RESUMED" => {
             if club_id.is_some() {
                 prefs.club_table_started
@@ -1161,6 +1164,8 @@ pub fn should_deliver_notification(
 pub fn channel_id_for_kind(kind: &str) -> &'static str {
     match kind {
         "CLUB_TABLE_STARTED"
+        | "CLUB_GAME_SCHEDULED"
+        | "CLUB_GAME_REMINDER"
         | "TABLE_RESUMED"
         | "TABLE_RECOVERED"
         | "TOURNAMENT_CREATED"

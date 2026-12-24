@@ -6,7 +6,7 @@
   --felt-edge: #093225;
   --gold: #d9b25f;
   --gold-soft: rgba(217, 178, 95, 0.27);
-  --emerald-action: #1d8a5e;
+  --emerald-action: #167a52;
   --text-primary: #f3f8f5;
   --text-muted: #9bb8ac;
   --signal-good: #34d399;
@@ -58,6 +58,31 @@ a:focus-visible,
 button:focus-visible {
   outline: 2px solid var(--gold);
   outline-offset: 3px;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+.skip-link:focus-visible {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 100;
+  padding: 0.65rem 1rem;
+  border-radius: 0.625rem;
+  background: var(--gold);
+  color: #1b1405;
+  font-weight: 700;
+  text-decoration: none;
 }
 
 .container {
@@ -231,6 +256,25 @@ h1 {
   background: #1b3d32;
 }
 
+.hero-highlights {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  list-style: none;
+  margin: 1.25rem 0 0;
+  padding: 0;
+}
+
+.hero-highlights li {
+  padding: 0.35rem 0.75rem;
+  border-radius: 999px;
+  background: rgba(14, 33, 27, 0.9);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
 .hero-media {
   border-radius: var(--radius-lg);
   overflow: hidden;
@@ -242,6 +286,11 @@ h1 {
 /* Sections */
 .section {
   padding-block: clamp(2.5rem, 5vw, 4rem);
+}
+
+.section-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 420px;
 }
 
 .section-header {
@@ -382,6 +431,10 @@ h1 {
   gap: 1rem;
 }
 
+.footer-copy {
+  margin: 0;
+}
+
 .footer-links {
   display: flex;
   flex-wrap: wrap;
@@ -389,4 +442,26 @@ h1 {
   list-style: none;
   margin: 0;
   padding: 0;
+}
+
+@media (pointer: coarse) {
+  .nav-links a,
+  .footer-links a,
+  .btn {
+    min-block-size: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .btn,
+  .btn:hover {
+    transition: none;
+    transform: none;
+  }
 }

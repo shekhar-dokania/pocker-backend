@@ -12,6 +12,7 @@
 pub mod auth_repo;
 pub mod billing_repo;
 pub mod club_repo;
+pub mod club_schedules;
 pub mod codec;
 pub mod history_repo;
 pub mod ledger_repo;
@@ -28,6 +29,9 @@ pub use billing_repo::PgBillingRepo;
 pub use club_repo::{
     ClubInvitePreview, ClubInviteSummary, ClubMemberEntry, ClubSettingsView, PgClubRepo,
     UpdateClubSettingsPatch, UserClubSummary,
+};
+pub use club_schedules::{
+    ClubGameScheduleRow, ClubGameScheduleView, CreateClubScheduleParams, PgClubScheduleRepo,
 };
 pub use history_repo::PgHistoryRepo;
 pub use ledger_repo::{

@@ -252,6 +252,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "security_p0_hardening",
                     include_str!("../../../migrations/0032_security_p0_hardening.sql"),
                 ),
+                (
+                    33,
+                    "club_game_schedules",
+                    include_str!("../../../migrations/0033_club_game_schedules.sql"),
+                ),
             ];
             Ok(files
                 .iter()
