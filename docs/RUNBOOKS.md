@@ -100,6 +100,24 @@ Note: Because Postgres migrations follow expand-and-contract rules, rolling back
   ./scripts/neon_pitr_drill.sh
   ```
 
+### Neon PITR Restore Drill Evidence (20261224T012541Z)
+
+| Metric | Value |
+|---|---|
+| Parent Branch | `production` (untouched) |
+| Ephemeral Drill Branch | `pitr-drill-20261224T012541Z` (deleted on exit) |
+| Target PITR Timestamp (UTC) | `2026-12-24T01:10:41Z` |
+| Measured Wall-Clock RTO | **7s** |
+| Public Tables | 66 |
+| Applied Migrations (`_sqlx_migrations`) | 31 |
+| `users` rows | 29 |
+| `clubs` rows | 2 |
+| `active_tables` rows | 46 |
+| `wal_entries` rows | 392 |
+| `credit_wallets` rows | 29 |
+| `stats_entitlements` rows | 2 |
+| Result | **PASS (read-only verification succeeded)** |
+
 ---
 
 ## 3. Grafana Cloud CEO & CTO Dashboards

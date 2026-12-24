@@ -73,10 +73,9 @@ echo "  Temp branch   : ${DRILL_BRANCH}" >&2
 
 neonctl branches create \
   --project-id "$NEON_PROJECT_ID" \
-  --parent "$PARENT_BRANCH" \
+  --parent "$PITR_TS" \
   --name "$DRILL_BRANCH" \
-  --type read-only \
-  --timestamp "$PITR_TS" >/dev/null
+  --type read_only >/dev/null
 BRANCH_CREATED=1
 
 CONN_URI="$(neonctl connection-string "$DRILL_BRANCH" \
