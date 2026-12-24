@@ -1058,7 +1058,7 @@ pub fn build_router(
         )
         .route(
             "/v1/clubs/{club_id}/schedules/{schedule_id}",
-            delete(cancel_club_schedule_handler),
+            axum::routing::put(update_club_schedule_handler).delete(cancel_club_schedule_handler),
         )
         .route(
             "/v1/clubs/{club_id}/tournaments",
@@ -15051,6 +15051,86 @@ async fn rsvp_schedule_by_invite_handler(
         "club_join_pending": club_join_pending,
         "invite_url": invite_url,
     })))
+}
+
+async fn update_club_schedule_handler(
+    headers: HeaderMap,
+    Path((club_id, schedule_id)): Path<(u64, i64)>,
+    State(state): State<ApiState>,
+    Json(body): Json<crate::club_schedules::CreateClubScheduleInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if !is_club_owner_or_manager(&state, club_id, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only club owners or managers can edit scheduled games",
+        ));
+    }
+    let club_id_i64 = i64::try_from(club_id).map_err(|_| {
+        ApiError::new(StatusCode::BAD_REQUEST, "validation_error", "invalid club_id")
+    })?;
+    let cur_ms = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+    let (schedule, time_changed) = state
+        .club_schedules
+        .update_schedule(club_id_i64, schedule_id, claims.sub.0, &body, cur_ms)
+        .await
+        .map_err(map_club_schedule_error)?;
+
+    if time_changed {
+        let editor_id = claims.sub.0;
+        let recipients: Vec<u64> = state
+            .club_schedules
+            .list_rsvp_recipient_ids(schedule.id)
+            .await
+            .into_iter()
+            .filter(|uid| *uid != editor_id)
+            .collect();
+        if !recipients.is_empty() {
+            let hub = Arc::clone(&state.notification_hub);
+            let sched_id = schedule.id;
+            let title_text = schedule.title.clone();
+            let variant = schedule.variant.clone();
+            let sb = schedule.small_blind;
+            let bb = schedule.big_blind;
+            let start_ms = schedule.scheduled_start_ms;
+            let tz = schedule.timezone.clone();
+            let formatted_start = state
+                .club_schedules
+                .format_event_time_in_tz(start_ms, &tz)
+                .await;
+            tokio::spawn(async move {
+                let title = format!("Game rescheduled: {title_text}");
+                let body = format!(
+                    "{variant} {sb}/{bb} Play Chips • Now {formatted_start} • Tap to review RSVP."
+                );
+                let payload = serde_json::json!({
+                    "schedule_id": sched_id,
+                    "club_id": club_id,
+                    "scheduled_start_ms": start_ms,
+                    "timezone": tz,
+                    "variant": variant,
+                    "rescheduled": true,
+                });
+                hub.notify_users(
+                    recipients,
+                    crate::club_schedules::NOTIFICATION_KIND_SCHEDULED,
+                    Some(club_id),
+                    None,
+                    title,
+                    body,
+                    payload,
+                )
+                .await;
+            });
+        }
+    }
+
+    let web_origin = resolve_public_web_origin(&headers, &state);
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "schedule": schedule_view_to_json(&schedule, &web_origin) })),
+    ))
 }
 
 async fn cancel_club_schedule_handler(

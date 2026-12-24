@@ -105,6 +105,42 @@ pub struct CreateClubScheduleParams {
     pub invite_code: String,
 }
 
+/// Parameters for updating an existing active club game schedule.
+#[derive(Debug, Clone)]
+pub struct UpdateClubScheduleParams {
+    /// Schedule ID to update.
+    pub schedule_id: i64,
+    /// Owning club ID (tenant guard).
+    pub club_id: i64,
+    /// Trimmed game title (`2..=80` chars).
+    pub title: String,
+    /// Poker variant (`"NLH"`, `"PLO4"`, or `"ROE"`).
+    pub variant: String,
+    /// Play Chips small blind.
+    pub small_blind: i64,
+    /// Play Chips big blind.
+    pub big_blind: i64,
+    /// Maximum seats (`2..=9`).
+    pub max_seats: i32,
+    /// Scheduled start timestamp in epoch milliseconds.
+    pub scheduled_start_ms: i64,
+    /// Recurrence mode (`"once"` or `"weekly"`).
+    pub recurrence: String,
+    /// Canonical IANA timezone identifier.
+    pub timezone: String,
+}
+
+/// Outcome of updating an active schedule, including previous time fields for change detection.
+#[derive(Debug, Clone)]
+pub struct UpdatedScheduleResult {
+    /// Updated schedule projection enriched with existing RSVP counts.
+    pub view: ClubGameScheduleView,
+    /// Previous `scheduled_start_ms` prior to this update.
+    pub previous_start_ms: i64,
+    /// Previous canonical IANA timezone prior to this update.
+    pub previous_timezone: String,
+}
+
 fn default_utc_tz() -> String {
     "UTC".to_owned()
 }
@@ -281,6 +317,99 @@ impl PgClubScheduleRepo {
 
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(Some(row_to_schedule(&row)))
+    }
+
+    /// Update an existing active schedule belonging to `club_id`.
+    ///
+    /// Preserves `invite_code` and existing RSVPs, and resets `reminder_sent_for_ms` when
+    /// `scheduled_start_ms` changes. Returns `Ok(None)` if missing, cancelled, or in another club.
+    pub async fn update_schedule(
+        &self,
+        params: &UpdateClubScheduleParams,
+        viewer_user_id: i64,
+        can_manage: bool,
+    ) -> Result<Option<UpdatedScheduleResult>, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+
+        let prev: Option<(i64, String)> = sqlx::query_as(
+            "SELECT scheduled_start_ms, timezone FROM club_game_schedules WHERE id = $1 AND club_id = $2 AND cancelled_at_ms IS NULL FOR UPDATE",
+        )
+        .bind(params.schedule_id)
+        .bind(params.club_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let Some((previous_start_ms, previous_timezone)) = prev else {
+            return Ok(None);
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE club_game_schedules
+            SET title = $3,
+                variant = $4,
+                small_blind = $5,
+                big_blind = $6,
+                max_seats = $7,
+                scheduled_start_ms = $8,
+                recurrence = $9,
+                timezone = $10,
+                reminder_sent_for_ms = CASE WHEN scheduled_start_ms <> $8 THEN NULL ELSE reminder_sent_for_ms END
+            WHERE id = $1 AND club_id = $2 AND cancelled_at_ms IS NULL
+            "#,
+        )
+        .bind(params.schedule_id)
+        .bind(params.club_id)
+        .bind(&params.title)
+        .bind(&params.variant)
+        .bind(params.small_blind)
+        .bind(params.big_blind)
+        .bind(params.max_seats)
+        .bind(params.scheduled_start_ms)
+        .bind(&params.recurrence)
+        .bind(&params.timezone)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let view_row = sqlx::query(
+            r#"
+            SELECT
+                s.id,
+                s.club_id,
+                s.title,
+                s.variant,
+                s.small_blind,
+                s.big_blind,
+                s.max_seats,
+                s.scheduled_start_ms,
+                s.recurrence,
+                s.timezone,
+                s.invite_code,
+                COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
+                COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
+                COALESCE(SUM(CASE WHEN r.status = 'out' THEN 1 ELSE 0 END), 0)::BIGINT AS out_count,
+                MAX(CASE WHEN r.user_id = $3 THEN r.status ELSE NULL END) AS viewer_rsvp
+            FROM club_game_schedules s
+            LEFT JOIN club_game_rsvps r ON r.schedule_id = s.id
+            WHERE s.id = $1 AND s.club_id = $2 AND s.cancelled_at_ms IS NULL
+            GROUP BY s.id
+            "#,
+        )
+        .bind(params.schedule_id)
+        .bind(params.club_id)
+        .bind(viewer_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(Some(UpdatedScheduleResult {
+            view: row_to_view(&view_row, can_manage),
+            previous_start_ms,
+            previous_timezone,
+        }))
     }
 
     /// List all active (non-cancelled) schedules for `club_id`, ordered by `scheduled_start_ms`.

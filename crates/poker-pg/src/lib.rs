@@ -33,7 +33,7 @@ pub use club_repo::{
 pub use club_schedules::{
     format_timestamp_in_tz, format_utc_offset_label, short_tz_label_for_offset,
     validate_iana_timezone, ClubGameScheduleRow, ClubGameScheduleView, CreateClubScheduleParams,
-    PgClubScheduleRepo,
+    PgClubScheduleRepo, UpdateClubScheduleParams, UpdatedScheduleResult,
 };
 pub use history_repo::PgHistoryRepo;
 pub use ledger_repo::{

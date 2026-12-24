@@ -557,6 +557,98 @@ impl ClubScheduleService {
         Ok(view)
     }
 
+    /// Update an existing active schedule belonging to `club_id`.
+    ///
+    /// Preserves `invite_code` and existing RSVPs, resets `reminder_sent_for_ms` when
+    /// `scheduled_start_ms` changes, and returns `(updated_view, time_changed)`.
+    pub async fn update_schedule(
+        &self,
+        club_id: i64,
+        schedule_id: i64,
+        editor_user_id: u64,
+        input: &CreateClubScheduleInput,
+        now_ms: i64,
+    ) -> Result<(ClubGameScheduleView, bool), ClubScheduleError> {
+        let mut valid = validate_create_schedule(input, now_ms)?;
+        if let Some(pg) = &self.pg {
+            valid.timezone = poker_pg::validate_iana_timezone(pg.pool(), &valid.timezone)
+                .await
+                .map_err(ClubScheduleError::Validation)?;
+            let params = poker_pg::UpdateClubScheduleParams {
+                schedule_id,
+                club_id,
+                title: valid.title,
+                variant: valid.variant,
+                small_blind: valid.small_blind,
+                big_blind: valid.big_blind,
+                max_seats: valid.max_seats,
+                scheduled_start_ms: valid.scheduled_start_ms,
+                recurrence: valid.recurrence,
+                timezone: valid.timezone,
+            };
+            let editor_i64 = i64::try_from(editor_user_id).unwrap_or(i64::MAX);
+            let Some(updated) = pg
+                .update_schedule(&params, editor_i64, true)
+                .await
+                .map_err(ClubScheduleError::Internal)?
+            else {
+                return Err(ClubScheduleError::NotFound);
+            };
+            let time_changed = updated.previous_start_ms != updated.view.scheduled_start_ms
+                || !updated
+                    .previous_timezone
+                    .eq_ignore_ascii_case(&updated.view.timezone);
+            return Ok((updated.view, time_changed));
+        }
+
+        let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let (view, time_changed) = {
+            let Some(row) = guard.schedules.get_mut(&schedule_id) else {
+                return Err(ClubScheduleError::NotFound);
+            };
+            if row.club_id != club_id || row.cancelled_at_ms.is_some() {
+                return Err(ClubScheduleError::NotFound);
+            }
+            let start_changed = row.scheduled_start_ms != valid.scheduled_start_ms;
+            let tz_changed = !row.timezone.eq_ignore_ascii_case(&valid.timezone);
+            row.title = valid.title;
+            row.variant = valid.variant;
+            row.small_blind = valid.small_blind;
+            row.big_blind = valid.big_blind;
+            row.max_seats = valid.max_seats;
+            row.scheduled_start_ms = valid.scheduled_start_ms;
+            row.recurrence = valid.recurrence;
+            row.timezone = valid.timezone;
+            if start_changed {
+                row.reminder_sent_for_ms = None;
+            }
+            let cloned = row.clone();
+            (cloned, start_changed || tz_changed)
+        };
+        Ok((guard.to_view(&view, editor_user_id, true), time_changed))
+    }
+
+    /// List user IDs who RSVP'd `"in"` or `"maybe"` for `schedule_id`.
+    pub async fn list_rsvp_recipient_ids(&self, schedule_id: i64) -> Vec<u64> {
+        if let Some(pg) = &self.pg {
+            return pg
+                .list_reminder_recipient_ids(schedule_id)
+                .await
+                .unwrap_or_default();
+        }
+        let guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .rsvps
+            .get(&schedule_id)
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, (status, _))| status == "in" || status == "maybe")
+                    .map(|(uid, _)| *uid)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Upsert a member's RSVP status for an active schedule belonging to `club_id`.
     pub async fn rsvp_schedule(
         &self,
@@ -995,5 +1087,75 @@ mod tests {
         assert!(ics.contains("URL:https://acekicker.app/game/ABCDEFGH\r\n"));
         assert!(ics.contains("TRIGGER:-PT15M\r\n"));
         assert!(ics.ends_with("END:VCALENDAR\r\n"));
+    }
+
+    #[tokio::test]
+    async fn update_schedule_preserves_invite_and_rsvps_resets_reminder_and_enforces_tenant() {
+        let svc = ClubScheduleService::in_memory();
+        let hub = NotificationHub::in_memory();
+        let now = 1_700_000_000_000i64;
+
+        // Create a schedule starting in 10 minutes so the reminder fires once.
+        let created = svc
+            .create_schedule(5, 1, &sample_input(now + 10 * 60_000), now)
+            .await
+            .expect("create");
+        svc.rsvp_schedule(5, created.id, 10, "in", false, now)
+            .await
+            .expect("rsvp in");
+        svc.rsvp_schedule(5, created.id, 11, "maybe", false, now)
+            .await
+            .expect("rsvp maybe");
+        let (sent1, _) = svc.run_reminder_and_rollover_tick(&hub, now).await;
+        assert_eq!(sent1, 1);
+
+        // Cross-club update must return NotFound.
+        let mut edit = sample_input(now + 2 * 3_600_000);
+        edit.title = "Renamed Deep Stack".to_owned();
+        edit.variant = "PLO4".to_owned();
+        edit.small_blind = 25;
+        edit.big_blind = 50;
+        edit.max_seats = 8;
+        edit.timezone = Some("Asia/Kolkata".to_owned());
+        let wrong_club = svc.update_schedule(99, created.id, 1, &edit, now).await;
+        assert!(matches!(wrong_club, Err(ClubScheduleError::NotFound)));
+
+        // Valid update preserves invite_code and RSVPs, sets time_changed = true, resets reminder.
+        let (updated, time_changed) = svc
+            .update_schedule(5, created.id, 1, &edit, now)
+            .await
+            .expect("update");
+        assert!(time_changed);
+        assert_eq!(updated.invite_code, created.invite_code);
+        assert_eq!(updated.title, "Renamed Deep Stack");
+        assert_eq!(updated.variant, "PLO4");
+        assert_eq!(updated.small_blind, 25);
+        assert_eq!(updated.big_blind, 50);
+        assert_eq!(updated.max_seats, 8);
+        assert_eq!(updated.timezone, "Asia/Kolkata");
+        assert_eq!(updated.in_count, 1);
+        assert_eq!(updated.maybe_count, 1);
+        assert_eq!(svc.list_rsvp_recipient_ids(created.id).await.len(), 2);
+
+        // Title-only edit keeps time_changed = false.
+        let mut title_only = edit.clone();
+        title_only.title = "Renamed Again".to_owned();
+        let (updated2, time_changed2) = svc
+            .update_schedule(5, created.id, 1, &title_only, now)
+            .await
+            .expect("title-only update");
+        assert!(!time_changed2);
+        assert_eq!(updated2.title, "Renamed Again");
+
+        // Reminder fires again at the newly rescheduled time.
+        let (sent2, _) = svc
+            .run_reminder_and_rollover_tick(&hub, updated.scheduled_start_ms - 5 * 60_000)
+            .await;
+        assert_eq!(sent2, 1);
+
+        // Cancelled schedule cannot be updated.
+        svc.cancel_schedule(5, created.id, now).await.expect("cancel");
+        let after_cancel = svc.update_schedule(5, created.id, 1, &title_only, now).await;
+        assert!(matches!(after_cancel, Err(ClubScheduleError::NotFound)));
     }
 }

@@ -489,4 +489,55 @@ async fn schedule_timezone_validation_formatting_and_dst_safe_weekly_rollover() 
         after.scheduled_start_ms, expected_mar13_pdt_ms,
         "weekly rollover must preserve 9:00 PM PDT across spring-forward DST"
     );
+
+    // 4. Editing a schedule updates fields, preserves invite_code + RSVPs, and resets reminder_sent_for_ms on time change.
+    sched_repo
+        .upsert_rsvp(created.id, club_id.0 as i64, owner_uid.0 as i64, "in", mar6_pst_ms, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sched_repo
+        .mark_reminder_sent(created.id, expected_mar13_pdt_ms)
+        .await
+        .unwrap());
+    let rescheduled_ms = expected_mar13_pdt_ms + 3_600_000;
+    let updated = sched_repo
+        .update_schedule(
+            &poker_pg::UpdateClubScheduleParams {
+                schedule_id: created.id,
+                club_id: club_id.0 as i64,
+                title: "Friday Late PT Game".to_owned(),
+                variant: "PLO4".to_owned(),
+                small_blind: 25,
+                big_blind: 50,
+                max_seats: 6,
+                scheduled_start_ms: rescheduled_ms,
+                recurrence: "once".to_owned(),
+                timezone: "America/New_York".to_owned(),
+            },
+            owner_uid.0 as i64,
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("updated schedule");
+    assert_eq!(updated.previous_start_ms, expected_mar13_pdt_ms);
+    assert_eq!(updated.previous_timezone, "America/Los_Angeles");
+    assert_eq!(updated.view.title, "Friday Late PT Game");
+    assert_eq!(updated.view.variant, "PLO4");
+    assert_eq!(updated.view.small_blind, 25);
+    assert_eq!(updated.view.big_blind, 50);
+    assert_eq!(updated.view.max_seats, 6);
+    assert_eq!(updated.view.scheduled_start_ms, rescheduled_ms);
+    assert_eq!(updated.view.recurrence, "once");
+    assert_eq!(updated.view.timezone, "America/New_York");
+    assert_eq!(updated.view.invite_code, code);
+    assert_eq!(updated.view.in_count, 1);
+    let reminder_after: Option<i64> =
+        sqlx::query_scalar("SELECT reminder_sent_for_ms FROM club_game_schedules WHERE id = $1")
+            .bind(created.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reminder_after, None);
 }

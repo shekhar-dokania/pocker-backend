@@ -2995,6 +2995,51 @@ fn schedule_invite_link_aasa_og_rsvp_auto_join_and_pending_queue() {
     );
     assert_eq!(st, 403);
 
+    // 6. Edit scheduled game via PUT: Owner/Manager updates title/time/timezone, preserves invite_code + RSVPs.
+    let sched_auto_id = sched_auto["schedule"]["id"].as_i64().expect("auto sched id");
+    let new_start_ms = future_ms + 3_600 * 1_000;
+    let edit_body = format!(
+        r#"{{"title":"Friday Late NLH","variant":"PLO4","small_blind":5,"big_blind":10,"max_seats":6,"scheduled_start_ms":{new_start_ms},"recurrence":"once","timezone":"America/New_York"}}"#
+    );
+    let (st, edited) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/schedules/{sched_auto_id}", club_auto.club_id.0),
+        Some(&owner_jwt),
+        Some(&edit_body),
+    );
+    assert_eq!(st, 200, "edit schedule failed: {edited}");
+    assert_eq!(edited["schedule"]["title"], "Friday Late NLH");
+    assert_eq!(edited["schedule"]["variant"], "PLO4");
+    assert_eq!(edited["schedule"]["small_blind"], 5);
+    assert_eq!(edited["schedule"]["big_blind"], 10);
+    assert_eq!(edited["schedule"]["max_seats"], 6);
+    assert_eq!(edited["schedule"]["scheduled_start_ms"], new_start_ms);
+    assert_eq!(edited["schedule"]["recurrence"], "once");
+    assert_eq!(edited["schedule"]["timezone"], "America/New_York");
+    assert_eq!(edited["schedule"]["invite_code"], auto_code);
+    assert_eq!(edited["schedule"]["in_count"], 1);
+
+    // Non-manager (active member) gets 403.
+    let (st, _) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/schedules/{sched_auto_id}", club_auto.club_id.0),
+        Some(&guest1_jwt),
+        Some(&edit_body),
+    );
+    assert_eq!(st, 403);
+
+    // Cross-club edit returns 404.
+    let (st, _) = send_http_json(
+        addr,
+        "PUT",
+        &format!("/v1/clubs/{}/schedules/{sched_auto_id}", club_pend.club_id.0),
+        Some(&owner_jwt),
+        Some(&edit_body),
+    );
+    assert_eq!(st, 404);
+
     handle.shutdown();
 }
 
