@@ -160,6 +160,108 @@ pub fn record_http_request(method: &str, route: &str, status: u16, duration_ms: 
     .record(duration_ms);
 }
 
+/// Normalize client platform header (`x-app-platform` / `x-platform`) to a bounded label.
+#[must_use]
+pub fn normalize_client_platform(raw: Option<&str>) -> &'static str {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "unknown";
+    };
+    if val.eq_ignore_ascii_case("android") {
+        "android"
+    } else if val.eq_ignore_ascii_case("ios") {
+        "ios"
+    } else if val.eq_ignore_ascii_case("web") {
+        "web"
+    } else {
+        "unknown"
+    }
+}
+
+/// Sanitize `x-app-version` into a bounded cardinality label (`X.Y`, `X.Y.Z`, `"other"`, or `"unknown"`).
+#[must_use]
+pub fn sanitize_app_version(raw: Option<&str>) -> String {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "unknown".to_owned();
+    };
+    if val.len() > 24 || !val.is_ascii() {
+        return "other".to_owned();
+    }
+    let parts: Vec<&str> = val.split('.').collect();
+    if !(parts.len() == 2 || parts.len() == 3) {
+        return "other".to_owned();
+    }
+    let valid = parts
+        .iter()
+        .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        val.to_owned()
+    } else {
+        "other".to_owned()
+    }
+}
+
+/// Sanitize `x-app-build` header (digits only, length `<= 16`), returning `None` if absent or invalid.
+#[must_use]
+pub fn sanitize_app_build(raw: Option<&str>) -> Option<String> {
+    let val = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if val.len() <= 16 && val.bytes().all(|b| b.is_ascii_digit()) {
+        Some(val.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Increment `poker_http_client_requests_total{platform,app_version}` with bounded labels.
+pub fn record_http_client_request(platform: &str, app_version: &str) {
+    metrics::counter!(
+        "poker_http_client_requests_total",
+        "platform" => platform.to_owned(),
+        "app_version" => app_version.to_owned()
+    )
+    .increment(1);
+}
+
+/// Extract bounded Sentry scope tag pairs reflecting active Remote Config feature flags.
+#[must_use]
+pub fn extract_sentry_rc_tags(doc: &serde_json::Value) -> [(&'static str, &'static str); 5] {
+    let flag = |pointer: &str| -> &'static str {
+        if doc.pointer(pointer).and_then(serde_json::Value::as_bool) == Some(true) {
+            "true"
+        } else {
+            "false"
+        }
+    };
+    [
+        ("rc_tournaments", flag("/tournaments/enabled")),
+        ("rc_stats", flag("/stats/enabled")),
+        ("rc_opponent_hud", flag("/stats/opponent_hud_enabled")),
+        ("rc_quick_seat", flag("/quick_seat/enabled")),
+        ("rc_maintenance", flag("/maintenance/enabled")),
+    ]
+}
+
+/// Tag the current Sentry scope with active Remote Config feature flags.
+pub fn tag_sentry_remote_config(doc: &serde_json::Value) {
+    let tags = extract_sentry_rc_tags(doc);
+    sentry::configure_scope(|scope| {
+        for (k, v) in tags {
+            scope.set_tag(k, v);
+        }
+    });
+}
+
+/// Parse serialized Remote Config JSON bytes and tag the Sentry scope.
+pub fn tag_sentry_remote_config_bytes(json_bytes: &[u8]) {
+    if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(json_bytes) {
+        tag_sentry_remote_config(&doc);
+    }
+}
+
+/// Increment `poker_llm_budget_rejected_total{window=...}` counter (`"daily"` or `"monthly"`).
+pub fn inc_llm_budget_rejected(window: &'static str) {
+    metrics::counter!("poker_llm_budget_rejected_total", "window" => window).increment(1);
+}
+
 /// Increment `poker_rate_limit_rejected_total{limiter=...}` counter (`"ip"` or `"redeem"`).
 pub fn inc_rate_limit_rejected(limiter: &'static str) {
     metrics::counter!("poker_rate_limit_rejected_total", "limiter" => limiter).increment(1);
@@ -178,4 +280,84 @@ pub fn record_pg_pool_stats(total: u32, idle: usize, max_connections: u32) {
     metrics::gauge!("poker_pg_pool_connections_idle").set(idle_u32 as f64);
     metrics::gauge!("poker_pg_pool_connections_active").set(active as f64);
     metrics::gauge!("poker_pg_pool_max_connections").set(max_connections as f64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_client_platform_bounds_values() {
+        assert_eq!(normalize_client_platform(Some("android")), "android");
+        assert_eq!(normalize_client_platform(Some("  iOS ")), "ios");
+        assert_eq!(normalize_client_platform(Some("WEB")), "web");
+        assert_eq!(normalize_client_platform(Some("desktop")), "unknown");
+        assert_eq!(normalize_client_platform(Some("")), "unknown");
+        assert_eq!(normalize_client_platform(None), "unknown");
+    }
+
+    #[test]
+    fn sanitize_app_version_bounds_cardinality() {
+        assert_eq!(sanitize_app_version(None), "unknown");
+        assert_eq!(sanitize_app_version(Some("   ")), "unknown");
+        assert_eq!(sanitize_app_version(Some("1.0")), "1.0");
+        assert_eq!(sanitize_app_version(Some(" 1.0.40 ")), "1.0.40");
+        assert_eq!(sanitize_app_version(Some("1")), "other");
+        assert_eq!(sanitize_app_version(Some("1.2.3.4")), "other");
+        assert_eq!(sanitize_app_version(Some("1.0.40-beta")), "other");
+        assert_eq!(sanitize_app_version(Some("1..2")), "other");
+        assert_eq!(sanitize_app_version(Some("1234567.0")), "other");
+        assert_eq!(
+            sanitize_app_version(Some("999999.999999.999999")),
+            "999999.999999.999999"
+        );
+        assert_eq!(sanitize_app_version(Some(&"1.".repeat(20))), "other");
+    }
+
+    #[test]
+    fn sanitize_app_build_accepts_bounded_digits_only() {
+        assert_eq!(sanitize_app_build(None), None);
+        assert_eq!(sanitize_app_build(Some("")), None);
+        assert_eq!(sanitize_app_build(Some(" 49 ")), Some("49".to_owned()));
+        assert_eq!(
+            sanitize_app_build(Some("1234567890123456")),
+            Some("1234567890123456".to_owned())
+        );
+        assert_eq!(sanitize_app_build(Some("12345678901234567")), None);
+        assert_eq!(sanitize_app_build(Some("49a")), None);
+        assert_eq!(sanitize_app_build(Some("1.0.49")), None);
+    }
+
+    #[test]
+    fn extract_sentry_rc_tags_maps_all_five_flags() {
+        let empty = json!({});
+        assert_eq!(
+            extract_sentry_rc_tags(&empty),
+            [
+                ("rc_tournaments", "false"),
+                ("rc_stats", "false"),
+                ("rc_opponent_hud", "false"),
+                ("rc_quick_seat", "false"),
+                ("rc_maintenance", "false"),
+            ]
+        );
+
+        let mixed = json!({
+            "tournaments": { "enabled": true },
+            "stats": { "enabled": false, "opponent_hud_enabled": true },
+            "quick_seat": { "enabled": true },
+            "maintenance": { "enabled": "yes" }
+        });
+        assert_eq!(
+            extract_sentry_rc_tags(&mixed),
+            [
+                ("rc_tournaments", "true"),
+                ("rc_stats", "false"),
+                ("rc_opponent_hud", "true"),
+                ("rc_quick_seat", "true"),
+                ("rc_maintenance", "false"),
+            ]
+        );
+    }
 }

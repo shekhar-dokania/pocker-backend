@@ -24,6 +24,74 @@ pub const REMOTE_CONFIG_KEY: &str = "global";
 /// Default cache TTL for materialized remote config JSON.
 pub const REMOTE_CONFIG_CACHE_TTL: Duration = Duration::from_secs(30);
 
+/// Governance metadata for a runtime Remote Config feature flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureFlagMeta {
+    /// Dotted JSON path inside the remote config document.
+    pub key: &'static str,
+    /// Owning role/team accountable for this flag.
+    pub owner: &'static str,
+    /// ISO-8601 expiry or next review date (`YYYY-MM-DD`).
+    pub review_date: &'static str,
+    /// Safe baseline default state when no env/DB override is configured.
+    pub default_enabled: bool,
+    /// Concise summary of the flag's runtime behavior.
+    pub description: &'static str,
+}
+
+/// Authoritative registry of all 7 runtime Remote Config feature flags.
+pub const REMOTE_CONFIG_FLAG_REGISTRY: &[FeatureFlagMeta] = &[
+    FeatureFlagMeta {
+        key: "maintenance.enabled",
+        owner: "platform-oncall",
+        review_date: "2027-06-30",
+        default_enabled: false,
+        description: "Global kill-switch displaying scheduled maintenance banner to clients.",
+    },
+    FeatureFlagMeta {
+        key: "auth.providers.facebook.enabled",
+        owner: "auth-owner",
+        review_date: "2027-03-31",
+        default_enabled: false,
+        description: "Facebook Login toggle (kept false by default pending Meta Business Verification).",
+    },
+    FeatureFlagMeta {
+        key: "billing.promo_redemption_enabled",
+        owner: "billing-owner",
+        review_date: "2027-03-31",
+        default_enabled: false,
+        description: "Server-enforced toggle for Hosting Credits promo code redemption (iOS/Android).",
+    },
+    FeatureFlagMeta {
+        key: "quick_seat.enabled",
+        owner: "gameplay-owner",
+        review_date: "2027-06-30",
+        default_enabled: true,
+        description: "Controls availability of instant 10/20 Play Chips Quick Seat tables.",
+    },
+    FeatureFlagMeta {
+        key: "tournaments.enabled",
+        owner: "tournaments-owner",
+        review_date: "2027-03-31",
+        default_enabled: false,
+        description: "Master feature gate for Club Tournaments (multi-table MTT & SNG).",
+    },
+    FeatureFlagMeta {
+        key: "stats.enabled",
+        owner: "stats-owner",
+        review_date: "2027-03-31",
+        default_enabled: false,
+        description: "Master feature gate for Player & Opponent Stats (Virtual Chip Win Rate / BB/100).",
+    },
+    FeatureFlagMeta {
+        key: "stats.opponent_hud_enabled",
+        owner: "stats-owner",
+        review_date: "2027-03-31",
+        default_enabled: true,
+        description: "Global switch for opponent HUD & scouting (club guardrails may disable per club).",
+    },
+];
+
 /// Remote feature gate and capacity limits for Club Tournaments (Multi-Table MTT & SNG).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteTournamentsConfig {
@@ -260,6 +328,7 @@ impl RemoteConfigService {
 
         // Security invariant: never allow env/DB patches to bypass ServerConfig gates.
         enforce_security_boundaries(&mut doc, config);
+        crate::telemetry::tag_sentry_remote_config(&doc);
 
         let serialized = serde_json::to_vec(&doc).unwrap_or_else(|_| b"{}".to_vec());
         let digest = sha256(&serialized);
@@ -497,7 +566,7 @@ pub fn build_base_remote_config_json(
         "platforms": {
             "ios": {
                 "min_supported_build": 1,
-                "recommended_build": 48,
+                "recommended_build": 49,
                 "min_supported_version": "1.0",
                 "latest_version": "1.0",
                 "force_update_title": "Update Required",
@@ -507,9 +576,9 @@ pub fn build_base_remote_config_json(
             },
             "android": {
                 "min_supported_build": 1,
-                "recommended_build": 40,
+                "recommended_build": 41,
                 "min_supported_version": "1.0.37",
-                "latest_version": "1.0.39",
+                "latest_version": "1.0.40",
                 "force_update_title": "Update Required",
                 "force_update_message": "Please update Ace Kicker from Google Play to continue playing.",
                 "soft_update_message": "A newer version of Ace Kicker is available.",
@@ -643,7 +712,7 @@ pub fn build_base_remote_config_json(
 
 #[cfg(test)]
 mod tests {
-    use super::build_base_remote_config_json;
+    use super::*;
     use crate::config::ServerConfig;
 
     #[test]
@@ -655,5 +724,108 @@ mod tests {
             json["auth"]["providers"]["facebook"]["enabled"],
             serde_json::json!(false)
         );
+        assert_eq!(json["platforms"]["ios"]["recommended_build"], 49);
+        assert_eq!(json["platforms"]["ios"]["latest_version"], "1.0");
+        assert_eq!(json["platforms"]["android"]["recommended_build"], 41);
+        assert_eq!(json["platforms"]["android"]["latest_version"], "1.0.40");
+    }
+
+    #[test]
+    fn flag_registry_covers_all_seven_runtime_flags_with_metadata() {
+        assert_eq!(REMOTE_CONFIG_FLAG_REGISTRY.len(), 7);
+        let expected_keys = [
+            "maintenance.enabled",
+            "auth.providers.facebook.enabled",
+            "billing.promo_redemption_enabled",
+            "quick_seat.enabled",
+            "tournaments.enabled",
+            "stats.enabled",
+            "stats.opponent_hud_enabled",
+        ];
+        for key in expected_keys {
+            let meta = REMOTE_CONFIG_FLAG_REGISTRY
+                .iter()
+                .find(|m| m.key == key)
+                .unwrap_or_else(|| panic!("missing flag metadata for {key}"));
+            assert!(!meta.owner.is_empty());
+            assert_eq!(meta.review_date.len(), 10);
+            assert!(!meta.description.is_empty());
+        }
+        let fb = REMOTE_CONFIG_FLAG_REGISTRY
+            .iter()
+            .find(|m| m.key == "auth.providers.facebook.enabled")
+            .unwrap();
+        assert!(!fb.default_enabled);
+    }
+
+    #[tokio::test]
+    async fn dual_state_matrix_roundtrips_every_registered_flag() {
+        let cfg = ServerConfig::local_dev("127.0.0.1:0");
+        let svc = RemoteConfigService::new(None);
+
+        // Verify baseline defaults match registry.
+        let base = svc.get_cached(&cfg).await;
+        let base_doc: Value = serde_json::from_slice(&base.json_bytes).expect("valid json");
+        for meta in REMOTE_CONFIG_FLAG_REGISTRY {
+            let actual = match meta.key {
+                "billing.promo_redemption_enabled" => {
+                    base_doc["billing"]["promo_redemption_enabled"]["ios"]
+                        .as_bool()
+                        .unwrap()
+                        && base_doc["billing"]["promo_redemption_enabled"]["android"]
+                            .as_bool()
+                            .unwrap()
+                }
+                _ => {
+                    let ptr = format!("/{}", meta.key.replace('.', "/"));
+                    base_doc.pointer(&ptr).and_then(Value::as_bool).unwrap()
+                }
+            };
+            assert_eq!(
+                actual, meta.default_enabled,
+                "default mismatch for {}",
+                meta.key
+            );
+        }
+
+        // Exercise both true and false states for all 7 flags.
+        for enabled in [false, true] {
+            let patch = json!({
+                "maintenance": { "enabled": enabled },
+                "auth": { "providers": { "facebook": { "enabled": enabled } } },
+                "billing": { "promo_redemption_enabled": { "ios": enabled, "android": enabled } },
+                "quick_seat": { "enabled": enabled },
+                "tournaments": { "enabled": enabled },
+                "stats": { "enabled": enabled, "opponent_hud_enabled": enabled }
+            });
+            let updated = svc
+                .update_patch(&cfg, patch, Some("dual-state-test"))
+                .await
+                .expect("valid patch");
+            let doc: Value = serde_json::from_slice(&updated.json_bytes).expect("valid json");
+            let roundtripped: Value =
+                serde_json::from_str(&serde_json::to_string(&doc).expect("serialize"))
+                    .expect("deserialize");
+
+            assert_eq!(roundtripped["maintenance"]["enabled"], enabled);
+            assert_eq!(
+                roundtripped["auth"]["providers"]["facebook"]["enabled"],
+                enabled
+            );
+            assert_eq!(
+                svc.promo_redemption_enabled(&cfg, Some("ios")).await,
+                enabled
+            );
+            assert_eq!(
+                svc.promo_redemption_enabled(&cfg, Some("android")).await,
+                enabled
+            );
+            assert_eq!(svc.promo_redemption_enabled(&cfg, None).await, enabled);
+            assert_eq!(roundtripped["quick_seat"]["enabled"], enabled);
+            assert_eq!(svc.tournaments_config(&cfg).await.enabled, enabled);
+            let stats = svc.stats_config(&cfg).await;
+            assert_eq!(stats.enabled, enabled);
+            assert_eq!(stats.opponent_hud_enabled, enabled);
+        }
     }
 }

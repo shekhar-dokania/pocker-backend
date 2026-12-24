@@ -184,6 +184,8 @@ async fn async_main() {
         let rc = Arc::new(poker_server::remote_config::RemoteConfigService::new(
             pg_remote_config_for_restore,
         ));
+        let cached_rc = rc.get_cached(&config_for_tournaments).await;
+        poker_server::telemetry::tag_sentry_remote_config_bytes(&cached_rc.json_bytes);
         let hub = notification_hub_for_restore
             .unwrap_or_else(|| Arc::new(NotificationHub::in_memory()));
         let tm = Arc::new(poker_server::TournamentManager::new(

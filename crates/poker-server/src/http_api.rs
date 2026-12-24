@@ -1266,6 +1266,17 @@ async fn http_metrics_middleware(req: Request<Body>, next: Next) -> Response {
         .get::<axum::extract::MatchedPath>()
         .map(|m| m.as_str().to_owned())
         .unwrap_or_else(|| "unmatched".to_owned());
+    let platform = telemetry::normalize_client_platform(
+        req.headers()
+            .get("x-app-platform")
+            .or_else(|| req.headers().get("x-platform"))
+            .and_then(|v| v.to_str().ok()),
+    );
+    let app_version = telemetry::sanitize_app_version(
+        req.headers()
+            .get("x-app-version")
+            .and_then(|v| v.to_str().ok()),
+    );
     let start = Instant::now();
     let resp = next.run(req).await;
     telemetry::record_http_request(
@@ -1274,6 +1285,7 @@ async fn http_metrics_middleware(req: Request<Body>, next: Next) -> Response {
         resp.status().as_u16(),
         start.elapsed().as_secs_f64() * 1000.0,
     );
+    telemetry::record_http_client_request(platform, &app_version);
     resp
 }
 
@@ -1443,6 +1455,7 @@ async fn authenticate_bearer(
             )
         })?;
     let claims = state.handle.services().auth.verify_jwt(token).await?;
+    tracing::Span::current().record("user_id", claims.sub.0);
     Ok(claims)
 }
 
@@ -5860,8 +5873,36 @@ async fn request_id_middleware(
             let seq = REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             format!("req_{}_{}", now_ms(), seq)
         });
+    let platform = telemetry::normalize_client_platform(
+        req.headers()
+            .get("x-app-platform")
+            .or_else(|| req.headers().get("x-platform"))
+            .and_then(|v| v.to_str().ok()),
+    );
+    let app_version = telemetry::sanitize_app_version(
+        req.headers()
+            .get("x-app-version")
+            .and_then(|v| v.to_str().ok()),
+    );
+    let app_build = telemetry::sanitize_app_build(
+        req.headers()
+            .get("x-app-build")
+            .and_then(|v| v.to_str().ok()),
+    );
     use tracing::Instrument;
-    let span = tracing::info_span!("http_req", request_id = %req_id);
+    let span = tracing::info_span!(
+        "http_req",
+        request_id = %req_id,
+        platform = %platform,
+        app_version = %app_version,
+        app_build = tracing::field::Empty,
+        user_id = tracing::field::Empty,
+        table_id = tracing::field::Empty,
+        tournament_id = tracing::field::Empty,
+    );
+    if let Some(build) = app_build.as_deref() {
+        span.record("app_build", build);
+    }
     let mut resp = next.run(req).instrument(span).await;
     if let Ok(hv) = axum::http::HeaderValue::from_str(&req_id) {
         resp.headers_mut().insert("x-request-id", hv);
@@ -6136,6 +6177,7 @@ async fn ensure_table_access(
     id_or_code: &str,
     user_id: AuthUserId,
 ) -> Result<(), ApiError> {
+    tracing::Span::current().record("table_id", tid.0);
     if let Some(meta) = state.handle.table_metadata(tid) {
         if let Some(cid) = meta.club_id {
             match state
@@ -6357,6 +6399,7 @@ async fn update_table_rules_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    tracing::Span::current().record("table_id", tid.0);
     let meta = state
         .handle
         .table_metadata(tid)
@@ -6487,6 +6530,7 @@ async fn terminate_table_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    tracing::Span::current().record("table_id", tid.0);
     let meta = state
         .handle
         .table_metadata(tid)
@@ -10999,6 +11043,7 @@ async fn put_admin_remote_config_handler(
         .update_patch(&state.config, patch, updated_by.as_deref())
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_input", e))?;
+    telemetry::tag_sentry_remote_config_bytes(&updated.json_bytes);
 
     let etag_val = HeaderValue::from_str(&updated.etag)
         .unwrap_or_else(|_| HeaderValue::from_static("\"v1\""));
@@ -11103,6 +11148,7 @@ async fn ensure_tournament_access(
     user_id: AuthUserId,
     invite_code: Option<&str>,
 ) -> Result<(), ApiError> {
+    tracing::Span::current().record("tournament_id", tournament_id);
     match state
         .handle
         .services()
@@ -11857,6 +11903,7 @@ async fn director_club_tournament_handler(
     Json(body): Json<crate::tournament::DirectorActionInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
+    tracing::Span::current().record("tournament_id", tournament_id);
     if !is_club_owner_or_manager(&state, club_id, claims.sub).await {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

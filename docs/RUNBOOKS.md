@@ -165,3 +165,74 @@ Share links (`/h/{slug}`, `/t/{code}`, `/join/{code}`) use `https://acekicker.ap
 - The top-bar signal dot turns **Amber** at `120–300ms` RTT and **Red** at `> 300ms` RTT.
 - The `"Poor or Lost Connection"` banner only appears when the socket drops to `RECONNECTING` / `DISCONNECTED`.
 - Check `fly-metrics.net` (CPU/RAM/network) and Neon compute health.
+
+---
+
+## 7. SLO Targets, Burn-Rate Alerts & VM Upscale Criteria
+
+### Service-Level Objectives (SLOs) & Burn-Rate Alerts
+
+| Signal | Target | Fast-Burn Alert (Page) | Slow-Burn Alert (Ticket) | Primary Metric / Source |
+| :--- | :--- | :--- | :--- | :--- |
+| HTTP 5xx error rate | `< 0.5%` (99.5% success) | `> 2%` for `5m` (`> 14x` burn) | `> 0.5%` for `6h` | `poker_http_requests_total{status_class="5xx"}` |
+| Table action latency p99 | `< 250 ms` | `> 500 ms` for `5m` | `> 250 ms` for `1h` | `poker_action_latency_ms` |
+| WebSocket drop rate | `< 1%` unexpected drops | `> 5%` for `5m` | `> 1%` for `1h` | `poker_ws_drops_total` / `poker_ws_connections` |
+| Fly VM RAM utilization | `< 80%` steady-state | `> 85%` for `5m` | `> 80%` for `30m` | `fly-metrics.net` (memory) |
+| Client crash-free sessions | `>= 99.5%` | `< 99.0%` over `1h` | `< 99.5%` over `24h` | Sentry Releases (tagged with `rc_*` flags) |
+
+Observability notes:
+- Backend `http_req` tracing spans emit `request_id`, `platform`, `app_version`, `app_build` (when valid digits), `user_id`, `table_id`, and `tournament_id` (never JWTs, query strings, raw seeds, hole cards, or secrets).
+- `GET /metrics` exports bounded client distribution counter `poker_http_client_requests_total{platform,app_version}` and LLM FinOps guard counter `poker_llm_budget_rejected_total{window}`.
+- Backend Sentry scope tags active Remote Config state via `rc_tournaments`, `rc_stats`, `rc_opponent_hud`, `rc_quick_seat`, and `rc_maintenance` (`"true"` / `"false"`).
+
+### Fly VM RAM/CPU Upscale Criteria
+
+Current baseline in `fly.toml`: **`256 MB` RAM / `1 vCPU` (`shared-cpu-1x`)**, `min_machines_running = 0` (`auto_stop_machines = "suspend"`).
+
+Scale up (first `min_machines_running = 1` before public launch, then `512 MB` / `1024 MB` or additional vCPU) when any of the following persist:
+- Steady-state memory exceeds `80%` (`~205 MB` on a `256 MB` VM) or swap thrashing / OOM restarts occur.
+- `poker_ws_connections` approaches `>= 500` concurrent sockets on a single machine.
+- `poker_action_latency_ms` p99 exceeds `250 ms` or tournament tick lag rises during peak tables.
+- Cold-start suspension (`min_machines_running = 0`) disrupts active WebSockets or tournament clocks.
+
+---
+
+## 8. FinOps Unit-Cost Tracking
+
+Track monthly and per-DAU / per-table-hour spend across the 4 primary cost centers:
+
+| Cost Center | Primary Driver | Controls / Env Vars |
+| :--- | :--- | :--- |
+| **Fly.io** | Machine RAM/vCPU hours, egress bandwidth | Baseline `256 MB` / `1 vCPU`, `min_machines_running = 0` in testing, HTTP compression, bounded WS concurrency |
+| **Neon Postgres** | Compute hours, storage, PITR retention | Keep Grafana auto-refresh `Off`, batched writes, lean pool sizing |
+| **Sentry** | Event volume, attachments | `traces_sample_rate = 0.0`, `send_default_pii = false`, `ERROR`-only tracing forwarder (`WARN` as breadcrumbs) |
+| **Gemini LLM (Quick Seat)** | Outbound `generateContent` call count | `POKER_LLM_DAILY_CALL_CAP` (default `2000`), `POKER_LLM_MONTHLY_CALL_CAP` (default `30000`), value `0` = kill-switch; `3s` connect timeout; monitor `poker_llm_budget_rejected_total{window}` |
+
+---
+
+## 9. Blameless Postmortem Template
+
+Copy into an internal incident doc within 48 hours of any SEV-1 / SEV-2 event:
+
+```markdown
+# Incident Postmortem: <Short Title>
+
+- **Date / Duration (UTC):** YYYY-MM-DD HH:MM–HH:MM
+- **Severity:** SEV-1 / SEV-2
+- **Impact:** Affected users, tables/tournaments, SLOs breached (5xx / p99 / WS / crash-free)
+- **Active Flags / Release:** App version/build, Fly release, `rc_*` Sentry tags
+
+## Timeline (UTC)
+- HH:MM — Signal detected (alert / Sentry / probe / user report)
+- HH:MM — Mitigation applied (rollback / RC flag flip / `POKER_LLM_*_CALL_CAP=0`)
+- HH:MM — Recovery verified (`synthetic_probe.py --env prod --readonly`, metrics normalized)
+
+## Root Cause & Contributing Factors
+- Technical root cause (focus on systems, not individuals)
+- Gaps in tests, alerts, or guardrails that allowed it to reach prod
+
+## Action Items
+| Owner | Action | Type (Prevent / Detect / Mitigate) | Due Date |
+| :--- | :--- | :--- | :--- |
+| @owner | Add regression test / update `AGENTS.md` rule / tune alert | Prevent | YYYY-MM-DD |
+```
