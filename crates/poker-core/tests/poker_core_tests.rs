@@ -1461,10 +1461,16 @@ fn pick_random_legal_action(
     let current_bet = hand.current_bet;
     let to_call = current_bet.saturating_sub(seat.street_bet);
     let max_stack_target = seat.street_bet + seat.stack;
+    let has_opponent_with_chips = state.seats.iter().enumerate().any(|(idx, slot)| {
+        idx != seat_idx as usize
+            && slot
+                .as_ref()
+                .is_some_and(|s| s.in_hand && !s.folded && !s.all_in && s.stack > 0)
+    });
 
     if current_bet == 0 {
         let roll = rng.next_u32() % 10;
-        if roll < 5 || seat.stack == 0 {
+        if roll < 5 || seat.stack == 0 || !has_opponent_with_chips {
             return BetAction::Check;
         }
         let max_allowed = match state.active_variant() {
@@ -1489,10 +1495,14 @@ fn pick_random_legal_action(
         }
         if to_call == 0 {
             // BB/straddler option
-            if roll < 8 || seat.acted_on_full_raise || seat.stack == 0 {
+            if roll < 8 || seat.acted_on_full_raise || seat.stack == 0 || !has_opponent_with_chips {
                 return BetAction::Check;
             }
-        } else if roll < 9 || seat.acted_on_full_raise || max_stack_target <= current_bet {
+        } else if roll < 9
+            || seat.acted_on_full_raise
+            || max_stack_target <= current_bet
+            || !has_opponent_with_chips
+        {
             return BetAction::Call;
         }
 
@@ -4275,4 +4285,377 @@ fn next_tick_deadline_tracks_earliest_armed_timer_and_pause_state() {
     assert_eq!(state.next_tick_deadline_ms(), Some(30_950));
     state.waitlist.clear();
     assert_eq!(state.next_tick_deadline_ms(), None);
+}
+
+#[test]
+fn heads_up_sb_all_in_blind_runs_out_immediately_without_prompting_bb() {
+    // Case A: SB stack <= SB (5, 10) -> SB is already all-in on posting the blind, so BB is never
+    // prompted and the hand deals out immediately to showdown.
+    for sb_stack in [5u64, 10u64] {
+        let mut cfg = base_config(Variant::Nlh);
+        cfg.max_seats = 2;
+        cfg.small_blind = 10;
+        cfg.big_blind = 20;
+        let mut state = TableState::new(TableId(1), None, cfg).unwrap();
+        seat_players(&mut state, 2, 1_000);
+        // On hand 1 of a 2-seat table, seat 0 is dealer/SB and seat 1 is BB.
+        state.seats[0].as_mut().unwrap().stack = sb_stack;
+        state.seats[0].as_mut().unwrap().session_chips_in = sb_stack;
+        state.total_in = sb_stack + 1_000;
+
+        let events = apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: seed(100 + sb_stack),
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::TurnStarted { .. })),
+            "sb_stack={sb_stack}: BB must not be prompted when SB is all-in <= BB"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::HandCompleted(_))),
+            "sb_stack={sb_stack}: hand must complete directly to showdown"
+        );
+        assert_eq!(state.phase, TablePhase::BetweenHands);
+        assert!(state.hand.is_none());
+        let completed = events
+            .iter()
+            .find_map(|e| match e {
+                EngineEvent::HandCompleted(rec) => Some(rec),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(completed.board_a.len(), 5);
+        assert!(state.is_chip_conserved());
+    }
+
+    // Case B: SB stack in (SB, BB] (15, 20) -> SB still acts to call all-in; once SB calls all-in,
+    // BB must NOT be prompted for a dead option and the hand runs straight to showdown.
+    for sb_stack in [15u64, 20u64] {
+        let mut cfg = base_config(Variant::Nlh);
+        cfg.max_seats = 2;
+        cfg.small_blind = 10;
+        cfg.big_blind = 20;
+        let mut state = TableState::new(TableId(10 + sb_stack), None, cfg).unwrap();
+        seat_players(&mut state, 2, 1_000);
+        state.seats[0].as_mut().unwrap().stack = sb_stack;
+        state.seats[0].as_mut().unwrap().session_chips_in = sb_stack;
+        state.total_in = sb_stack + 1_000;
+
+        apply(
+            &mut state,
+            EngineCommand::StartHand {
+                rng_seed: seed(150 + sb_stack),
+                force_bomb_pot: false,
+                now_ms: 2_000,
+            },
+        )
+        .unwrap();
+        let (sb_pid, sb_tok, sb_seat) = acting_info(&state);
+        assert_eq!(sb_seat, 0);
+        let events = apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: sb_pid,
+                turn_token: sb_tok,
+                action: BetAction::Call,
+                now_ms: 2_100,
+            },
+        )
+        .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::TurnStarted { .. })),
+            "sb_stack={sb_stack}: BB must not be prompted after SB calls all-in <= BB"
+        );
+        assert_eq!(state.phase, TablePhase::BetweenHands);
+        let completed = events
+            .iter()
+            .find_map(|e| match e {
+                EngineEvent::HandCompleted(rec) => Some(rec),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(completed.board_a.len(), 5);
+        assert!(state.is_chip_conserved());
+    }
+}
+
+#[test]
+fn heads_up_sb_shove_rejects_bb_raise_and_completes_on_call() {
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.max_seats = 2;
+    cfg.small_blind = 10;
+    cfg.big_blind = 20;
+    let mut state = TableState::new(TableId(2), None, cfg).unwrap();
+    seat_players(&mut state, 2, 500);
+    state.seats[0].as_mut().unwrap().stack = 200;
+    state.seats[0].as_mut().unwrap().session_chips_in = 200;
+    state.total_in = 700;
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(202),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    // SB (seat 0) shoves all-in for 200 (> BB 20).
+    let (sb_pid, sb_tok, sb_seat) = acting_info(&state);
+    assert_eq!(sb_seat, 0);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: sb_pid,
+            turn_token: sb_tok,
+            action: BetAction::RaiseTo(200),
+            now_ms: 2_100,
+        },
+    )
+    .unwrap();
+
+    // BB (seat 1) is prompted to face the all-in bet.
+    let (bb_pid, bb_tok, bb_seat) = acting_info(&state);
+    assert_eq!(bb_seat, 1);
+
+    // BB raising against an all-in opponent must be rejected.
+    let err = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: bb_pid,
+            turn_token: bb_tok,
+            action: BetAction::RaiseTo(300),
+            now_ms: 2_200,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, EngineError::InvalidAction(msg) if msg.contains("all-in")),
+        "expected InvalidAction for raising against all-in opponent, got {err:?}"
+    );
+
+    // Calling completes the betting round and deals out straight to showdown.
+    let events = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: bb_pid,
+            turn_token: bb_tok,
+            action: BetAction::Call,
+            now_ms: 2_300,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    let completed = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::HandCompleted(rec) => Some(rec),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(completed.board_a.len(), 5);
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn three_way_all_in_finishes_when_covered_and_allows_raise_with_two_active_stacks() {
+    // Part A: 2 opponents all-in, 3rd player already covers -> finishes immediately to showdown.
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.max_seats = 3;
+    cfg.small_blind = 10;
+    cfg.big_blind = 20;
+    let mut state_a = TableState::new(TableId(3), None, cfg.clone()).unwrap();
+    seat_players(&mut state_a, 3, 500);
+    // Hand 1 on 3-seat table: BTN=0, SB=1, BB=2. BTN acts first preflop.
+    state_a.seats[1].as_mut().unwrap().stack = 100;
+    state_a.seats[1].as_mut().unwrap().session_chips_in = 100;
+    state_a.seats[2].as_mut().unwrap().stack = 150;
+    state_a.seats[2].as_mut().unwrap().session_chips_in = 150;
+    state_a.total_in = 750;
+
+    apply(
+        &mut state_a,
+        EngineCommand::StartHand {
+            rng_seed: seed(303),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    // Seat 0 (BTN, stack 500) raises to 200.
+    let (p0, t0, s0) = acting_info(&state_a);
+    assert_eq!(s0, 0);
+    apply(
+        &mut state_a,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::RaiseTo(200),
+            now_ms: 2_100,
+        },
+    )
+    .unwrap();
+
+    // Seat 1 (SB, stack 100) calls all-in.
+    let (p1, t1, s1) = acting_info(&state_a);
+    assert_eq!(s1, 1);
+    apply(
+        &mut state_a,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Call,
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+
+    // Seat 2 (BB, stack 150) calls all-in -> Seat 0 covers both & faces no bet -> showdown immediately!
+    let (p2, t2, s2) = acting_info(&state_a);
+    assert_eq!(s2, 2);
+    let events = apply(
+        &mut state_a,
+        EngineCommand::PlayerAction {
+            player_id: p2,
+            turn_token: t2,
+            action: BetAction::Call,
+            now_ms: 2_300,
+        },
+    )
+    .unwrap();
+    assert_eq!(state_a.phase, TablePhase::BetweenHands);
+    let completed = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::HandCompleted(rec) => Some(rec),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(completed.board_a.len(), 5);
+    assert!(state_a.is_chip_conserved());
+
+    // Part B: 1 opponent all-in, 2 players still have chips -> RaiseTo IS still legal.
+    let mut state_b = TableState::new(TableId(4), None, cfg).unwrap();
+    seat_players(&mut state_b, 3, 500);
+    state_b.seats[0].as_mut().unwrap().stack = 100;
+    state_b.seats[0].as_mut().unwrap().session_chips_in = 100;
+    state_b.total_in = 1_100;
+
+    apply(
+        &mut state_b,
+        EngineCommand::StartHand {
+            rng_seed: seed(304),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    // Seat 0 shoves all-in for 100.
+    let (p0, t0, s0) = acting_info(&state_b);
+    assert_eq!(s0, 0);
+    apply(
+        &mut state_b,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::RaiseTo(100),
+            now_ms: 2_100,
+        },
+    )
+    .unwrap();
+
+    // Seat 1 can raise because seat 2 still has chips.
+    let (p1, t1, s1) = acting_info(&state_b);
+    assert_eq!(s1, 1);
+    apply(
+        &mut state_b,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::RaiseTo(250),
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(acting_info(&state_b).2, 2);
+    assert!(state_b.is_chip_conserved());
+}
+
+#[test]
+fn postflop_bet_rejected_when_all_opponents_are_all_in() {
+    // Also exercise BetAction::Bet guard directly when state somehow reaches an actor with zero
+    // opponents holding chips (defense-in-depth alongside betting_round_done).
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.max_seats = 2;
+    cfg.small_blind = 10;
+    cfg.big_blind = 20;
+    let mut state = TableState::new(TableId(5), None, cfg).unwrap();
+    seat_players(&mut state, 2, 500);
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(305),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    // Move to flop with both players having chips.
+    let (p0, t0, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p0,
+            turn_token: t0,
+            action: BetAction::Call,
+            now_ms: 2_100,
+        },
+    )
+    .unwrap();
+    let (p1, t1, _) = acting_info(&state);
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: p1,
+            turn_token: t1,
+            action: BetAction::Check,
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().street, Street::Flop);
+    let (actor_pid, actor_tok, actor_seat) = acting_info(&state);
+    let opp_seat = 1 - actor_seat;
+    state.seats[opp_seat as usize].as_mut().unwrap().stack = 0;
+    state.seats[opp_seat as usize].as_mut().unwrap().all_in = true;
+
+    let err = apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: actor_pid,
+            turn_token: actor_tok,
+            action: BetAction::Bet(20),
+            now_ms: 2_300,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, EngineError::InvalidAction(msg) if msg.contains("all-in")),
+        "expected InvalidAction for betting when opponent is all-in, got {err:?}"
+    );
 }

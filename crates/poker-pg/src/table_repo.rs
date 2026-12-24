@@ -1,5 +1,7 @@
 //! PostgreSQL persistence for active hosted tables so tables survive server restarts.
 
+use std::collections::HashMap;
+
 use poker_billing::TableTier;
 use poker_core::{ClubId, TableConfig, TableId, UserId, Variant};
 use serde::{Deserialize, Serialize};
@@ -313,6 +315,38 @@ impl PgTableRepo {
             Some(r) => Ok(Self::decode_table_rows(vec![r])?.into_iter().next()),
             None => Ok(None),
         }
+    }
+
+    /// Batch-fetch table display names for `table_ids` (active or terminated).
+    pub async fn get_table_names_by_ids(
+        &self,
+        table_ids: &[TableId],
+    ) -> Result<HashMap<TableId, String>, String> {
+        if table_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<i64> = table_ids.iter().map(|t| t.0 as i64).collect();
+        let rows = sqlx::query(
+            "SELECT table_id, table_name FROM active_tables WHERE table_id = ANY($1::BIGINT[])",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg get_table_names_by_ids: {e}"))?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let tid = row
+                .try_get::<i64, _>("table_id")
+                .map_err(|e| format!("pg get_table_names_by_ids table_id: {e}"))?;
+            let name = row
+                .try_get::<String, _>("table_name")
+                .map_err(|e| format!("pg get_table_names_by_ids table_name: {e}"))?;
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                out.insert(TableId(tid as u64), trimmed.to_owned());
+            }
+        }
+        Ok(out)
     }
 
     /// List non-quick-seat tables belonging to `club_id` with aggregated session stats,

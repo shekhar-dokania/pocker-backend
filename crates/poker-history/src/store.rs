@@ -48,6 +48,34 @@ pub trait HistoryQueryPort: Send + Sync {
         slug: &str,
     ) -> BoxFuture<'_, Result<RedactedHandReplay, HistoryError>>;
 
+    /// Bookmarks `hand_id` for `user_id` (enforcing [`MAX_BOOKMARKS_PER_USER`] = 50).
+    /// Callers must enforce viewer authorization before calling.
+    fn bookmark_hand(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<(), HistoryError>>;
+
+    /// Removes a bookmark for `user_id` on `hand_id` (idempotent).
+    fn unbookmark_hand(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<(), HistoryError>>;
+
+    /// Lists up to [`MAX_BOOKMARKS_PER_USER`] hands bookmarked by `viewer`, newest bookmark first.
+    fn list_bookmarked_hands(
+        &self,
+        viewer: UserId,
+    ) -> BoxFuture<'_, Result<Vec<HandSummary>, HistoryError>>;
+
+    /// Returns whether `user_id` has bookmarked `hand_id`.
+    fn is_hand_bookmarked(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<bool, HistoryError>>;
+
     /// Flushes any buffered async ingestion queue before reading (no-op for synchronous/DB stores).
     fn flush_pending(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -58,6 +86,8 @@ pub trait HistoryQueryPort: Send + Sync {
 struct StoreInner {
     hands: HashMap<HandId, CompletedHandRecord>,
     bookmarks_by_user: HashMap<UserId, BTreeSet<HandId>>,
+    bookmark_order: HashMap<(UserId, HandId), u64>,
+    next_bookmark_seq: u64,
     bookmark_counts: HashMap<HandId, usize>,
     share_links: HashMap<String, RedactedHandReplay>,
     next_share_seq: u64,
@@ -210,10 +240,19 @@ impl InMemoryHistoryStore {
     /// Pins/bookmarks `hand_id` for `user_id` (up to [`MAX_BOOKMARKS_PER_USER`] = 50),
     /// protecting it from rolling eviction.
     pub fn bookmark_hand(&self, user_id: UserId, hand_id: HandId) -> Result<(), HistoryError> {
+        self.bookmark_hand_inner(user_id, hand_id, true)
+    }
+
+    fn bookmark_hand_inner(
+        &self,
+        user_id: UserId,
+        hand_id: HandId,
+        require_participant: bool,
+    ) -> Result<(), HistoryError> {
         self.flush();
         let mut inner = self.inner.write().expect("history rwlock poisoned");
         let record = inner.hands.get(&hand_id).ok_or(HistoryError::NotFound)?;
-        if !record.participants.iter().any(|p| p.player_id == user_id) {
+        if require_participant && !record.participants.iter().any(|p| p.player_id == user_id) {
             return Err(HistoryError::NotParticipant);
         }
 
@@ -235,11 +274,14 @@ impl InMemoryHistoryStore {
             });
         }
 
+        inner.next_bookmark_seq += 1;
+        let seq = inner.next_bookmark_seq;
         inner
             .bookmarks_by_user
             .entry(user_id)
             .or_default()
             .insert(hand_id);
+        inner.bookmark_order.insert((user_id, hand_id), seq);
         *inner.bookmark_counts.entry(hand_id).or_insert(0) += 1;
         Ok(())
     }
@@ -253,6 +295,7 @@ impl InMemoryHistoryStore {
             .get_mut(&user_id)
             .is_some_and(|set| set.remove(&hand_id));
         if removed {
+            inner.bookmark_order.remove(&(user_id, hand_id));
             if let Some(count) = inner.bookmark_counts.get_mut(&hand_id) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -476,6 +519,65 @@ impl HistoryQueryPort for InMemoryHistoryStore {
                 .get(code)
                 .cloned()
                 .ok_or(HistoryError::NotFound)
+        })
+    }
+
+    fn bookmark_hand(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<(), HistoryError>> {
+        Box::pin(async move { self.bookmark_hand_inner(user_id, hand_id, false) })
+    }
+
+    fn unbookmark_hand(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<(), HistoryError>> {
+        Box::pin(async move { self.unbookmark_hand(user_id, hand_id) })
+    }
+
+    fn list_bookmarked_hands(
+        &self,
+        viewer: UserId,
+    ) -> BoxFuture<'_, Result<Vec<HandSummary>, HistoryError>> {
+        Box::pin(async move {
+            self.flush();
+            let inner = self.inner.read().expect("history rwlock poisoned");
+            let Some(bookmarked_ids) = inner.bookmarks_by_user.get(&viewer) else {
+                return Ok(Vec::new());
+            };
+            let mut items: Vec<(u64, u64, HandSummary)> = bookmarked_ids
+                .iter()
+                .filter_map(|hand_id| {
+                    let record = inner.hands.get(hand_id)?;
+                    let order = inner
+                        .bookmark_order
+                        .get(&(viewer, *hand_id))
+                        .copied()
+                        .unwrap_or(0);
+                    Some((order, hand_id.0, build_summary(record, viewer, true)))
+                })
+                .collect();
+            items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            items.truncate(MAX_BOOKMARKS_PER_USER);
+            Ok(items.into_iter().map(|(_, _, s)| s).collect())
+        })
+    }
+
+    fn is_hand_bookmarked(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<bool, HistoryError>> {
+        Box::pin(async move {
+            self.flush();
+            let inner = self.inner.read().expect("history rwlock poisoned");
+            Ok(inner
+                .bookmarks_by_user
+                .get(&user_id)
+                .is_some_and(|set| set.contains(&hand_id)))
         })
     }
 

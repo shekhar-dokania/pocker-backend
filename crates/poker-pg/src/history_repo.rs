@@ -7,6 +7,7 @@ use poker_core::{CompletedHandRecord, HandId, TableId, TimelineEventKind, UserId
 use poker_history::{
     anonymize_replay, project_hand, BoxFuture, HandSummary, HistoryError, HistoryQueryPort,
     HistorySink, RedactedHandReplay, RetentionPolicy, ShareOptions, ShareSlug,
+    MAX_BOOKMARKS_PER_USER,
 };
 use sqlx::{PgPool, Row};
 use tokio::sync::{mpsc, Notify};
@@ -253,6 +254,60 @@ impl HistorySink for PgHistoryRepo {
     }
 }
 
+fn decode_hand_summary_row(
+    row: &sqlx::postgres::PgRow,
+    viewer: UserId,
+    forced_bookmarked: Option<bool>,
+    ctx: &str,
+) -> Result<HandSummary, HistoryError> {
+    let row_hand_id = row
+        .try_get::<i64, _>("hand_id")
+        .map_err(|e| map_history_db_err(&format!("{ctx} hand_id"), e))? as u64;
+    let val: serde_json::Value = row
+        .try_get("record_json")
+        .map_err(|e| map_history_db_err(&format!("{ctx} record_json"), e))?;
+    let dto: CompletedHandDto = serde_json::from_value(val)
+        .map_err(|e| map_history_storage_err(&format!("{ctx} decode dto"), e))?;
+    let record = dto.into_record();
+    let projected = project_hand(&record, Some(viewer));
+    let participant = projected
+        .participants
+        .iter()
+        .find(|p| p.user_id == Some(viewer));
+    let (winner_names, winning_hand) = poker_history::summarize_hand_outcome(&projected);
+    let total_pot = row.try_get::<i64, _>("total_pot").unwrap_or(0) as u64;
+    let went_to_showdown = row.try_get::<bool, _>("went_to_showdown").unwrap_or(false);
+    let has_rabbit_hunt = row.try_get::<bool, _>("has_rabbit_hunt").unwrap_or(false);
+    let bookmarked = match forced_bookmarked {
+        Some(v) => v,
+        None => row.try_get::<bool, _>("bookmarked").unwrap_or(false),
+    };
+
+    Ok(HandSummary {
+        hand_id: HandId(row_hand_id),
+        hand_number: record.hand_id.0,
+        timestamp_ms: record.timestamp_ms,
+        table_id: record.table_id,
+        club_id: record.club_id,
+        variant: record.variant,
+        small_blind: record.small_blind,
+        big_blind: record.big_blind,
+        total_pot,
+        is_double_board: record.is_double_board,
+        is_run_it_twice: record.is_run_it_twice,
+        went_to_showdown,
+        has_rabbit_hunt,
+        viewer_net_delta: participant.map(|p| p.net_delta),
+        viewer_hole_cards: participant
+            .map(|p| p.hole_cards.clone())
+            .unwrap_or_default(),
+        winner_names,
+        winning_hand,
+        board_a: projected.board_a.clone(),
+        bookmarked,
+    })
+}
+
 impl HistoryQueryPort for PgHistoryRepo {
     fn list_session_hands(
         &self,
@@ -278,52 +333,13 @@ impl HistoryQueryPort for PgHistoryRepo {
             .map_err(|e| map_history_db_err("list_session_hands", e))?;
 
             let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let row_hand_id = row
-                    .try_get::<i64, _>("hand_id")
-                    .map_err(|e| map_history_db_err("list_session_hands hand_id", e))?
-                    as u64;
-                let val: serde_json::Value = row
-                    .try_get("record_json")
-                    .map_err(|e| map_history_db_err("list_session_hands record_json", e))?;
-                let dto: CompletedHandDto = serde_json::from_value(val)
-                    .map_err(|e| map_history_storage_err("list_session_hands decode dto", e))?;
-                let record = dto.into_record();
-                let projected = project_hand(&record, Some(viewer));
-                let participant = projected
-                    .participants
-                    .iter()
-                    .find(|p| p.user_id == Some(viewer));
-                let (winner_names, winning_hand) =
-                    poker_history::summarize_hand_outcome(&projected);
-                let total_pot = row.try_get::<i64, _>("total_pot").unwrap_or(0) as u64;
-                let went_to_showdown = row.try_get::<bool, _>("went_to_showdown").unwrap_or(false);
-                let has_rabbit_hunt = row.try_get::<bool, _>("has_rabbit_hunt").unwrap_or(false);
-                let bookmarked = row.try_get::<bool, _>("bookmarked").unwrap_or(false);
-
-                out.push(HandSummary {
-                    hand_id: HandId(row_hand_id),
-                    hand_number: record.hand_id.0,
-                    timestamp_ms: record.timestamp_ms,
-                    table_id: record.table_id,
-                    club_id: record.club_id,
-                    variant: record.variant,
-                    small_blind: record.small_blind,
-                    big_blind: record.big_blind,
-                    total_pot,
-                    is_double_board: record.is_double_board,
-                    is_run_it_twice: record.is_run_it_twice,
-                    went_to_showdown,
-                    has_rabbit_hunt,
-                    viewer_net_delta: participant.map(|p| p.net_delta),
-                    viewer_hole_cards: participant
-                        .map(|p| p.hole_cards.clone())
-                        .unwrap_or_default(),
-                    winner_names,
-                    winning_hand,
-                    board_a: projected.board_a.clone(),
-                    bookmarked,
-                });
+            for row in &rows {
+                out.push(decode_hand_summary_row(
+                    row,
+                    viewer,
+                    None,
+                    "list_session_hands",
+                )?);
             }
             Ok(out)
         })
@@ -486,6 +502,151 @@ impl HistoryQueryPort for PgHistoryRepo {
                 }
             }
             Ok(replay)
+        })
+    }
+
+    fn bookmark_hand(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<(), HistoryError>> {
+        Box::pin(async move {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| map_history_db_err("bookmark_hand begin", e))?;
+            // Per-user transaction advisory lock prevents concurrent requests bypassing the 50-bookmark cap.
+            let lock_key = (user_id.0 & 0x7FFF_FFFF) as i32;
+            sqlx::query("SELECT pg_advisory_xact_lock(1112231243, $1)")
+                .bind(lock_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_history_db_err("bookmark_hand advisory lock", e))?;
+
+            let hand_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hand_records WHERE hand_id = $1)")
+                    .bind(hand_id.0 as i64)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_history_db_err("bookmark_hand hand exists", e))?;
+            if !hand_exists {
+                return Err(HistoryError::NotFound);
+            }
+
+            let already_bookmarked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM hand_bookmarks WHERE user_id = $1 AND hand_id = $2)",
+            )
+            .bind(user_id.0 as i64)
+            .bind(hand_id.0 as i64)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_history_db_err("bookmark_hand already exists", e))?;
+            if already_bookmarked {
+                tx.commit()
+                    .await
+                    .map_err(|e| map_history_db_err("bookmark_hand commit noop", e))?;
+                return Ok(());
+            }
+
+            let current_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT FROM hand_bookmarks WHERE user_id = $1",
+            )
+            .bind(user_id.0 as i64)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_history_db_err("bookmark_hand count", e))?;
+            if current_count >= MAX_BOOKMARKS_PER_USER as i64 {
+                return Err(HistoryError::BookmarkLimitReached {
+                    limit: MAX_BOOKMARKS_PER_USER,
+                });
+            }
+
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            sqlx::query(
+                "INSERT INTO hand_bookmarks (user_id, hand_id, created_at_ms)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (user_id, hand_id) DO NOTHING",
+            )
+            .bind(user_id.0 as i64)
+            .bind(hand_id.0 as i64)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_history_db_err("bookmark_hand insert", e))?;
+
+            tx.commit()
+                .await
+                .map_err(|e| map_history_db_err("bookmark_hand commit", e))?;
+            Ok(())
+        })
+    }
+
+    fn unbookmark_hand(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<(), HistoryError>> {
+        Box::pin(async move {
+            sqlx::query("DELETE FROM hand_bookmarks WHERE user_id = $1 AND hand_id = $2")
+                .bind(user_id.0 as i64)
+                .bind(hand_id.0 as i64)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| map_history_db_err("unbookmark_hand", e))?;
+            Ok(())
+        })
+    }
+
+    fn list_bookmarked_hands(
+        &self,
+        viewer: UserId,
+    ) -> BoxFuture<'_, Result<Vec<HandSummary>, HistoryError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT h.hand_id, h.record_json, h.total_pot, h.went_to_showdown, h.has_rabbit_hunt
+                 FROM hand_bookmarks b
+                 JOIN hand_records h ON h.hand_id = b.hand_id
+                 WHERE b.user_id = $1
+                 ORDER BY b.created_at_ms DESC, b.hand_id DESC
+                 LIMIT 50",
+            )
+            .bind(viewer.0 as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_history_db_err("list_bookmarked_hands", e))?;
+
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.push(decode_hand_summary_row(
+                    row,
+                    viewer,
+                    Some(true),
+                    "list_bookmarked_hands",
+                )?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn is_hand_bookmarked(
+        &self,
+        hand_id: HandId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<bool, HistoryError>> {
+        Box::pin(async move {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM hand_bookmarks WHERE user_id = $1 AND hand_id = $2)",
+            )
+            .bind(user_id.0 as i64)
+            .bind(hand_id.0 as i64)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_history_db_err("is_hand_bookmarked", e))?;
+            Ok(exists)
         })
     }
 

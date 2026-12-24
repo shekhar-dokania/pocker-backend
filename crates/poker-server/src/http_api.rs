@@ -1212,9 +1212,14 @@ pub fn build_router(
             "/v1/tables/{id_or_code}/hands",
             get(list_table_hands_handler),
         )
+        .route("/v1/hands/bookmarks", get(list_bookmarked_hands_handler))
         .route(
             "/v1/hands/shared/{slug}/replay",
             get(get_shared_hand_replay_handler),
+        )
+        .route(
+            "/v1/hands/{hand_id}/bookmark",
+            post(bookmark_hand_handler).delete(unbookmark_hand_handler),
         )
         .route("/v1/hands/{hand_id}/replay", get(get_hand_replay_handler))
         .route("/v1/hands/{hand_id}/share", post(create_share_link_handler))
@@ -9171,6 +9176,56 @@ struct HandsQuery {
     cursor: Option<u64>,
 }
 
+fn hand_summary_to_json(h: &poker_history::HandSummary) -> serde_json::Value {
+    serde_json::json!({
+        "hand_id": h.hand_id.0,
+        "hand_number": h.hand_number,
+        "timestamp_ms": h.timestamp_ms,
+        "variant": format_variant_wire(h.variant),
+        "small_blind": h.small_blind,
+        "big_blind": h.big_blind,
+        "total_pot": h.total_pot,
+        "viewer_net_delta": h.viewer_net_delta,
+        "viewer_hole_cards": h.viewer_hole_cards.iter().map(|c| c.map(|x| x.0)).collect::<Vec<Option<u8>>>(),
+        "winner_names": h.winner_names.iter().map(|n| format_display_name_for_read(n)).collect::<Vec<String>>(),
+        "winning_hand": h.winning_hand,
+        "board_a": h.board_a.iter().map(|c| c.0).collect::<Vec<u8>>(),
+        "went_to_showdown": h.went_to_showdown,
+        "has_rabbit_hunt": h.has_rabbit_hunt,
+        "bookmarked": h.bookmarked,
+    })
+}
+
+async fn authorize_hand_replay_viewer(
+    state: &ApiState,
+    replay: &RedactedHandReplay,
+    auth_user_id: AuthUserId,
+    viewer: UserId,
+) -> Result<(), ApiError> {
+    // Hand ids are global and sequential, so authorize per hand: only participants of the hand
+    // or members of the club that hosted it may view or bookmark it. Everyone else gets a plain
+    // 404 so the endpoints cannot be used to probe which hand ids exist.
+    let is_participant = replay
+        .participants
+        .iter()
+        .any(|p| p.user_id == Some(viewer));
+    if !is_participant {
+        let services = state.handle.services();
+        let is_club_member = match replay.club_id {
+            Some(cid) => services
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid.0), auth_user_id)
+                .await
+                .is_ok(),
+            None => false,
+        };
+        if !is_club_member {
+            return Err(HistoryError::NotFound.into());
+        }
+    }
+    Ok(())
+}
+
 async fn list_table_hands_handler(
     headers: HeaderMap,
     Path(id_or_code): Path<String>,
@@ -9202,28 +9257,7 @@ async fn list_table_hands_handler(
         .history_query
         .list_session_hands(tid, UserId(claims.sub.0), q.cursor)
         .await?;
-    let json_list: Vec<_> = list
-        .into_iter()
-        .map(|h| {
-            serde_json::json!({
-                "hand_id": h.hand_id.0,
-                "hand_number": h.hand_number,
-                "timestamp_ms": h.timestamp_ms,
-                "variant": format_variant_wire(h.variant),
-                "small_blind": h.small_blind,
-                "big_blind": h.big_blind,
-                "total_pot": h.total_pot,
-                "viewer_net_delta": h.viewer_net_delta,
-                "viewer_hole_cards": h.viewer_hole_cards.iter().map(|c| c.map(|x| x.0)).collect::<Vec<Option<u8>>>(),
-                "winner_names": h.winner_names.iter().map(|n| format_display_name_for_read(n)).collect::<Vec<String>>(),
-                "winning_hand": h.winning_hand,
-                "board_a": h.board_a.iter().map(|c| c.0).collect::<Vec<u8>>(),
-                "went_to_showdown": h.went_to_showdown,
-                "has_rabbit_hunt": h.has_rabbit_hunt,
-                "bookmarked": h.bookmarked,
-            })
-        })
-        .collect();
+    let json_list: Vec<_> = list.iter().map(hand_summary_to_json).collect();
     let (table_created_at_ms, table_terminated_at_ms) =
         if let Some(meta) = state.handle.table_metadata(tid) {
             (Some(meta.created_at_ms), None)
@@ -9246,6 +9280,135 @@ async fn list_table_hands_handler(
     .into_response())
 }
 
+async fn list_bookmarked_hands_handler(
+    headers: HeaderMap,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let services = state.handle.services();
+    let viewer = UserId(claims.sub.0);
+    services.history_query.flush_pending().await;
+    let list = services.history_query.list_bookmarked_hands(viewer).await?;
+
+    let mut table_names: HashMap<poker_core::TableId, String> = HashMap::new();
+    let mut missing_table_ids: Vec<poker_core::TableId> = Vec::new();
+    let mut seen_tables: std::collections::HashSet<poker_core::TableId> =
+        std::collections::HashSet::new();
+    let mut club_ids: Vec<AuthClubId> = Vec::new();
+    let mut seen_clubs: std::collections::HashSet<AuthClubId> = std::collections::HashSet::new();
+
+    for h in &list {
+        if seen_tables.insert(h.table_id) {
+            if let Some(meta) = state.handle.table_metadata(h.table_id) {
+                let trimmed = meta.table_name.trim();
+                if !trimmed.is_empty() {
+                    table_names.insert(h.table_id, trimmed.to_owned());
+                }
+            } else if let Some(rec) = state.handle.get_terminated_table_in_memory(h.table_id) {
+                let trimmed = rec.meta.table_name.trim();
+                if !trimmed.is_empty() {
+                    table_names.insert(h.table_id, trimmed.to_owned());
+                }
+            } else {
+                missing_table_ids.push(h.table_id);
+            }
+        }
+        if let Some(cid) = h.club_id {
+            let auth_cid = AuthClubId(cid.0);
+            if seen_clubs.insert(auth_cid) {
+                club_ids.push(auth_cid);
+            }
+        }
+    }
+
+    if !missing_table_ids.is_empty() {
+        if let Some(pg_tables) = &state.pg_tables {
+            if let Ok(resolved) = pg_tables.get_table_names_by_ids(&missing_table_ids).await {
+                table_names.extend(resolved);
+            }
+        }
+    }
+    let club_names: HashMap<AuthClubId, String> = if !club_ids.is_empty() {
+        if let Some(pg_club) = &state.pg_club {
+            pg_club
+                .get_club_names_by_ids(&club_ids)
+                .await
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        }
+    } else {
+        HashMap::new()
+    };
+
+    let json_list: Vec<_> = list
+        .iter()
+        .map(|h| {
+            let mut obj = hand_summary_to_json(h);
+            let table_name = table_names.get(&h.table_id).cloned();
+            let club_name = h
+                .club_id
+                .and_then(|c| club_names.get(&AuthClubId(c.0)).cloned());
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("table_id".to_owned(), serde_json::json!(h.table_id.0));
+                map.insert(
+                    "club_id".to_owned(),
+                    serde_json::json!(h.club_id.map(|c| c.0)),
+                );
+                map.insert("table_name".to_owned(), serde_json::json!(table_name));
+                map.insert("club_name".to_owned(), serde_json::json!(club_name));
+            }
+            obj
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "hands": json_list,
+        "limit": poker_history::MAX_BOOKMARKS_PER_USER,
+    })))
+}
+
+async fn bookmark_hand_handler(
+    headers: HeaderMap,
+    Path(hand_id): Path<u64>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let services = state.handle.services();
+    let viewer = UserId(claims.sub.0);
+    services.history_query.flush_pending().await;
+    let replay = services
+        .history_query
+        .get_hand_replay(HandId(hand_id), viewer)
+        .await?;
+    authorize_hand_replay_viewer(&state, &replay, claims.sub, viewer).await?;
+    services
+        .history_query
+        .bookmark_hand(HandId(hand_id), viewer)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "hand_id": hand_id,
+        "bookmarked": true,
+    })))
+}
+
+async fn unbookmark_hand_handler(
+    headers: HeaderMap,
+    Path(hand_id): Path<u64>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let services = state.handle.services();
+    services
+        .history_query
+        .unbookmark_hand(HandId(hand_id), UserId(claims.sub.0))
+        .await?;
+    Ok(Json(serde_json::json!({
+        "hand_id": hand_id,
+        "bookmarked": false,
+    })))
+}
+
 async fn get_hand_replay_handler(
     headers: HeaderMap,
     Path(hand_id): Path<u64>,
@@ -9259,27 +9422,16 @@ async fn get_hand_replay_handler(
         .history_query
         .get_hand_replay(HandId(hand_id), viewer)
         .await?;
-    // Hand ids are global and sequential, so authorize per hand: only participants of the hand
-    // or members of the club that hosted it may view it. Everyone else gets a plain 404 so the
-    // endpoint cannot be used to probe which hand ids exist.
-    let is_participant = replay
-        .participants
-        .iter()
-        .any(|p| p.user_id == Some(viewer));
-    if !is_participant {
-        let is_club_member = match replay.club_id {
-            Some(cid) => services
-                .clubs
-                .verify_table_join_eligible(AuthClubId(cid.0), claims.sub)
-                .await
-                .is_ok(),
-            None => false,
-        };
-        if !is_club_member {
-            return Err(HistoryError::NotFound.into());
-        }
+    authorize_hand_replay_viewer(&state, &replay, claims.sub, viewer).await?;
+    let bookmarked = services
+        .history_query
+        .is_hand_bookmarked(HandId(hand_id), viewer)
+        .await?;
+    let mut json = build_hand_replay_json(&replay, services);
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("bookmarked".to_owned(), serde_json::json!(bookmarked));
     }
-    Ok(Json(build_hand_replay_json(&replay, services)))
+    Ok(Json(json))
 }
 
 async fn get_shared_hand_replay_handler(
@@ -9292,7 +9444,11 @@ async fn get_shared_hand_replay_handler(
         .history_query
         .get_public_share_replay(&slug)
         .await?;
-    Ok(Json(build_hand_replay_json(&replay, services)))
+    let mut json = build_hand_replay_json(&replay, services);
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("bookmarked".to_owned(), serde_json::json!(false));
+    }
+    Ok(Json(json))
 }
 
 fn build_hand_replay_json(

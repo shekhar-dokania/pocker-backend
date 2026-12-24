@@ -1819,3 +1819,264 @@ fn pre_action_short_stack_all_in_and_showdown_rejection_over_ws() {
 
     handle.shutdown();
 }
+
+fn make_completed_hand(
+    hand_id: u64,
+    table_id: TableId,
+    club_id: Option<poker_core::ClubId>,
+    alice: UserId,
+    bob: UserId,
+) -> poker_core::CompletedHandRecord {
+    use poker_core::{HandId, HandParticipantRecord, HandTimelineEntry, TimelineEventKind, Variant};
+    let c0 = poker_eval::Card(0);
+    let c1 = poker_eval::Card(1);
+    let c2 = poker_eval::Card(2);
+    let c3 = poker_eval::Card(3);
+    poker_core::CompletedHandRecord {
+        hand_id: HandId(hand_id),
+        timestamp_ms: 1_700_000_000_000 + hand_id * 1_000,
+        table_id,
+        club_id,
+        variant: Variant::Nlh,
+        small_blind: 10,
+        big_blind: 20,
+        ante: 0,
+        big_blind_ante: false,
+        straddle: None,
+        is_bomb_pot: false,
+        is_double_board: false,
+        is_run_it_twice: false,
+        dealer_seat: 0,
+        board_a: vec![
+            poker_eval::Card(10),
+            poker_eval::Card(20),
+            poker_eval::Card(30),
+            poker_eval::Card(40),
+            poker_eval::Card(50),
+        ],
+        board_b: None,
+        participants: vec![
+            HandParticipantRecord {
+                seat: 0,
+                player_id: alice,
+                display_name: "Alice".to_owned(),
+                starting_stack: 1_000,
+                ending_stack: 1_040,
+                net_delta: 40,
+                dealt_hole_cards: vec![c0, c1],
+                revealed_mask: 0b11,
+            },
+            HandParticipantRecord {
+                seat: 1,
+                player_id: bob,
+                display_name: "Bob".to_owned(),
+                starting_stack: 1_000,
+                ending_stack: 960,
+                net_delta: -40,
+                dealt_hole_cards: vec![c2, c3],
+                revealed_mask: 0b11,
+            },
+        ],
+        timeline: vec![HandTimelineEntry {
+            street: poker_core::Street::River,
+            kind: TimelineEventKind::PotAward {
+                board_index: 0,
+                pot_index: 0,
+                seat: 0,
+                amount: 80,
+            },
+        }],
+        fairness_hash: None,
+        fairness_runout: Vec::new(),
+        fairness_salt: None,
+        seed_proof: None,
+    }
+}
+
+#[test]
+fn hand_bookmarks_end_to_end_auth_and_50_cap() {
+    let (auth, sms, clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+    let (alice_uid, alice_jwt) = create_verified_user(&auth, &sms, "+15550009101", "Alice");
+    let (bob_uid, bob_jwt) = create_verified_user(&auth, &sms, "+15550009102", "Bob");
+    let (carol_uid, carol_jwt) = create_verified_user(&auth, &sms, "+15550009103", "Carol");
+    let (_eve_uid, eve_jwt) = create_verified_user(&auth, &sms, "+15550009104", "Eve");
+    billing.seed_balance(poker_billing::UserId::from(alice_uid.0.to_string()), 5_000);
+
+    // Launch a real standalone table so live metadata supplies `table_name`.
+    let (st, created) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&alice_jwt),
+        Some(
+            r#"{
+                "table_name": "Bookmark Room",
+                "variant": "nlh",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 100,
+                "max_buyin": 5000
+            }"#,
+        ),
+    );
+    assert_eq!(st, 201, "launch standalone table failed: {created}");
+    let tid = TableId(created["table_id"].as_u64().unwrap());
+
+    // Enqueue 51 private hands (hands 1..=51) between Alice and Bob.
+    let sink = &handle.services().history_sink;
+    for hid in 1..=51u64 {
+        sink.enqueue_hand_record(make_completed_hand(
+            hid,
+            tid,
+            None,
+            UserId(alice_uid.0),
+            UserId(bob_uid.0),
+        ));
+    }
+
+    // Create a club with Alice and Carol (non-participant) to verify club-member bookmarking.
+    let (club, invite) =
+        block_on(clubs.create_club(alice_uid, "Bookmark Club", "Alice")).unwrap();
+    let club_id = club.club_id;
+    let _ = block_on(clubs.redeem_invite(&invite.code, carol_uid, "Carol")).unwrap();
+    let _ = clubs.approve_member(club_id, alice_uid, carol_uid);
+    sink.enqueue_hand_record(make_completed_hand(
+        99,
+        tid,
+        Some(poker_core::ClubId(club_id.0)),
+        UserId(alice_uid.0),
+        UserId(bob_uid.0),
+    ));
+
+    // Bookmark hand 1 as Alice.
+    let (st, body) = send_http_json(addr, "POST", "/v1/hands/1/bookmark", Some(&alice_jwt), None);
+    assert_eq!(st, 200, "bookmark hand 1 failed: {body}");
+    assert_eq!(body["hand_id"], 1);
+    assert_eq!(body["bookmarked"], true);
+
+    // /v1/hands/bookmarks returns hand 1 with table metadata and limit 50.
+    let (st, bm) = send_http_json(addr, "GET", "/v1/hands/bookmarks", Some(&alice_jwt), None);
+    assert_eq!(st, 200, "list bookmarks failed: {bm}");
+    assert_eq!(bm["limit"], 50);
+    let hands = bm["hands"].as_array().unwrap();
+    assert_eq!(hands.len(), 1);
+    assert_eq!(hands[0]["hand_id"], 1);
+    assert_eq!(hands[0]["bookmarked"], true);
+    assert_eq!(hands[0]["table_id"], tid.0);
+    assert_eq!(hands[0]["table_name"], "Bookmark Room");
+
+    // Replay reflects per-viewer bookmark flag.
+    let (st, replay_a) = send_http_json(addr, "GET", "/v1/hands/1/replay", Some(&alice_jwt), None);
+    assert_eq!(st, 200);
+    assert_eq!(replay_a["bookmarked"], true);
+
+    let (st, replay_b) = send_http_json(addr, "GET", "/v1/hands/1/replay", Some(&bob_jwt), None);
+    assert_eq!(st, 200);
+    assert_eq!(replay_b["bookmarked"], false);
+
+    // Table history reflects per-viewer bookmark flag.
+    let (st, table_hands) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{}/hands", tid.0),
+        Some(&alice_jwt),
+        None,
+    );
+    assert_eq!(st, 200, "list table hands failed: {table_hands}");
+    let th = table_hands["hands"].as_array().unwrap();
+    let h1 = th.iter().find(|x| x["hand_id"] == 1).unwrap();
+    let h2 = th.iter().find(|x| x["hand_id"] == 2).unwrap();
+    assert_eq!(h1["bookmarked"], true);
+    assert_eq!(h2["bookmarked"], false);
+
+    // Unauthorized user probing private hand ID gets 404.
+    let (st, _) = send_http_json(addr, "POST", "/v1/hands/1/bookmark", Some(&eve_jwt), None);
+    assert_eq!(st, 404);
+    let (st, eve_bm) = send_http_json(addr, "GET", "/v1/hands/bookmarks", Some(&eve_jwt), None);
+    assert_eq!(st, 200);
+    assert!(eve_bm["hands"].as_array().unwrap().is_empty());
+
+    // Club member who did not participate in hand 99 can bookmark it.
+    let (st, body) = send_http_json(addr, "POST", "/v1/hands/99/bookmark", Some(&carol_jwt), None);
+    assert_eq!(st, 200, "club member bookmark failed: {body}");
+    let (st, carol_bm) =
+        send_http_json(addr, "GET", "/v1/hands/bookmarks", Some(&carol_jwt), None);
+    assert_eq!(st, 200);
+    assert_eq!(carol_bm["hands"].as_array().unwrap().len(), 1);
+    assert_eq!(carol_bm["hands"][0]["hand_id"], 99);
+    assert_eq!(carol_bm["hands"][0]["club_id"], club_id.0);
+
+    // Fill Alice's bookmarks to 50 total (hands 2..=50).
+    for hid in 2..=50u64 {
+        let (st, body) = send_http_json(
+            addr,
+            "POST",
+            &format!("/v1/hands/{hid}/bookmark"),
+            Some(&alice_jwt),
+            None,
+        );
+        assert_eq!(st, 200, "bookmark hand {hid} failed: {body}");
+    }
+    let (st, bm_full) = send_http_json(addr, "GET", "/v1/hands/bookmarks", Some(&alice_jwt), None);
+    assert_eq!(st, 200);
+    let full_arr = bm_full["hands"].as_array().unwrap();
+    assert_eq!(full_arr.len(), 50);
+    assert_eq!(full_arr[0]["hand_id"], 50);
+    assert_eq!(full_arr[49]["hand_id"], 1);
+
+    // Re-bookmarking an already saved hand while at cap stays idempotent (200).
+    let (st, _) = send_http_json(addr, "POST", "/v1/hands/1/bookmark", Some(&alice_jwt), None);
+    assert_eq!(st, 200);
+
+    // 51st distinct bookmark returns 400 mentioning "maximum of 50 saved hands".
+    let (st, err_body) =
+        send_http_json(addr, "POST", "/v1/hands/51/bookmark", Some(&alice_jwt), None);
+    assert_eq!(st, 400, "expected 400 for 51st bookmark, got {err_body}");
+    let err_text = err_body.to_string();
+    assert!(
+        err_text.contains("maximum of 50 saved hands"),
+        "expected cap message, got {err_text}"
+    );
+
+    // Unbookmark removes it and is idempotent; then hand 51 can be saved.
+    let (st, del1) =
+        send_http_json(addr, "DELETE", "/v1/hands/1/bookmark", Some(&alice_jwt), None);
+    assert_eq!(st, 200);
+    assert_eq!(del1["bookmarked"], false);
+    let (st, del2) =
+        send_http_json(addr, "DELETE", "/v1/hands/1/bookmark", Some(&alice_jwt), None);
+    assert_eq!(st, 200);
+    assert_eq!(del2["bookmarked"], false);
+    let (st, replay_after_del) =
+        send_http_json(addr, "GET", "/v1/hands/1/replay", Some(&alice_jwt), None);
+    assert_eq!(st, 200);
+    assert_eq!(replay_after_del["bookmarked"], false);
+
+    let (st, body51) =
+        send_http_json(addr, "POST", "/v1/hands/51/bookmark", Some(&alice_jwt), None);
+    assert_eq!(st, 200, "hand 51 should fit after unbookmark: {body51}");
+
+    // Public shared replay always reports bookmarked=false.
+    let (st, share) = send_http_json(
+        addr,
+        "POST",
+        "/v1/hands/51/share",
+        Some(&alice_jwt),
+        Some(r#"{"show_sharer_hole_cards": false, "anonymize_names": true}"#),
+    );
+    assert_eq!(st, 201, "create share link failed: {share}");
+    let slug = share["slug"].as_str().unwrap();
+    let (st, shared_replay) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/hands/shared/{slug}/replay"),
+        None,
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(shared_replay["bookmarked"], false);
+
+    handle.shutdown();
+}

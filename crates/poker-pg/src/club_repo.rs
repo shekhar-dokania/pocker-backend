@@ -1,5 +1,6 @@
 //! PostgreSQL implementation of [`poker_clubs::ClubPort`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use poker_auth::{AuthPort, BoxFuture, ClubId, Timestamp, UserId};
@@ -1235,6 +1236,36 @@ impl PgClubRepo {
             .await
             .map_err(|e| ClubError::InvalidOperation(format!("pg get club name: {e}")))?;
         Ok(name)
+    }
+
+    /// Batch-fetch display names for `club_ids`.
+    pub async fn get_club_names_by_ids(
+        &self,
+        club_ids: &[ClubId],
+    ) -> Result<HashMap<ClubId, String>, ClubError> {
+        if club_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<i64> = club_ids.iter().map(|c| c.0 as i64).collect();
+        let rows = sqlx::query("SELECT club_id, name FROM clubs WHERE club_id = ANY($1::BIGINT[])")
+            .bind(&ids)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg get_club_names_by_ids: {e}")))?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let cid = row
+                .try_get::<i64, _>("club_id")
+                .map_err(|e| ClubError::InvalidOperation(format!("pg club_id: {e}")))?;
+            let name = row
+                .try_get::<String, _>("name")
+                .map_err(|e| ClubError::InvalidOperation(format!("pg club name: {e}")))?;
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                out.insert(ClubId(cid as u64), trimmed.to_owned());
+            }
+        }
+        Ok(out)
     }
 
     /// List user IDs of all `Active` members of `club_id`.

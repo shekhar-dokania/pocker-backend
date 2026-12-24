@@ -1651,6 +1651,15 @@ fn betting_round_done(seats: &[Option<SeatState>], current_bet: u64) -> bool {
     if non_folded_count(seats) <= 1 {
         return true;
     }
+    if players_with_chips(seats) <= 1 {
+        let any_facing_call = seats
+            .iter()
+            .flatten()
+            .any(|s| s.in_hand && !s.folded && !s.all_in && s.street_bet < current_bet);
+        if !any_facing_call {
+            return true;
+        }
+    }
     let any_needs_action = seats
         .iter()
         .flatten()
@@ -1999,6 +2008,17 @@ fn player_action(
 
     let variant = state.active_variant();
     let big_blind = state.config.big_blind;
+    let other_players_with_chips = state
+        .seats
+        .iter()
+        .enumerate()
+        .filter(|(idx, slot)| {
+            *idx != seat_idx as usize
+                && slot
+                    .as_ref()
+                    .is_some_and(|s| s.in_hand && !s.folded && !s.all_in && s.stack > 0)
+        })
+        .count();
 
     // Validate and apply action.
     let (
@@ -2076,6 +2096,11 @@ fn player_action(
                         "cannot bet when current_bet > 0 (use RaiseTo)",
                     ));
                 }
+                if other_players_with_chips == 0 {
+                    return Err(EngineError::InvalidAction(
+                        "cannot bet or raise when all opponents are all-in",
+                    ));
+                }
                 if amount == 0 || amount > seat.stack {
                     return Err(EngineError::InvalidAction("bet amount out of bounds"));
                 }
@@ -2125,6 +2150,11 @@ fn player_action(
                 if current_bet == 0 {
                     return Err(EngineError::InvalidAction(
                         "cannot raise when current_bet == 0 (use Bet)",
+                    ));
+                }
+                if other_players_with_chips == 0 {
+                    return Err(EngineError::InvalidAction(
+                        "cannot bet or raise when all opponents are all-in",
                     ));
                 }
                 if seat.acted_on_full_raise {

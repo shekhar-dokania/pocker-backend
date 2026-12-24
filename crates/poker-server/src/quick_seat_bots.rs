@@ -2925,9 +2925,15 @@ impl QuickSeatBotController {
             .current_bet
             .saturating_add(hand.min_raise_increment)
             .min(max_allowed_target);
+        let has_opponent_with_chips = state.seats.iter().enumerate().any(|(idx, slot)| {
+            idx != seat_idx as usize
+                && slot
+                    .as_ref()
+                    .is_some_and(|s| s.in_hand && !s.folded && !s.all_in && s.stack > 0)
+        });
 
         if to_call == 0 {
-            if seat.stack == 0 {
+            if seat.stack == 0 || !has_opponent_with_chips {
                 return Some(BetAction::Check);
             }
             let agg_threshold = i32::from(persona.aggression);
@@ -3048,7 +3054,8 @@ impl QuickSeatBotController {
         }
 
         // Facing a bet or raise (`to_call > 0`).
-        let can_raise = !seat.acted_on_full_raise
+        let can_raise = has_opponent_with_chips
+            && !seat.acted_on_full_raise
             && seat.stack > to_call
             && max_allowed_target > hand.current_bet;
         let bluff_pct = i32::from(persona.bluff_pct) + tilt_bluff;
