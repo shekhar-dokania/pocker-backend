@@ -8,8 +8,9 @@ pub const MIN_PLAYER_NAME_LEN: usize = 2;
 /// Unified with [`crate::ModerationContext::DisplayName`].
 pub const MAX_PLAYER_NAME_LEN: usize = 24;
 
-/// Cooldown window (30 days) between manual player display-name changes after the free rename.
-pub const DISPLAY_NAME_RENAME_COOLDOWN_SECS: u64 = 30 * 86_400;
+/// Cooldown window between manual player display-name changes (`0` = no cooldown).
+/// Seated-at-active-table and cross-table uniqueness guards remain enforced.
+pub const DISPLAY_NAME_RENAME_COOLDOWN_SECS: u64 = 0;
 
 const ADJECTIVES: [&str; 16] = [
     "Ace", "Royal", "Velvet", "Golden", "River", "Flop", "Pocket", "AllIn",

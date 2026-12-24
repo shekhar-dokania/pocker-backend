@@ -9,8 +9,7 @@ use poker_auth::{
     normalize_player_name, sanitize_signup_display_name, sign_jwt, verify_jwt,
     AppleRevocationEvent, AppleRevocationEventType, AuthClaims, AuthError, AuthPort, BoxFuture,
     Clock, ConnId, DisplayNameCheckResult, JwtConfig, ModerationFilter, SystemClock, TableId,
-    Timestamp, TokenPair, UserId, UserProfileMeta, DISPLAY_NAME_RENAME_COOLDOWN_SECS,
-    MAX_PLAYER_NAME_LEN, MIN_PLAYER_NAME_LEN,
+    Timestamp, TokenPair, UserId, UserProfileMeta, MAX_PLAYER_NAME_LEN, MIN_PLAYER_NAME_LEN,
 };
 use sqlx::{PgPool, Row};
 
@@ -535,9 +534,8 @@ impl PgAuthRepo {
         &self,
         user_id: UserId,
     ) -> Result<UserProfileMeta, AuthError> {
-        let now_secs = SystemClock.now().as_secs();
         let row = sqlx::query(
-            "SELECT display_name, age_verified_18_plus, avatar_id, last_display_name_change_at_secs, free_rename_available
+            "SELECT display_name, age_verified_18_plus, avatar_id, free_rename_available
              FROM users WHERE user_id = $1",
         )
         .bind(user_id.0 as i64)
@@ -557,26 +555,11 @@ impl PgAuthRepo {
         let avatar_id: Option<String> = row
             .try_get("avatar_id")
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg avatar_id col: {e}")))?;
-        let last_change: Option<i64> = row
-            .try_get("last_display_name_change_at_secs")
-            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg last_change col: {e}")))?;
         let free_rename_available: bool = row
             .try_get("free_rename_available")
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg free_rename col: {e}")))?;
 
-        let (rename_cooldown_remaining_secs, next_rename_available_at_secs) =
-            if free_rename_available {
-                (0, None)
-            } else if let Some(last) = last_change.filter(|&v| v > 0) {
-                let allowed = (last as u64).saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
-                if now_secs < allowed {
-                    (allowed - now_secs, Some(allowed))
-                } else {
-                    (0, None)
-                }
-            } else {
-                (0, None)
-            };
+        let (rename_cooldown_remaining_secs, next_rename_available_at_secs) = (0u64, None);
 
         Ok(UserProfileMeta {
             display_name,
@@ -755,9 +738,9 @@ impl PgAuthRepo {
         })
     }
 
-    /// Update a user's `display_name` and/or preset `avatar_id`, enforcing global canonical
-    /// uniqueness, reserved-name guards, and the 30-day rename cooldown (waived once when
-    /// `free_rename_available` is set). Returns full [`UserProfileMeta`].
+    /// Update a user's `display_name` and/or preset `avatar_id`, enforcing global/cross-table
+    /// canonical uniqueness and reserved-name guards (no rename cooldown; `last_display_name_change_at_secs`
+    /// is still recorded for auditability). Returns full [`UserProfileMeta`].
     pub async fn update_user_profile(
         &self,
         user_id: UserId,
@@ -850,19 +833,6 @@ impl PgAuthRepo {
                 let prev_key = canonical_player_name_key(&prev_name);
                 let next_key = canonical_player_name_key(&clean);
                 if next_key != prev_key {
-                    if !free_rename_available {
-                        if let Some(last) = last_change.filter(|&v| v > 0) {
-                            let allowed =
-                                (last as u64).saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
-                            if now_secs < allowed {
-                                return Err(AuthError::DisplayNameCooldown {
-                                    retry_after_secs: allowed - now_secs,
-                                    next_allowed_at_secs: allowed,
-                                });
-                            }
-                        }
-                    }
-
                     let taken: bool = sqlx::query_scalar(
                         "SELECT (
                             EXISTS(
@@ -942,19 +912,7 @@ impl PgAuthRepo {
         // Note: `trg_users_propagate_display_name` (migration 0035) propagates `display_name`
         // into unlocked `club_memberships.club_nickname` rows via `resolve_unique_club_nickname`.
 
-        let (rename_cooldown_remaining_secs, next_rename_available_at_secs) =
-            if free_rename_available {
-                (0, None)
-            } else if let Some(last) = last_change.filter(|&v| v > 0) {
-                let allowed = (last as u64).saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
-                if now_secs < allowed {
-                    (allowed - now_secs, Some(allowed))
-                } else {
-                    (0, None)
-                }
-            } else {
-                (0, None)
-            };
+        let (rename_cooldown_remaining_secs, next_rename_available_at_secs) = (0u64, None);
 
         Ok(UserProfileMeta {
             display_name: next_name,

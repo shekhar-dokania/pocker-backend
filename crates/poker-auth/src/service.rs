@@ -21,7 +21,7 @@ use crate::moderation::{
 use crate::names::{
     append_name_suffix, candidate_name_suggestions, canonical_player_name_key,
     is_reserved_player_name, normalize_player_name, sanitize_signup_display_name,
-    DISPLAY_NAME_RENAME_COOLDOWN_SECS, MAX_PLAYER_NAME_LEN, MIN_PLAYER_NAME_LEN,
+    MAX_PLAYER_NAME_LEN, MIN_PLAYER_NAME_LEN,
 };
 use crate::otp::{OtpConfig, OtpDispatchInfo, SlidingWindowOtpRateLimiter};
 use crate::providers::{OidcProvider, OidcVerifierPort, SmsProviderPort};
@@ -356,21 +356,10 @@ impl AuthState {
         out
     }
 
-    fn profile_meta_for(&self, user_id: UserId, now: Timestamp) -> Result<UserProfileMeta, AuthError> {
+    fn profile_meta_for(&self, user_id: UserId, _now: Timestamp) -> Result<UserProfileMeta, AuthError> {
         let account = self.users.get(&user_id).ok_or(AuthError::UserNotFound(user_id))?;
         let free = self.free_rename_available.contains(&user_id);
-        let (remaining, next_allowed) = if free {
-            (0, None)
-        } else if let Some(last) = self.last_display_name_change_at.get(&user_id) {
-            let allowed = last.as_secs().saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
-            if now.as_secs() < allowed {
-                (allowed - now.as_secs(), Some(allowed))
-            } else {
-                (0, None)
-            }
-        } else {
-            (0, None)
-        };
+        let (remaining, next_allowed) = (0u64, None);
         Ok(UserProfileMeta {
             display_name: account.display_name.clone(),
             age_verified_18_plus: account.age_verified_18_plus,
@@ -851,18 +840,6 @@ where
         let prev_key = canonical_player_name_key(&prev_name);
         let next_key = canonical_player_name_key(&clean);
         if next_key != prev_key {
-            let free = guard.free_rename_available.contains(&user_id);
-            if !free {
-                if let Some(last) = guard.last_display_name_change_at.get(&user_id) {
-                    let allowed = last.as_secs().saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
-                    if now.as_secs() < allowed {
-                        return Err(AuthError::DisplayNameCooldown {
-                            retry_after_secs: allowed - now.as_secs(),
-                            next_allowed_at_secs: allowed,
-                        });
-                    }
-                }
-            }
             if guard.is_display_name_key_taken(user_id, &next_key) {
                 let suggestions = guard.available_suggestions(user_id, &clean, seed);
                 return Err(AuthError::DisplayNameTaken { suggestions });

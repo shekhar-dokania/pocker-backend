@@ -2765,7 +2765,7 @@ fn global_display_name_uniqueness_cooldown_seated_guard_and_suggestions() {
     assert_eq!(dup_err["code"], "display_name_taken");
     assert_eq!(dup_err["suggestions"].as_array().unwrap().len(), 3);
 
-    // 5. First free rename succeeds and consumes free_rename_available.
+    // 5. First free rename succeeds and consumes free_rename_available (no cooldown).
     let (st, renamed) = send_http_json(
         addr,
         "PUT",
@@ -2776,30 +2776,30 @@ fn global_display_name_uniqueness_cooldown_seated_guard_and_suggestions() {
     assert_eq!(st, 200, "first free rename failed: {renamed}");
     assert_eq!(renamed["display_name"], "RiverTitan");
     assert_eq!(renamed["free_rename_available"], false);
-    assert!(renamed["rename_cooldown_remaining_secs"].as_u64().unwrap() > 0);
+    assert_eq!(renamed["rename_cooldown_remaining_secs"], 0);
 
-    // 6. Immediate second canonical rename hits 30-day cooldown.
-    let (st, cd_err) = send_http_json(
+    // 6. Immediate second canonical rename also succeeds (30-day cooldown removed).
+    let (st, second_rename) = send_http_json(
         addr,
         "PUT",
         "/v1/users/me/profile",
         Some(&u2_jwt),
         Some(r#"{"display_name":"VelvetFox"}"#),
     );
-    assert_eq!(st, 409, "cooldown must block second rename: {cd_err}");
-    assert_eq!(cd_err["code"], "display_name_cooldown");
-    assert!(cd_err["retry_after_secs"].as_u64().unwrap() > 29 * 86_400);
+    assert_eq!(st, 200, "second rename must succeed without cooldown: {second_rename}");
+    assert_eq!(second_rename["display_name"], "VelvetFox");
+    assert_eq!(second_rename["rename_cooldown_remaining_secs"], 0);
 
-    // 7. Casing/spacing tweak of own canonical name still passes during cooldown.
+    // 7. Casing/spacing tweak of own canonical name still passes.
     let (st, polish_ok) = send_http_json(
         addr,
         "PUT",
         "/v1/users/me/profile",
         Some(&u2_jwt),
-        Some(r#"{"display_name":"river_titan"}"#),
+        Some(r#"{"display_name":"velvet_fox"}"#),
     );
     assert_eq!(st, 200, "own canonical polish failed: {polish_ok}");
-    assert_eq!(polish_ok["display_name"], "River Titan");
+    assert_eq!(polish_ok["display_name"], "Velvet Fox");
 
     // 8. Profile endpoint exposes additive cooldown metadata.
     let (st, me) = send_http_json(addr, "GET", "/v1/users/me", Some(&u1_jwt), None);
