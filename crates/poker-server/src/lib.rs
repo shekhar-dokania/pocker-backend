@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 pub mod actor;
+pub mod anti_collusion;
 pub mod config;
 pub mod executor;
 pub mod fairness;

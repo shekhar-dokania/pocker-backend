@@ -134,7 +134,17 @@ struct ApiState {
     stats_user_limiter: Arc<UserRateLimiter>,
     admin_limiter: Arc<IpRateLimiter>,
     ws_limits: Arc<WsConnectionLimiter>,
+    collusion_tracker: Arc<crate::anti_collusion::TableCollusionTracker>,
     png_export_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+fn platform_from_headers(headers: &HeaderMap) -> &'static str {
+    telemetry::normalize_client_platform(
+        headers
+            .get("x-app-platform")
+            .or_else(|| headers.get("x-platform"))
+            .and_then(|v| v.to_str().ok()),
+    )
 }
 
 /// Normalizes IPv4 addresses directly and collapses IPv6 addresses to their `/64` prefix
@@ -863,6 +873,7 @@ pub fn build_router(
         MAX_GLOBAL_WS_CONNECTIONS,
         MAX_PER_IP_WS_CONNECTIONS,
     ));
+    let collusion_tracker = Arc::new(crate::anti_collusion::TableCollusionTracker::default());
     let png_export_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PNG_EXPORTS));
     let receipt_verifier = extras.receipt_verifier.unwrap_or_else(|| {
         Arc::new(ProductionReceiptVerifier::new(
@@ -919,6 +930,7 @@ pub fn build_router(
         stats_user_limiter,
         admin_limiter,
         ws_limits,
+        collusion_tracker,
         png_export_semaphore,
     };
 
@@ -1241,6 +1253,7 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("x-app-platform"),
             HeaderName::from_static("x-app-version"),
             HeaderName::from_static("x-app-build"),
+            HeaderName::from_static("x-device-id"),
         ]);
 
     if origins.iter().any(|o| o == "*") {
@@ -1832,7 +1845,14 @@ async fn ws_upgrade_handler(
         }
     };
     let handle = state.handle.clone();
-    Ok(ws.on_upgrade(move |socket| handle_axum_ws(socket, handle, ws_guard)))
+    let collusion_tracker = Arc::clone(&state.collusion_tracker);
+    let device_id = headers
+        .get("x-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    Ok(ws.on_upgrade(move |socket| {
+        handle_axum_ws(socket, handle, ws_guard, collusion_tracker, ip, device_id)
+    }))
 }
 
 async fn handle_tournament_observer_ws(
@@ -1982,11 +2002,15 @@ async fn handle_axum_ws(
     mut socket: WebSocket,
     handle: ServerHandle,
     _ws_guard: WsConnectionGuard,
+    collusion_tracker: Arc<crate::anti_collusion::TableCollusionTracker>,
+    client_ip: std::net::IpAddr,
+    device_id: Option<String>,
 ) {
     let conn_id = handle.allocate_conn_id();
     let outbound = BoundedWsOutbound::new();
     crate::telemetry::inc_ws_connections();
     let mut bound_table: Option<(TableActorHandle, UserId)> = None;
+    let mut _presence_guard: Option<crate::anti_collusion::TablePresenceGuard> = None;
     let mut msg_limiter = WsMsgTokenBucket::new(20.0, 40.0);
     let ping_every = crate::ws::ws_keepalive_interval();
     let mut ping_interval =
@@ -2068,6 +2092,7 @@ async fn handle_axum_ws(
                         let start = Instant::now();
                         if let Some(ClientPayload::Join(join)) = &env.payload {
                             // SEC-26: Detach prior actor cleanly on duplicate Join to prevent orphaned seats/listeners.
+                            _presence_guard = None;
                             if let Some((prev_actor, prev_uid)) = bound_table.take() {
                                 let _ = prev_actor.tx.try_send(ActorInput::ClientDisconnected {
                                     conn_id,
@@ -2079,6 +2104,13 @@ async fn handle_axum_ws(
                                 .await
                             {
                                 Ok((actor, uid)) => {
+                                    _presence_guard = Some(collusion_tracker.register(
+                                        actor.table_id.0,
+                                        conn_id.0,
+                                        uid.0,
+                                        client_ip,
+                                        device_id.as_deref(),
+                                    ));
                                     bound_table = Some((actor, uid));
                                     telemetry::observe_ws_reconnect_duration_ms(
                                         start.elapsed().as_secs_f64() * 1000.0,
@@ -3451,6 +3483,7 @@ async fn complete_login_session(
     email_verified: bool,
     is_private_relay: bool,
     auto_confirm_18_plus: bool,
+    platform: &'static str,
 ) -> Result<Json<AuthResponse>, ApiError> {
     let now = now_secs();
     let (user_id, is_new_user) = pg_auth
@@ -3507,6 +3540,10 @@ async fn complete_login_session(
             Timestamp::from_secs(now),
         )
         .await?;
+
+    if is_new_user {
+        telemetry::record_funnel_event(telemetry::FunnelEvent::AuthRegister, platform);
+    }
 
     Ok(Json(AuthResponse {
         access_token: tokens.access_token,
@@ -3572,6 +3609,7 @@ struct GoogleAuthRequest {
 }
 
 async fn google_auth_handler(
+    headers: HeaderMap,
     State(state): State<ApiState>,
     Json(body): Json<GoogleAuthRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -3636,6 +3674,7 @@ async fn google_auth_handler(
         oidc.email_verified,
         false,
         false,
+        platform_from_headers(&headers),
     )
     .await
 }
@@ -3661,6 +3700,7 @@ struct AppleAuthRequest {
 }
 
 async fn apple_auth_handler(
+    headers: HeaderMap,
     State(state): State<ApiState>,
     Json(body): Json<AppleAuthRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -3729,6 +3769,7 @@ async fn apple_auth_handler(
         oidc.email_verified,
         oidc.is_private_relay,
         false,
+        platform_from_headers(&headers),
     )
     .await
 }
@@ -3752,6 +3793,7 @@ struct FacebookAuthRequest {
 }
 
 async fn facebook_auth_handler(
+    headers: HeaderMap,
     State(state): State<ApiState>,
     Json(body): Json<FacebookAuthRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -3840,6 +3882,7 @@ async fn facebook_auth_handler(
         oidc.email_verified,
         false,
         false,
+        platform_from_headers(&headers),
     )
     .await
 }
@@ -4071,6 +4114,7 @@ struct DevAuthRequest {
 }
 
 async fn dev_auth_handler(
+    headers: HeaderMap,
     State(state): State<ApiState>,
     Json(body): Json<DevAuthRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -4098,7 +4142,16 @@ async fn dev_auth_handler(
     }
     let subject = format!("dev:{}", name.to_ascii_lowercase());
     complete_login_session(
-        &state, pg_auth, "dev", &subject, name, None, false, false, true,
+        &state,
+        pg_auth,
+        "dev",
+        &subject,
+        name,
+        None,
+        false,
+        false,
+        true,
+        platform_from_headers(&headers),
     )
     .await
 }
@@ -4667,6 +4720,10 @@ async fn create_club_handler(
             }),
         )
         .await?;
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::ClubCreated,
+        platform_from_headers(&headers),
+    );
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "club_id": body.club_id, "name": trimmed_name })),
@@ -4780,6 +4837,10 @@ async fn join_club_handler(
     } else {
         StatusCode::OK
     };
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::ClubJoined,
+        platform_from_headers(&headers),
+    );
     Ok((
         code,
         Json(serde_json::json!({
@@ -5109,6 +5170,10 @@ async fn join_club_by_code_handler(
     } else {
         StatusCode::OK
     };
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::ClubJoined,
+        platform_from_headers(&headers),
+    );
     Ok((
         status_code,
         Json(serde_json::json!({
@@ -5840,6 +5905,10 @@ async fn launch_club_table_handler(
     }
     persist_launched_table(&state, tid).await?;
     telemetry::record_tables_active(state.handle.active_table_count());
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::TableCreated,
+        platform_from_headers(&headers),
+    );
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "table_id": tid.0, "club_id": body.club_id })),
@@ -6094,6 +6163,10 @@ async fn launch_quick_seat_table_handler(
         persist_launched_table(&state, tid).await?;
     }
     telemetry::record_quick_seat_tables_active(state.handle.quick_seat_table_count());
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::QuickSeatJoined,
+        platform_from_headers(&headers),
+    );
     Ok((
         if created_new {
             StatusCode::CREATED
@@ -6164,6 +6237,10 @@ async fn launch_standalone_table_handler(
     let (tid, room_code) = state.handle.launch_standalone_table_async(req).await?;
     persist_launched_table(&state, tid).await?;
     telemetry::record_tables_active(state.handle.active_table_count());
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::TableCreated,
+        platform_from_headers(&headers),
+    );
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "table_id": tid.0, "room_code": room_code })),
@@ -11629,6 +11706,10 @@ async fn join_club_from_tournament_handler(
             .await;
         });
     }
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::ClubJoined,
+        platform_from_headers(&headers),
+    );
     let status_code = if summary.status == "Pending" {
         StatusCode::ACCEPTED
     } else {
@@ -11803,6 +11884,10 @@ async fn register_club_tournament_handler(
     let lobby =
         enrich_tournament_lobby_response(&headers, &state, club_id, claims.sub, is_director, lobby)
             .await;
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::TournamentRegistered,
+        platform_from_headers(&headers),
+    );
     Ok((StatusCode::OK, Json(lobby)))
 }
 
@@ -12027,6 +12112,10 @@ async fn activate_stats_trial_handler(
         .stats
         .activate_trial(claims.sub.0, &cfg, now_secs())
         .await?;
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::StatsTrialStarted,
+        platform_from_headers(&headers),
+    );
     Ok((StatusCode::OK, Json(resp)))
 }
 
@@ -12055,6 +12144,10 @@ async fn redeem_stats_pass_handler(
             now_secs(),
         )
         .await?;
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::StatsProUnlocked,
+        platform_from_headers(&headers),
+    );
     Ok((StatusCode::OK, Json(resp)))
 }
 
@@ -12164,6 +12257,10 @@ async fn verify_stats_subscription_handler(
             now,
         )
         .await?;
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::StatsProUnlocked,
+        platform_from_headers(&headers),
+    );
     Ok((StatusCode::OK, Json(resp)))
 }
 

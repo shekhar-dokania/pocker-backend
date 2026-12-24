@@ -267,6 +267,60 @@ pub fn inc_rate_limit_rejected(limiter: &'static str) {
     metrics::counter!("poker_rate_limit_rejected_total", "limiter" => limiter).increment(1);
 }
 
+/// Increment `poker_anti_collusion_signals_total{signal=...}` counter (`"same_subnet"` or `"same_device"`).
+pub fn inc_anti_collusion_signal(signal: &'static str) {
+    metrics::counter!("poker_anti_collusion_signals_total", "signal" => signal).increment(1);
+}
+
+/// Bounded product funnel KPI events exported via `poker_funnel_events_total{event,platform}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FunnelEvent {
+    /// New user account created via authentication.
+    AuthRegister,
+    /// New club created.
+    ClubCreated,
+    /// User joined a club (direct, code, or tournament recruitment).
+    ClubJoined,
+    /// Club or standalone table created.
+    TableCreated,
+    /// Quick Seat table created or joined.
+    QuickSeatJoined,
+    /// Player registered for a tournament.
+    TournamentRegistered,
+    /// Player started a Stats Pro free trial.
+    StatsTrialStarted,
+    /// Player unlocked Stats Pro via credit pass or verified subscription.
+    StatsProUnlocked,
+}
+
+impl FunnelEvent {
+    /// Static bounded Prometheus label value for this funnel event.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthRegister => "auth_register",
+            Self::ClubCreated => "club_created",
+            Self::ClubJoined => "club_joined",
+            Self::TableCreated => "table_created",
+            Self::QuickSeatJoined => "quick_seat_joined",
+            Self::TournamentRegistered => "tournament_registered",
+            Self::StatsTrialStarted => "stats_trial_started",
+            Self::StatsProUnlocked => "stats_pro_unlocked",
+        }
+    }
+}
+
+/// Increment `poker_funnel_events_total{event,platform}` with bounded labels.
+pub fn record_funnel_event(event: FunnelEvent, platform: &str) {
+    let normalized_platform = normalize_client_platform(Some(platform));
+    metrics::counter!(
+        "poker_funnel_events_total",
+        "event" => event.as_str(),
+        "platform" => normalized_platform
+    )
+    .increment(1);
+}
+
 /// Increment `poker_ws_upgrade_errors_total{reason=...}` counter.
 pub fn inc_ws_upgrade_error(reason: &'static str) {
     metrics::counter!("poker_ws_upgrade_errors_total", "reason" => reason).increment(1);
@@ -358,6 +412,45 @@ mod tests {
                 ("rc_quick_seat", "true"),
                 ("rc_maintenance", "false"),
             ]
+        );
+    }
+
+    #[test]
+    fn funnel_events_and_collusion_metrics_render_bounded_labels() {
+        let cases = [
+            (FunnelEvent::AuthRegister, "auth_register"),
+            (FunnelEvent::ClubCreated, "club_created"),
+            (FunnelEvent::ClubJoined, "club_joined"),
+            (FunnelEvent::TableCreated, "table_created"),
+            (FunnelEvent::QuickSeatJoined, "quick_seat_joined"),
+            (FunnelEvent::TournamentRegistered, "tournament_registered"),
+            (FunnelEvent::StatsTrialStarted, "stats_trial_started"),
+            (FunnelEvent::StatsProUnlocked, "stats_pro_unlocked"),
+        ];
+        for (ev, expected) in cases {
+            assert_eq!(ev.as_str(), expected);
+        }
+
+        let handle = init_prometheus();
+        record_funnel_event(FunnelEvent::AuthRegister, "iOS");
+        record_funnel_event(FunnelEvent::ClubCreated, "desktop_untrusted");
+        inc_anti_collusion_signal("same_subnet");
+        let rendered = render_metrics(&handle);
+        assert!(
+            rendered.contains(
+                r#"poker_funnel_events_total{event="auth_register",platform="ios"}"#
+            ),
+            "missing auth_register ios metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                r#"poker_funnel_events_total{event="club_created",platform="unknown"}"#
+            ),
+            "unbounded platform was not normalized to unknown in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"poker_anti_collusion_signals_total{signal="same_subnet"}"#),
+            "missing anti-collusion metric in:\n{rendered}"
         );
     }
 }

@@ -182,7 +182,7 @@ Share links (`/h/{slug}`, `/t/{code}`, `/join/{code}`) use `https://acekicker.ap
 
 Observability notes:
 - Backend `http_req` tracing spans emit `request_id`, `platform`, `app_version`, `app_build` (when valid digits), `user_id`, `table_id`, and `tournament_id` (never JWTs, query strings, raw seeds, hole cards, or secrets).
-- `GET /metrics` exports bounded client distribution counter `poker_http_client_requests_total{platform,app_version}` and LLM FinOps guard counter `poker_llm_budget_rejected_total{window}`.
+- `GET /metrics` exports bounded client distribution counter `poker_http_client_requests_total{platform,app_version}`, LLM FinOps guard counter `poker_llm_budget_rejected_total{window}`, product funnel KPI counter `poker_funnel_events_total{event,platform}` (`auth_register`, `club_created`, `club_joined`, `table_created`, `quick_seat_joined`, `tournament_registered`, `stats_trial_started`, `stats_pro_unlocked` across `android|ios|web|unknown`), and anti-collusion signal counter `poker_anti_collusion_signals_total{signal}` (`same_subnet`, `same_device`).
 - Backend Sentry scope tags active Remote Config state via `rc_tournaments`, `rc_stats`, `rc_opponent_hud`, `rc_quick_seat`, and `rc_maintenance` (`"true"` / `"false"`).
 
 ### Fly VM RAM/CPU Upscale Criteria
