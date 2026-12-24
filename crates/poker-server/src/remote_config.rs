@@ -479,7 +479,9 @@ pub fn build_base_remote_config_json(
 
     let google_enabled = config.google_client_id.is_some() || !config.google_client_ids.is_empty();
     let apple_enabled = config.apple_bundle_id.is_some() || !config.apple_client_ids.is_empty();
-    let facebook_enabled = config.facebook_app_id.is_some();
+    // Keep Facebook Login disabled by default in release builds while Meta Business Verification
+    // is pending; can be re-enabled anytime via Remote Config (`PUT /v1/admin/config`).
+    let facebook_enabled = false;
 
     json!({
         "schema_version": 1,
@@ -637,4 +639,21 @@ pub fn build_base_remote_config_json(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_base_remote_config_json;
+    use crate::config::ServerConfig;
+
+    #[test]
+    fn base_remote_config_disables_facebook_login_by_default_even_when_app_id_configured() {
+        let mut cfg = ServerConfig::local_dev("127.0.0.1:0");
+        cfg.facebook_app_id = Some("1905327113830538".to_owned());
+        let json = build_base_remote_config_json(&cfg, 1, 1_700_000_000);
+        assert_eq!(
+            json["auth"]["providers"]["facebook"]["enabled"],
+            serde_json::json!(false)
+        );
+    }
 }

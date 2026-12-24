@@ -31,6 +31,7 @@ Applies to all work under `poker-backend` (Rust / Axum / Postgres / Fly.io `256 
 
 ## 5. Quality & Verification Gates
 - Ship targeted regression tests with every fix (including exploit regressions and tie/race tests).
+- Register every new `migrations/NNNN_*.sql` file in `crates/poker-pg/src/pool.rs` (`EmbeddedMigrations`), verified by `embedded_migrations_matches_migrations_directory`.
 - Maintain `0` drift across `contracts/v1/` wire contract goldens (Rust/Kotlin/Swift).
 - Run `cargo test` on affected crates, `wal_replay_fuzz` for engine/WAL changes, `cargo check --bin poker-serverd`, and the compliance copy linter (`0` violations).
 - After any approved prod deploy, run `synthetic_probe.py --env prod --readonly` (`5/5 PASS`).

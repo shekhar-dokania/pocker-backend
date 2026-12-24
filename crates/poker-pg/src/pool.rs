@@ -247,6 +247,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "perf_indexes_and_fixes",
                     include_str!("../../../migrations/0031_perf_indexes_and_fixes.sql"),
                 ),
+                (
+                    32,
+                    "security_p0_hardening",
+                    include_str!("../../../migrations/0032_security_p0_hardening.sql"),
+                ),
             ];
             Ok(files
                 .iter()
@@ -261,5 +266,75 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                 })
                 .collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EmbeddedMigrations;
+    use sqlx::migrate::MigrationSource;
+    use std::path::Path;
+
+    #[test]
+    fn embedded_migrations_matches_migrations_directory() {
+        // Legacy manual data-cleanup script referencing nonexistent `table_ledger_entries`;
+        // intentionally excluded so sqlx never retroactively inserts version 16 before 17..=31.
+        const INTENTIONALLY_EXCLUDED: &[(i64, &str)] = &[(16, "normalize_player_names")];
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let mut disk: Vec<(i64, String)> = std::fs::read_dir(&dir)
+            .expect("read migrations directory")
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let stem = name.strip_suffix(".sql")?;
+                let (ver_str, desc) = stem.split_once('_')?;
+                let version: i64 = ver_str.parse().ok()?;
+                if INTENTIONALLY_EXCLUDED.contains(&(version, desc)) {
+                    return None;
+                }
+                Some((version, desc.to_owned()))
+            })
+            .collect();
+        disk.sort_by_key(|(v, _)| *v);
+        assert!(
+            !disk.is_empty(),
+            "expected at least one migration file in {}",
+            dir.display()
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build tokio runtime");
+        let embedded = rt
+            .block_on(EmbeddedMigrations.resolve())
+            .expect("resolve embedded migrations");
+
+        assert_eq!(
+            embedded.len(),
+            disk.len(),
+            "EmbeddedMigrations count ({}) does not match migrations/*.sql ({})",
+            embedded.len(),
+            disk.len()
+        );
+
+        for (mig, (expected_version, expected_desc)) in embedded.iter().zip(disk.iter()) {
+            assert_eq!(
+                mig.version, *expected_version,
+                "migration version mismatch: embedded={} disk={}",
+                mig.version, expected_version
+            );
+            assert_eq!(
+                mig.description.as_ref(),
+                expected_desc.as_str(),
+                "migration description mismatch for version {}",
+                expected_version
+            );
+            assert!(
+                !mig.sql.trim().is_empty(),
+                "migration {} has empty SQL",
+                expected_version
+            );
+        }
     }
 }
