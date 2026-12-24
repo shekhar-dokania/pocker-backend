@@ -117,7 +117,7 @@ impl PgClubScheduleRepo {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
 
         // Lock club row to serialize schedule cap enforcement.
-        let locked: Option<i64> = sqlx::query_scalar("SELECT id FROM clubs WHERE id = $1 FOR UPDATE")
+        let locked: Option<i64> = sqlx::query_scalar("SELECT club_id FROM clubs WHERE club_id = $1 FOR UPDATE")
             .bind(params.club_id)
             .fetch_optional(&mut *tx)
             .await

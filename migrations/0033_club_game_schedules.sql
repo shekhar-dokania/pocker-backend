@@ -3,7 +3,7 @@
 
 CREATE TABLE IF NOT EXISTS club_game_schedules (
     id BIGSERIAL PRIMARY KEY,
-    club_id BIGINT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+    club_id BIGINT NOT NULL REFERENCES clubs(club_id) ON DELETE CASCADE,
     created_by BIGINT NOT NULL,
     title TEXT NOT NULL,
     variant TEXT NOT NULL,
