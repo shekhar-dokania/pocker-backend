@@ -18,6 +18,7 @@ pub mod remote_config;
 pub mod routing;
 pub mod sentry_scrub;
 pub mod server;
+pub mod session_awards;
 pub mod stats;
 pub mod telemetry;
 pub mod tls;

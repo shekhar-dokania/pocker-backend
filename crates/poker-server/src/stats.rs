@@ -1506,6 +1506,39 @@ impl StatsService {
         }
     }
 
+    /// Loads `(hands_dealt, vpip_hands)` counters for session award calculations.
+    /// Club tables use club-scoped buckets; standalone tables use `global_self` buckets.
+    pub async fn load_player_vpip_counters(
+        &self,
+        club_id: Option<u64>,
+        user_ids: &[u64],
+    ) -> HashMap<u64, (u64, u64)> {
+        if user_ids.is_empty() {
+            return HashMap::new();
+        }
+        let mut out = HashMap::new();
+        if let Some(cid) = club_id {
+            if let Ok(map) = self.load_table_hud_players(cid, user_ids, None, None).await {
+                for (uid, cnt) in map {
+                    out.insert(uid, (cnt.hands_dealt, cnt.vpip_cnt));
+                }
+            }
+        } else {
+            for &uid in user_ids {
+                if let Ok(rows) = self
+                    .load_player_buckets("global_self", 0, uid, None, None)
+                    .await
+                {
+                    let (overall, _, _) = aggregate_buckets(&rows);
+                    if overall.hands_dealt > 0 {
+                        out.insert(uid, (overall.hands_dealt, overall.vpip_cnt));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     async fn load_player_buckets(
         &self,
         scope_kind: &str,

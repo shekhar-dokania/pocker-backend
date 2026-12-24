@@ -1149,6 +1149,14 @@ pub fn build_router(
             get(get_table_ledger_handler),
         )
         .route(
+            "/v1/tables/{id_or_code}/awards",
+            get(get_table_awards_handler),
+        )
+        .route(
+            "/v1/tables/{id_or_code}/rematch",
+            post(rematch_table_handler),
+        )
+        .route(
             "/v1/tables/{id_or_code}/rules",
             post(update_table_rules_handler),
         )
@@ -6972,6 +6980,9 @@ async fn get_table_ledger_handler(
         let mut resp = serde_json::json!({
             "table_id": tid.0,
             "table_name": meta.table_name,
+            "owner_id": meta.owner_id.0,
+            "is_tournament_mode": view.config.tournament_mode || meta.tournament_id.is_some(),
+            "is_quick_seat": meta.is_quick_seat,
             "club_id": meta.club_id.map(|c| c.0),
             "club_name": club_name,
             "room_code": meta.room_code,
@@ -7061,6 +7072,9 @@ async fn get_table_ledger_handler(
             let mut resp = serde_json::json!({
                 "table_id": rec.table_id.0,
                 "table_name": rec.table_name,
+                "owner_id": rec.owner_id.0,
+                "is_tournament_mode": rec.config.tournament_mode,
+                "is_quick_seat": rec.is_quick_seat,
                 "club_id": rec.club_id.map(|c| c.0),
                 "club_name": club_name,
                 "room_code": rec.room_code,
@@ -7140,6 +7154,9 @@ async fn get_table_ledger_handler(
         let mut resp = serde_json::json!({
             "table_id": rec.meta.table_id.0,
             "table_name": rec.meta.table_name,
+            "owner_id": rec.meta.owner_id.0,
+            "is_tournament_mode": rec.config.tournament_mode || rec.meta.tournament_id.is_some(),
+            "is_quick_seat": rec.meta.is_quick_seat,
             "club_id": rec.meta.club_id.map(|c| c.0),
             "club_name": club_name,
             "room_code": rec.meta.room_code,
@@ -7174,6 +7191,512 @@ async fn get_table_ledger_handler(
         "not_found",
         "table not found",
     ))
+}
+
+async fn get_table_awards_handler(
+    headers: HeaderMap,
+    Path(id_or_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+
+    // Resolve table metadata and ledger entries with the exact same RBAC / access rules
+    // as `get_table_ledger_handler`. Never expose Club Pool totals or hidden hole cards.
+    let (tid, table_name, club_id, entries) =
+        if let Some(tid) = state.handle.resolve_table_id(&id_or_code) {
+            let meta = state.handle.table_metadata(tid).ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found")
+            })?;
+            if let Some(cid) = meta.club_id {
+                if let Err(err) = authorize_view_club_ledger(&state, cid.0, claims.sub).await {
+                    let allowed_tourney_guest = if err.code == "not_a_club_member" {
+                        if let Some(tourney_id) = meta.tournament_id {
+                            state
+                                .tournaments
+                                .is_tournament_participant(tourney_id as i64, claims.sub.0)
+                                .await
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !allowed_tourney_guest {
+                        return Err(err);
+                    }
+                }
+            } else {
+                ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
+            }
+            let snap = state.handle.snapshot_table_ledger_async(tid).await?;
+            let mut entries = snap.entries;
+            if let Some(pg_tables) = &state.pg_tables {
+                if let Ok(pg_sessions) = pg_tables.list_table_sessions(tid).await {
+                    let existing_closed: std::collections::HashSet<(u64, u64)> = entries
+                        .iter()
+                        .filter(|e| !e.is_seated)
+                        .filter_map(|e| e.closed_at_ms.map(|ts| (e.user_id.0, ts)))
+                        .collect();
+                    for s in pg_sessions {
+                        if !existing_closed.contains(&(s.user_id.0, s.closed_at_ms)) {
+                            entries.push(crate::actor::TableLedgerSessionEntry {
+                                user_id: s.user_id,
+                                display_name: s.display_name,
+                                chips_in: s.chips_in,
+                                chips_out: s.chips_out,
+                                net_delta: s.net_delta,
+                                hands_played: s.hands_played,
+                                is_seated: false,
+                                closed_at_ms: Some(s.closed_at_ms),
+                            });
+                        }
+                    }
+                }
+            }
+            (tid, meta.table_name, meta.club_id.map(|c| c.0), entries)
+        } else {
+            let numeric_tid = id_or_code
+                .trim()
+                .parse::<u64>()
+                .map(poker_core::TableId)
+                .map_err(|_| {
+                    ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found")
+                })?;
+            let mut found: Option<(
+                poker_core::TableId,
+                String,
+                Option<u64>,
+                Vec<crate::actor::TableLedgerSessionEntry>,
+            )> = None;
+            if let Some(pg_tables) = &state.pg_tables {
+                if let Ok(Some(rec)) = pg_tables.get_table_record(numeric_tid).await {
+                    if let Some(cid) = rec.club_id {
+                        authorize_view_club_ledger(&state, cid.0, claims.sub).await?;
+                    }
+                    let pg_sessions = pg_tables
+                        .list_table_sessions(numeric_tid)
+                        .await
+                        .unwrap_or_default();
+                    if rec.club_id.is_none()
+                        && rec.owner_id.0 != claims.sub.0
+                        && !pg_sessions.iter().any(|s| s.user_id.0 == claims.sub.0)
+                        && !rec.room_code.as_deref().is_some_and(|rc| {
+                            !rc.is_empty() && rc.eq_ignore_ascii_case(id_or_code.trim())
+                        })
+                    {
+                        return Err(ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            "You do not have access to this table awards recap.",
+                        ));
+                    }
+                    let entries = pg_sessions
+                        .into_iter()
+                        .map(|s| crate::actor::TableLedgerSessionEntry {
+                            user_id: s.user_id,
+                            display_name: s.display_name,
+                            chips_in: s.chips_in,
+                            chips_out: s.chips_out,
+                            net_delta: s.net_delta,
+                            hands_played: s.hands_played,
+                            is_seated: false,
+                            closed_at_ms: Some(s.closed_at_ms),
+                        })
+                        .collect();
+                    found = Some((
+                        rec.table_id,
+                        rec.table_name,
+                        rec.club_id.map(|c| c.0),
+                        entries,
+                    ));
+                }
+            }
+            if found.is_none() {
+                if let Some(rec) = state.handle.get_terminated_table_in_memory(numeric_tid) {
+                    if let Some(cid) = rec.meta.club_id {
+                        if let Err(err) = authorize_view_club_ledger(&state, cid.0, claims.sub).await
+                        {
+                            let allowed_tourney_guest = if err.code == "not_a_club_member" {
+                                if let Some(tourney_id) = rec.meta.tournament_id {
+                                    state
+                                        .tournaments
+                                        .is_tournament_participant(tourney_id as i64, claims.sub.0)
+                                        .await
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !allowed_tourney_guest {
+                                return Err(err);
+                            }
+                        }
+                    } else if rec.meta.owner_id.0 != claims.sub.0
+                        && !rec.sessions.iter().any(|s| s.user_id.0 == claims.sub.0)
+                        && !rec.meta.room_code.as_deref().is_some_and(|rc| {
+                            !rc.is_empty() && rc.eq_ignore_ascii_case(id_or_code.trim())
+                        })
+                    {
+                        return Err(ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            "You do not have access to this table awards recap.",
+                        ));
+                    }
+                    found = Some((
+                        rec.meta.table_id,
+                        rec.meta.table_name,
+                        rec.meta.club_id.map(|c| c.0),
+                        rec.sessions,
+                    ));
+                }
+            }
+            found.ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found")
+            })?
+        };
+
+    // Aggregate per-player ledger totals.
+    let mut by_user: std::collections::BTreeMap<u64, (String, i64, u32)> =
+        std::collections::BTreeMap::new();
+    for e in &entries {
+        let entry = by_user
+            .entry(e.user_id.0)
+            .or_insert_with(|| (format_display_name_for_read(&e.display_name), 0, 0));
+        if !e.display_name.trim().is_empty() {
+            entry.0 = format_display_name_for_read(&e.display_name);
+        }
+        entry.1 = entry.1.saturating_add(e.net_delta);
+        entry.2 = entry.2.saturating_add(e.hands_played);
+    }
+
+    let mut name_to_uid: HashMap<String, (u64, String)> = HashMap::new();
+    let ledger_players: Vec<crate::session_awards::AwardLedgerPlayer> = by_user
+        .iter()
+        .map(|(&uid, (name, net_delta, hands_played))| {
+            name_to_uid.insert(name.trim().to_ascii_lowercase(), (uid, name.clone()));
+            crate::session_awards::AwardLedgerPlayer {
+                user_id: uid,
+                display_name: name.clone(),
+                net_delta: *net_delta,
+                hands_played: *hands_played,
+            }
+        })
+        .collect();
+
+    // Load VPIP stats for Action Magnet (>= 5 hands).
+    let participant_ids: Vec<u64> = by_user.keys().copied().collect();
+    let vpip_map = state
+        .stats
+        .load_player_vpip_counters(club_id, &participant_ids)
+        .await;
+    let vpip_players: Vec<crate::session_awards::AwardVpipPlayer> = by_user
+        .iter()
+        .filter_map(|(&uid, (name, _, _))| {
+            let &(hands_dealt, vpip_hands) = vpip_map.get(&uid)?;
+            Some(crate::session_awards::AwardVpipPlayer {
+                user_id: uid,
+                display_name: name.clone(),
+                hands_dealt,
+                vpip_hands,
+            })
+        })
+        .collect();
+
+    // Load public hand summaries (no hidden hole cards) for showdown pot award & total_hands.
+    let services = state.handle.services();
+    services.history_query.flush_pending().await;
+    let mut cursor: Option<u64> = None;
+    let mut total_hands: u64 = 0;
+    let mut showdown_wins = Vec::new();
+    // Cap pagination to 20 pages (up to 1,000 hands) to keep latency & memory bounded.
+    for _ in 0..20 {
+        let Ok(page) = services
+            .history_query
+            .list_session_hands(tid, UserId(claims.sub.0), cursor)
+            .await
+        else {
+            break;
+        };
+        if page.is_empty() {
+            break;
+        }
+        total_hands = total_hands.saturating_add(page.len() as u64);
+        for h in &page {
+            if h.went_to_showdown && h.total_pot > 0 {
+                if let Some(raw_winner) = h.winner_names.first() {
+                    let formatted = format_display_name_for_read(raw_winner);
+                    if let Some(&(uid, ref name)) =
+                        name_to_uid.get(&formatted.trim().to_ascii_lowercase())
+                    {
+                        showdown_wins.push(crate::session_awards::AwardShowdownWin {
+                            winner_user_id: uid,
+                            winner_name: name.clone(),
+                            pot: h.total_pot,
+                        });
+                    }
+                }
+            }
+        }
+        let next_cursor = page.last().map(|h| h.hand_id.0);
+        if page.len() < 50 || next_cursor == cursor {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    // Fallback cooler candidates from ledger net swings (when per-hand All-In EV isn't stored).
+    let cooler_candidates: Vec<crate::session_awards::AwardCoolerCandidate> = ledger_players
+        .iter()
+        .filter(|p| p.net_delta < 0)
+        .map(|p| crate::session_awards::AwardCoolerCandidate {
+            user_id: p.user_id,
+            display_name: p.display_name.clone(),
+            ev_shortfall: None,
+            single_hand_net_delta: p.net_delta,
+        })
+        .collect();
+
+    let awards = crate::session_awards::compute_session_awards(
+        &crate::session_awards::SessionAwardsInput {
+            ledger_players,
+            vpip_players,
+            showdown_wins,
+            cooler_candidates,
+        },
+    );
+
+    let resp = crate::session_awards::TableAwardsResponse {
+        table_id: tid.0,
+        table_name,
+        total_hands,
+        awards,
+        share_url: crate::session_awards::DEFAULT_AWARDS_SHARE_URL.to_owned(),
+    };
+    Ok(Json(resp).into_response())
+}
+
+async fn rematch_table_handler(
+    headers: HeaderMap,
+    Path(id_or_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    state
+        .handle
+        .services()
+        .auth
+        .require_gameplay_eligible(claims.sub)
+        .await?;
+
+    struct RematchSource {
+        table_name: String,
+        club_id: Option<ClubId>,
+        owner_id: UserId,
+        tier: poker_billing::TableTier,
+        region: String,
+        config: TableConfig,
+        is_quick_seat: bool,
+        is_tournament: bool,
+        prior_participants: Vec<u64>,
+    }
+
+    let source: RematchSource = if let Some(tid) = state.handle.resolve_table_id(&id_or_code) {
+        let meta = state
+            .handle
+            .table_metadata(tid)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+        let view = state.handle.project_table_view_async(tid, None).await?;
+        let snap = state.handle.snapshot_table_ledger_async(tid).await?;
+        let mut prior: std::collections::BTreeSet<u64> =
+            snap.entries.iter().map(|e| e.user_id.0).collect();
+        if let Some(pg_tables) = &state.pg_tables {
+            if let Ok(pg_sessions) = pg_tables.list_table_sessions(tid).await {
+                prior.extend(pg_sessions.into_iter().map(|s| s.user_id.0));
+            }
+        }
+        RematchSource {
+            table_name: meta.table_name,
+            club_id: meta.club_id,
+            owner_id: meta.owner_id,
+            tier: meta.tier,
+            region: meta.region,
+            is_quick_seat: meta.is_quick_seat,
+            is_tournament: view.config.tournament_mode || meta.tournament_id.is_some(),
+            config: view.config,
+            prior_participants: prior.into_iter().collect(),
+        }
+    } else {
+        let numeric_tid = id_or_code
+            .trim()
+            .parse::<u64>()
+            .map(poker_core::TableId)
+            .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+        let mut found: Option<RematchSource> = None;
+        if let Some(pg_tables) = &state.pg_tables {
+            if let Ok(Some(rec)) = pg_tables.get_table_record(numeric_tid).await {
+                let pg_sessions = pg_tables
+                    .list_table_sessions(numeric_tid)
+                    .await
+                    .unwrap_or_default();
+                let prior: std::collections::BTreeSet<u64> =
+                    pg_sessions.into_iter().map(|s| s.user_id.0).collect();
+                found = Some(RematchSource {
+                    table_name: rec.table_name,
+                    club_id: rec.club_id,
+                    owner_id: rec.owner_id,
+                    tier: rec.tier,
+                    region: rec.region,
+                    is_quick_seat: rec.is_quick_seat,
+                    is_tournament: rec.config.tournament_mode,
+                    config: rec.config,
+                    prior_participants: prior.into_iter().collect(),
+                });
+            }
+        }
+        if found.is_none() {
+            if let Some(rec) = state.handle.get_terminated_table_in_memory(numeric_tid) {
+                let prior: std::collections::BTreeSet<u64> =
+                    rec.sessions.iter().map(|s| s.user_id.0).collect();
+                found = Some(RematchSource {
+                    table_name: rec.meta.table_name,
+                    club_id: rec.meta.club_id,
+                    owner_id: rec.meta.owner_id,
+                    tier: rec.meta.tier,
+                    region: rec.meta.region,
+                    is_quick_seat: rec.meta.is_quick_seat,
+                    is_tournament: rec.config.tournament_mode || rec.meta.tournament_id.is_some(),
+                    config: rec.config,
+                    prior_participants: prior.into_iter().collect(),
+                });
+            }
+        }
+        found.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?
+    };
+
+    if source.is_tournament {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "tournament_rematch_not_supported",
+            "Tournament tables cannot be rematched as ring games.",
+        ));
+    }
+    if source.is_quick_seat {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "quick_seat_rematch_not_supported",
+            "Quick Seat tables cannot be rematched directly.",
+        ));
+    }
+
+    let is_owner = source.owner_id.0 == claims.sub.0;
+    let is_club_director = match source.club_id {
+        Some(cid) => is_club_owner_or_manager(&state, cid.0, claims.sub).await,
+        None => false,
+    };
+    if !is_owner && !is_club_director {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "rematch_forbidden",
+            "Only the table host or a club Owner/Manager can start a rematch.",
+        ));
+    }
+
+    let mut cloned_config = source.config;
+    cloned_config.tournament_mode = false;
+    if source.club_id.is_none() {
+        cloned_config.club_pool_bps = 0;
+        cloned_config.club_pool_cap_chips = 0;
+        cloned_config.club_pool_no_flop_no_drop = true;
+    } else {
+        cloned_config.club_pool_bps = cloned_config.club_pool_bps.min(1_000);
+    }
+
+    let (new_tid, room_code): (poker_core::TableId, Option<String>) =
+        if let Some(cid) = source.club_id {
+            let req = LaunchClubTableRequest {
+                club_id: cid,
+                actor_id: UserId(claims.sub.0),
+                owner_id: source.owner_id,
+                table_name: source.table_name.clone(),
+                tier: source.tier,
+                config: cloned_config,
+                region: Some(source.region),
+            };
+            let tid = state.handle.launch_club_table_async(req).await?;
+            (tid, None)
+        } else {
+            let req = LaunchStandaloneTableRequest {
+                host_id: UserId(claims.sub.0),
+                table_name: source.table_name.clone(),
+                tier: source.tier,
+                config: cloned_config,
+                region: Some(source.region),
+            };
+            let (tid, code) = state.handle.launch_standalone_table_async(req).await?;
+            (tid, Some(code))
+        };
+
+    persist_launched_table(&state, new_tid).await?;
+    telemetry::record_tables_active(state.handle.active_table_count());
+    telemetry::record_funnel_event(
+        telemetry::FunnelEvent::TableCreated,
+        platform_from_headers(&headers),
+    );
+
+    let recipients: Vec<u64> = source
+        .prior_participants
+        .into_iter()
+        .filter(|&uid| uid != claims.sub.0 && uid > 0)
+        .take(50)
+        .collect();
+    let invited_count = recipients.len();
+
+    if !recipients.is_empty() {
+        let hub = Arc::clone(&state.notification_hub);
+        let pg_auth = state.pg_auth.clone();
+        let caller_id = claims.sub;
+        let club_id_num = source.club_id.map(|c| c.0);
+        let rematch_tid = new_tid.0;
+        let rematch_name = source.table_name.clone();
+        tokio::spawn(async move {
+            let host_name = match pg_auth {
+                Some(pg) => match pg.get_user_profile(caller_id).await {
+                    Ok((name, _)) if !name.trim().is_empty() => {
+                        format_display_name_for_read(&name)
+                    }
+                    _ => "Host".to_owned(),
+                },
+                None => "Host".to_owned(),
+            };
+            hub.notify_users(
+                recipients,
+                "TABLE_REMATCH_STARTED",
+                club_id_num,
+                Some(rematch_tid),
+                format!("Run It Back! {host_name} started a rematch of {rematch_name}"),
+                format!("Tap to jump back into {rematch_name}."),
+                serde_json::json!({
+                    "table_id": rematch_tid,
+                    "table_name": rematch_name,
+                    "rematch": true,
+                }),
+            )
+            .await;
+        });
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "table_id": new_tid.0,
+            "room_code": room_code,
+            "table_name": source.table_name,
+            "invited_count": invited_count,
+        })),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]

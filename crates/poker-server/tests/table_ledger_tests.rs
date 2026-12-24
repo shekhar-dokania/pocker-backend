@@ -673,3 +673,190 @@ fn club_tables_and_combined_ledger_aggregate_live_and_terminated_with_idor_prote
 
     handle.shutdown();
 }
+
+#[test]
+fn table_awards_and_host_rematch_contracts() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::default());
+    let wal = Arc::new(InMemoryWalStore::default());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let login = |phone: &str| -> (u64, String) {
+        block_on(auth.request_phone_otp(phone, "127.0.0.1")).unwrap();
+        let code = sms.last_otp_for(phone).unwrap();
+        let sess = auth.verify_phone_otp(phone, &code, None).unwrap();
+        auth.confirm_age_18_plus(sess.account.user_id).unwrap();
+        let refreshed = auth.refresh_session(&sess.tokens.refresh_token).unwrap();
+        (sess.account.user_id.0, refreshed.access_token)
+    };
+    let (host_id, host_jwt) = login("+14155550901");
+    let (guest_id, guest_jwt) = login("+14155550902");
+    let (_outsider_id, outsider_jwt) = login("+14155550903");
+    block_on(billing.grant_starter_credits(
+        poker_billing::UserId::from(host_id.to_string()),
+        1_700_000_000,
+    ))
+    .unwrap();
+    block_on(billing.grant_starter_credits(
+        poker_billing::UserId::from(guest_id.to_string()),
+        1_700_000_000,
+    ))
+    .unwrap();
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        clubs as Arc<dyn ClubPort>,
+        ledger,
+        billing as Arc<dyn BillingPort>,
+        wal as Arc<dyn WalStore>,
+        history,
+    );
+    let cfg = ServerConfig::local_dev("127.0.0.1:0");
+    let handle = PokerServer::start_production(cfg, services, ProductionExtras::default()).unwrap();
+    let addr = handle.local_addr();
+
+    // 1. Standalone table with host + guest seated.
+    let (st, created) = http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&host_jwt),
+        Some(serde_json::json!({
+            "table_name": "Friday Awards Game",
+            "variant": "nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000,
+            "allow_rabbit_hunt": true
+        })),
+    );
+    assert_eq!(st, 201, "create table failed: {created}");
+    let tid = created["table_id"].as_u64().unwrap();
+    let room_code = created["room_code"].as_str().unwrap().to_owned();
+
+    let (st_seat1, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/seat"),
+        Some(&host_jwt),
+        Some(serde_json::json!({ "seat": 0, "buyin": 1000 })),
+    );
+    assert_eq!(st_seat1, 200);
+    let (st_seat2, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{room_code}/seat"),
+        Some(&guest_jwt),
+        Some(serde_json::json!({ "seat": 1, "buyin": 1000 })),
+    );
+    assert_eq!(st_seat2, 200);
+
+    // 2. GET /v1/tables/{id}/awards: host allowed (200), outsider rejected (403).
+    let (st_aw_host, aw_body) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid}/awards"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st_aw_host, 200, "awards failed: {aw_body}");
+    assert_eq!(aw_body["table_id"], tid);
+    assert_eq!(aw_body["table_name"], "Friday Awards Game");
+    assert_eq!(aw_body["total_hands"], 0);
+    assert_eq!(aw_body["awards"].as_array().unwrap().len(), 0);
+    assert_eq!(aw_body["share_url"], "https://acekicker.app");
+    assert!(aw_body.get("total_club_pool_chips").is_none());
+
+    let (st_aw_out, _) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid}/awards"),
+        Some(&outsider_jwt),
+        None,
+    );
+    assert_eq!(st_aw_out, 403, "outsider must be rejected on awards");
+
+    // 3. POST /v1/tables/{id}/rematch: non-host rejected (403), host succeeds (201).
+    let (st_rm_guest, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/rematch"),
+        Some(&guest_jwt),
+        None,
+    );
+    assert_eq!(st_rm_guest, 403, "non-host must be rejected on rematch");
+
+    let (st_rm_host, rm_body) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/rematch"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st_rm_host, 201, "host rematch failed: {rm_body}");
+    let rematch_tid = rm_body["table_id"].as_u64().unwrap();
+    assert_ne!(rematch_tid, tid);
+    assert_eq!(rm_body["table_name"], "Friday Awards Game");
+    assert_eq!(rm_body["invited_count"], 1);
+    assert!(rm_body["room_code"].as_str().is_some());
+
+    // 4. Tournament table rejected on rematch (400).
+    let tourney_cfg = poker_core::TableConfig {
+        variant: poker_core::Variant::Nlh,
+        max_seats: 6,
+        small_blind: 10,
+        big_blind: 20,
+        ante: 0,
+        big_blind_ante: false,
+        min_buyin: 400,
+        max_buyin: 2_000,
+        action_clock_ms: Some(15_000),
+        timebank_initial_ms: 10_000,
+        timebank_max_chips: 4,
+        timebank_replenish_hands: 0,
+        disconnect_grace_ms: 20_000,
+        allow_utg_straddle: false,
+        allow_mississippi_straddle: false,
+        allow_run_it_twice: false,
+        bomb_pot_rule: None,
+        allow_rabbit_hunt: false,
+        require_buyin_approval: false,
+        club_pool_bps: 0,
+        club_pool_cap_chips: 0,
+        club_pool_no_flop_no_drop: true,
+        tournament_mode: true,
+    };
+    let (tourney_tid, _) = block_on(handle.launch_standalone_table_async(
+        poker_server::LaunchStandaloneTableRequest {
+            host_id: poker_core::UserId(host_id),
+            table_name: "Tourney Child Table".to_owned(),
+            tier: poker_billing::TableTier::Standard,
+            config: tourney_cfg,
+            region: None,
+        },
+    ))
+    .unwrap();
+    let (st_rm_tourney, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{}/rematch", tourney_tid.0),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st_rm_tourney, 400, "tournament table must reject rematch");
+
+    handle.shutdown();
+}
