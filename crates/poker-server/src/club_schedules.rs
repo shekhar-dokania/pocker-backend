@@ -175,6 +175,12 @@ pub fn advance_weekly_start_ms(current_start_ms: i64, now_ms: i64) -> i64 {
     current_start_ms.saturating_add(weeks.saturating_mul(WEEKLY_INTERVAL_MS))
 }
 
+/// Generates an 8-character uppercase CSPRNG invite code avoiding ambiguous `0/O/1/I`.
+#[must_use]
+pub fn generate_schedule_invite_code() -> String {
+    poker_clubs::generate_club_code()
+}
+
 #[derive(Default)]
 struct InMemorySchedules {
     next_id: i64,
@@ -218,6 +224,7 @@ impl InMemorySchedules {
             out_count,
             viewer_rsvp,
             can_manage,
+            invite_code: row.invite_code.clone(),
         }
     }
 }
@@ -276,6 +283,33 @@ impl ClubScheduleService {
         Ok(views)
     }
 
+    /// Fetch an active schedule view by its uppercase shareable `invite_code`.
+    pub async fn get_by_invite_code(
+        &self,
+        invite_code: &str,
+        viewer_user_id: u64,
+        can_manage: bool,
+    ) -> Result<Option<ClubGameScheduleView>, ClubScheduleError> {
+        let code = invite_code.trim().to_ascii_uppercase();
+        if code.len() < 6 || code.len() > 12 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Ok(None);
+        }
+        if let Some(pg) = &self.pg {
+            let viewer_i64 = i64::try_from(viewer_user_id).unwrap_or(i64::MAX);
+            return pg
+                .get_active_by_invite_code(&code, viewer_i64, can_manage)
+                .await
+                .map_err(ClubScheduleError::Internal);
+        }
+        let guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let found = guard
+            .schedules
+            .values()
+            .find(|s| s.cancelled_at_ms.is_none() && s.invite_code.eq_ignore_ascii_case(&code))
+            .map(|s| guard.to_view(s, viewer_user_id, can_manage));
+        Ok(found)
+    }
+
     /// Validate and create a new scheduled game for `club_id`.
     pub async fn create_schedule(
         &self,
@@ -285,6 +319,7 @@ impl ClubScheduleService {
         now_ms: i64,
     ) -> Result<ClubGameScheduleView, ClubScheduleError> {
         let valid = validate_create_schedule(input, now_ms)?;
+        let invite_code = generate_schedule_invite_code();
         if let Some(pg) = &self.pg {
             let params = CreateClubScheduleParams {
                 club_id,
@@ -297,6 +332,7 @@ impl ClubScheduleService {
                 scheduled_start_ms: valid.scheduled_start_ms,
                 recurrence: valid.recurrence,
                 created_at_ms: now_ms,
+                invite_code,
             };
             let Some(row) = pg
                 .create_schedule(&params, MAX_ACTIVE_SCHEDULES_PER_CLUB as i64)
@@ -322,6 +358,7 @@ impl ClubScheduleService {
                 out_count: 0,
                 viewer_rsvp: None,
                 can_manage: true,
+                invite_code: row.invite_code,
             });
         }
 
@@ -352,6 +389,7 @@ impl ClubScheduleService {
             reminder_sent_for_ms: None,
             cancelled_at_ms: None,
             created_at_ms: now_ms,
+            invite_code,
         };
         let view = guard.to_view(&row, created_by, true);
         guard.schedules.insert(id, row);

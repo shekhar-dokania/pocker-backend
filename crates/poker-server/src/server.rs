@@ -751,6 +751,7 @@ impl ServerHandle {
             is_quick_seat: false,
             tournament_id: None,
             tournament_name: None,
+            co_host_user_ids: Vec::new(),
         };
 
         let actor_handle = spawn_new_table_actor(
@@ -844,6 +845,7 @@ impl ServerHandle {
             is_quick_seat: false,
             tournament_id: None,
             tournament_name: None,
+            co_host_user_ids: Vec::new(),
         };
 
         let actor_handle = spawn_new_table_actor(
@@ -1074,6 +1076,7 @@ impl ServerHandle {
             is_quick_seat: true,
             tournament_id: None,
             tournament_name: None,
+            co_host_user_ids: Vec::new(),
         };
 
         let mut ports = self.actor_ports();
@@ -1313,6 +1316,19 @@ impl ServerHandle {
                 .directory
                 .register_room_code(code, rec.table_id);
         }
+        let mut co_host_user_ids: Vec<u64> = rec
+            .co_host_user_ids_json
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().filter(|&id| id > 0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        co_host_user_ids.sort_unstable();
+        co_host_user_ids.dedup();
+        co_host_user_ids.truncate(crate::actor::MAX_TABLE_CO_HOSTS);
+
         let meta = TableMetadata {
             table_id: rec.table_id,
             table_name: rec.table_name,
@@ -1326,6 +1342,7 @@ impl ServerHandle {
             is_quick_seat: rec.is_quick_seat,
             tournament_id: None,
             tournament_name: None,
+            co_host_user_ids: co_host_user_ids.clone(),
         };
         let pending_chip_requests: Vec<PendingChipRequest> =
             serde_json::from_value(rec.pending_chip_requests_json.clone()).unwrap_or_default();
@@ -1333,6 +1350,7 @@ impl ServerHandle {
             pending_terminate: rec.pending_terminate,
             pending_chip_requests,
             next_chip_request_id: rec.next_chip_request_id.max(1),
+            co_host_user_ids,
         };
         let mut ports = self.actor_ports();
         if rec.is_quick_seat {
@@ -1764,6 +1782,28 @@ impl ServerHandle {
             .map_err(ServerError::Engine)
     }
 
+    /// Promote or revoke a delegated per-table co-host on a running table actor and mirror
+    /// the updated list into the server metadata registry.
+    pub async fn set_table_co_host_async(
+        &self,
+        table_id: TableId,
+        target_user_id: UserId,
+        promote: bool,
+        display_name_hint: Option<String>,
+    ) -> Result<Vec<u64>, ServerError> {
+        let handle = self.get_actor(table_id)?;
+        let updated = handle
+            .set_co_host_async(target_user_id, promote, display_name_hint, now_ms())
+            .await
+            .map_err(ServerError::Engine)?;
+        let mut guard = self.registry.write().expect("registry rwlock poisoned");
+        if let Some(meta) = guard.table_meta.get_mut(&table_id) {
+            meta.co_host_user_ids = updated.clone();
+        }
+        drop(guard);
+        Ok(updated)
+    }
+
     /// Override per-step all-in runout pacing in milliseconds for tests (`Some(0)` disables staging).
     pub fn set_table_all_in_runout_step_ms(
         &self,
@@ -1964,6 +2004,7 @@ impl ServerHandle {
             is_quick_seat: false,
             tournament_id: Some(tournament_id),
             tournament_name: Some(tournament_name),
+            co_host_user_ids: Vec::new(),
         };
 
         let mut ports = self.actor_ports();
@@ -1997,6 +2038,7 @@ impl ServerHandle {
                 next_chip_request_id: 1,
                 is_quick_seat: false,
                 club_pool_collected: 0,
+                co_host_user_ids_json: serde_json::Value::Array(Vec::new()),
             };
             let _ = pg_tables.save_table(&rec).await;
         }

@@ -114,6 +114,36 @@ pub struct UserAccount {
     pub blocked_user_ids: Vec<UserId>,
 }
 
+/// Availability evaluation result returned by display-name check endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayNameCheckResult {
+    /// Whether `normalized` can be claimed by the requesting user right now.
+    pub available: bool,
+    /// Normalized display name preview (`2..=24` chars when valid).
+    pub normalized: String,
+    /// Optional human-readable reason when `available == false`.
+    pub reason: Option<String>,
+    /// Up to 3 guaranteed-available alternative player names when unavailable.
+    pub suggestions: Vec<String>,
+}
+
+/// Profile metadata including rename cooldown status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfileMeta {
+    /// Current display name.
+    pub display_name: String,
+    /// Whether 18+ age verification is confirmed.
+    pub age_verified_18_plus: bool,
+    /// Optional preset avatar identifier.
+    pub avatar_id: Option<String>,
+    /// Whether the user still has their one-time free initial (or post-migration) rename.
+    pub free_rename_available: bool,
+    /// Remaining cooldown seconds before the next manual rename (`0` when allowed now).
+    pub rename_cooldown_remaining_secs: u64,
+    /// Epoch seconds when the next manual rename is allowed (present when cooldown active).
+    pub next_rename_available_at_secs: Option<u64>,
+}
+
 /// Apple Sign-In server-to-server notification event types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppleRevocationEventType {

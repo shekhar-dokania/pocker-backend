@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use poker_auth::{
-    AuthPort, BoxFuture, Clock, ClubId, ModerationContext, ModerationFilter, SystemClock, TableId,
-    Timestamp, UserId,
+    append_name_suffix, canonical_player_name_key, is_reserved_player_name, AuthPort, BoxFuture,
+    Clock, ClubId, ModerationContext, ModerationFilter, SystemClock, TableId, Timestamp, UserId,
+    MAX_PLAYER_NAME_LEN,
 };
 use poker_core::TableConfig;
 
@@ -56,6 +57,54 @@ pub trait ClubPort: Send + Sync {
     fn is_show_ledger_to_all<'a>(&'a self, _club_id: ClubId) -> BoxFuture<'a, bool> {
         Box::pin(async { false })
     }
+
+    /// Fetch club recruitment snapshot (name, active member count, auto-approve flag, viewer status).
+    fn club_recruitment_snapshot<'a>(
+        &'a self,
+        _club_id: ClubId,
+        _viewer_id: Option<UserId>,
+    ) -> BoxFuture<'a, Result<Option<ClubRecruitmentSnapshot>, ClubError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Ensure a user responding `"in"` or `"maybe"` to a shareable scheduled game invite
+    /// holds a club membership row respecting `guardrails.auto_approve_join_requests`.
+    fn ensure_member_for_schedule_invite<'a>(
+        &'a self,
+        club_id: ClubId,
+        _user_id: UserId,
+        _requested_nick: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ScheduleMemberJoinOutcome, ClubError>> {
+        Box::pin(async move { Err(ClubError::ClubNotFound(club_id)) })
+    }
+}
+
+/// Public metadata snapshot for club invite and scheduled game invite flows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClubRecruitmentSnapshot {
+    /// Club display name.
+    pub club_name: String,
+    /// Number of currently active club members.
+    pub active_member_count: u32,
+    /// Whether join requests auto-approve as `Active` (vs queuing as `Pending`).
+    pub auto_approve_join_requests: bool,
+    /// Viewer's normalized membership status (`"Active"`, `"Pending"`, `"Banned"`, or `"none"`).
+    pub viewer_status: String,
+}
+
+/// Outcome of ensuring club membership during a scheduled game invite RSVP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleMemberJoinOutcome {
+    /// Club display name.
+    pub club_name: String,
+    /// Resulting membership status (`"Active"` or `"Pending"`).
+    pub membership_status: String,
+    /// Effective club nickname.
+    pub nickname: String,
+    /// True if the user became `Active` during this call.
+    pub newly_active: bool,
+    /// True if a new `Pending` join request was queued during this call.
+    pub newly_pending: bool,
 }
 
 /// Public snapshot of Club metadata returned after creation or lookup by an active member.
@@ -419,12 +468,13 @@ impl<A: AuthPort> InMemoryClubService<A> {
                 InviteApprovalMode::ApprovalQueue => MembershipStatus::Pending,
                 InviteApprovalMode::AutoApprove { .. } => MembershipStatus::Active,
             };
+            let unique_nick = resolve_unique_club_nickname_in_memory(club, user_id, &clean_nick);
 
             let membership = ClubMembership {
                 club_id,
                 user_id,
                 role: ClubRole::Member,
-                club_nickname: clean_nick,
+                club_nickname: unique_nick,
                 nickname_locked: status == MembershipStatus::Active && club.nickname_lock_enabled,
                 admin_alias_note: None,
                 status,
@@ -727,6 +777,11 @@ impl<A: AuthPort> InMemoryClubService<A> {
         let clean = self
             .moderation
             .sanitize_or_reject(new_nickname, ModerationContext::DisplayName)?;
+        if is_reserved_player_name(&clean) {
+            return Err(ClubError::InvalidOperation(
+                "That nickname is reserved and cannot be used.".to_owned(),
+            ));
+        }
         let mut guard = self.lock_state()?;
         let club = guard
             .clubs
@@ -751,12 +806,127 @@ impl<A: AuthPort> InMemoryClubService<A> {
             }
         }
 
+        let target_key = canonical_player_name_key(&clean);
+        let taken = club.members.values().any(|m| {
+            m.user_id != target_user_id
+                && matches!(m.status, MembershipStatus::Active | MembershipStatus::Pending)
+                && {
+                    let mk = canonical_player_name_key(&m.club_nickname);
+                    mk != "deleteduser" && !mk.is_empty() && mk == target_key
+                }
+        });
+        if taken {
+            return Err(ClubError::InvalidOperation(
+                "That nickname is already taken in this club. Pick a different nickname."
+                    .to_owned(),
+            ));
+        }
+
         let target = club
             .members
             .get_mut(&target_user_id)
             .ok_or(ClubError::NotAMember(target_user_id))?;
         target.club_nickname = clean;
         Ok(target.clone())
+    }
+
+    /// Ensures a user responding `"in"` or `"maybe"` to a shareable scheduled game invite
+    /// holds a club membership row respecting `guardrails.auto_approve_join_requests`.
+    ///
+    /// Returns `(membership_status_str, nickname, club_name, newly_active, newly_pending)`.
+    pub fn ensure_member_for_schedule(
+        &self,
+        club_id: ClubId,
+        user_id: UserId,
+        requested_nick: Option<&str>,
+    ) -> Result<(String, String, String, bool, bool), ClubError> {
+        let mut guard = self.lock_state()?;
+        let club = guard
+            .clubs
+            .get_mut(&club_id)
+            .ok_or(ClubError::ClubNotFound(club_id))?;
+        let club_name = club.name.clone();
+        let auto_approve = club.guardrails.auto_approve_join_requests;
+
+        if let Some(existing) = club.members.get_mut(&user_id) {
+            return match existing.status {
+                MembershipStatus::Banned => Err(ClubError::MemberBanned(user_id)),
+                MembershipStatus::Active => Ok((
+                    "Active".to_owned(),
+                    existing.club_nickname.clone(),
+                    club_name,
+                    false,
+                    false,
+                )),
+                MembershipStatus::Pending => {
+                    if auto_approve {
+                        existing.status = MembershipStatus::Active;
+                        Ok((
+                            "Active".to_owned(),
+                            existing.club_nickname.clone(),
+                            club_name,
+                            true,
+                            false,
+                        ))
+                    } else {
+                        Ok((
+                            "Pending".to_owned(),
+                            existing.club_nickname.clone(),
+                            club_name,
+                            false,
+                            false,
+                        ))
+                    }
+                }
+            };
+        }
+
+        let base = requested_nick
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Player {}", user_id.as_u64()));
+        let unique_nick = resolve_unique_club_nickname_in_memory(club, user_id, &base);
+        let (status, status_str, newly_active, newly_pending) = if auto_approve {
+            (MembershipStatus::Active, "Active", true, false)
+        } else {
+            (MembershipStatus::Pending, "Pending", false, true)
+        };
+        club.members.insert(
+            user_id,
+            ClubMembership {
+                club_id,
+                user_id,
+                role: ClubRole::Member,
+                club_nickname: unique_nick.clone(),
+                nickname_locked: status == MembershipStatus::Active && club.nickname_lock_enabled,
+                admin_alias_note: None,
+                status,
+                joined_at: Timestamp::from_secs(0),
+            },
+        );
+        Ok((
+            status_str.to_owned(),
+            unique_nick,
+            club_name,
+            newly_active,
+            newly_pending,
+        ))
+    }
+
+    /// Returns the club's display name and caller's membership status (if any).
+    pub fn club_name_and_status(
+        &self,
+        club_id: ClubId,
+        user_id: Option<UserId>,
+    ) -> Result<(String, Option<MembershipStatus>), ClubError> {
+        let guard = self.lock_state()?;
+        let club = guard
+            .clubs
+            .get(&club_id)
+            .ok_or(ClubError::ClubNotFound(club_id))?;
+        let status = user_id.and_then(|uid| club.members.get(&uid).map(|m| m.status));
+        Ok((club.name.clone(), status))
     }
 
     /// Sets or clears a private Admin alias note on `target_user_id` (Owner/Manager only).
@@ -1144,7 +1314,16 @@ impl<A: AuthPort> InMemoryClubService<A> {
         limits: &ClubLimitsConfig,
         cfg: &TableConfig,
     ) -> Result<ClubLaunchPermit, ClubError> {
-        let actor_member = club.check_permission(actor, FloorPermission::LaunchOrCloseTable)?;
+        let actor_member = club
+            .members
+            .get(&actor)
+            .ok_or(ClubError::NotAMember(actor))?;
+        let member_hosting_allowed = actor_member.status == MembershipStatus::Active
+            && actor_member.role == ClubRole::Member
+            && club.guardrails.allow_members_to_host;
+        if !member_hosting_allowed {
+            club.check_permission(actor, FloorPermission::LaunchOrCloseTable)?;
+        }
         if club.active_tables.len() >= limits.max_concurrent_tables_per_club {
             return Err(ClubError::ConcurrentTableLimitReached {
                 limit: limits.max_concurrent_tables_per_club,
@@ -1165,7 +1344,11 @@ impl<A: AuthPort> InMemoryClubService<A> {
         Ok(ClubLaunchPermit {
             club_id: club.club_id,
             launched_by: actor,
-            funding_owner_id: club.owner_id,
+            funding_owner_id: if member_hosting_allowed {
+                actor
+            } else {
+                club.owner_id
+            },
             manager_daily_credit_cap: daily_cap,
             manager_per_table_credit_cap: per_table_cap,
             validated_config: cfg.clone(),
@@ -1177,6 +1360,48 @@ impl<A: AuthPort> InMemoryClubService<A> {
             .lock()
             .map_err(|_| ClubError::InvalidOperation("club state lock poisoned".to_owned()))
     }
+}
+
+fn resolve_unique_club_nickname_in_memory(
+    club: &ClubRecord,
+    user_id: UserId,
+    desired: &str,
+) -> String {
+    let trimmed = desired.trim();
+    let base: String = if trimmed.is_empty() || is_reserved_player_name(trimmed) {
+        "Player".to_owned()
+    } else {
+        trimmed.chars().take(MAX_PLAYER_NAME_LEN).collect()
+    };
+    let mut candidate = base.clone();
+    let is_taken = |cand: &str| {
+        let key = canonical_player_name_key(cand);
+        if key.is_empty() || is_reserved_player_name(cand) {
+            return true;
+        }
+        club.members.values().any(|m| {
+            m.user_id != user_id
+                && matches!(m.status, MembershipStatus::Active | MembershipStatus::Pending)
+                && {
+                    let mk = canonical_player_name_key(&m.club_nickname);
+                    mk != "deleteduser" && !mk.is_empty() && mk == key
+                }
+        })
+    };
+    if !is_taken(&candidate) {
+        return candidate;
+    }
+    for n in 2..=999u32 {
+        let suffix = format!(" {n}");
+        candidate = append_name_suffix(&base, &suffix);
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    format!("Player {}", user_id.as_u64())
+        .chars()
+        .take(MAX_PLAYER_NAME_LEN)
+        .collect()
 }
 
 impl<A: AuthPort> ClubPort for InMemoryClubService<A> {
@@ -1261,6 +1486,64 @@ impl<A: AuthPort> ClubPort for InMemoryClubService<A> {
                 .clubs
                 .get(&club_id)
                 .is_some_and(|c| c.guardrails.show_ledger_to_all)
+        })
+    }
+
+    fn club_recruitment_snapshot<'a>(
+        &'a self,
+        club_id: ClubId,
+        viewer_id: Option<UserId>,
+    ) -> BoxFuture<'a, Result<Option<ClubRecruitmentSnapshot>, ClubError>> {
+        Box::pin(async move {
+            let guard = self.lock_state()?;
+            let Some(club) = guard.clubs.get(&club_id) else {
+                return Ok(None);
+            };
+            let active_member_count = club
+                .members
+                .values()
+                .filter(|m| m.status == MembershipStatus::Active)
+                .count() as u32;
+            let viewer_status = match viewer_id.and_then(|uid| club.members.get(&uid)) {
+                Some(m) => match m.status {
+                    MembershipStatus::Active => "Active",
+                    MembershipStatus::Pending => "Pending",
+                    MembershipStatus::Banned => "Banned",
+                },
+                None => "none",
+            }
+            .to_owned();
+            Ok(Some(ClubRecruitmentSnapshot {
+                club_name: club.name.clone(),
+                active_member_count,
+                auto_approve_join_requests: club.guardrails.auto_approve_join_requests,
+                viewer_status,
+            }))
+        })
+    }
+
+    fn ensure_member_for_schedule_invite<'a>(
+        &'a self,
+        club_id: ClubId,
+        user_id: UserId,
+        requested_nick: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ScheduleMemberJoinOutcome, ClubError>> {
+        Box::pin(async move {
+            let fallback_name = if requested_nick.is_some() {
+                None
+            } else {
+                self.auth.get_display_name(user_id).await
+            };
+            let nick_arg = requested_nick.or(fallback_name.as_deref());
+            let (membership_status, nickname, club_name, newly_active, newly_pending) =
+                self.ensure_member_for_schedule(club_id, user_id, nick_arg)?;
+            Ok(ScheduleMemberJoinOutcome {
+                club_name,
+                membership_status,
+                nickname,
+                newly_active,
+                newly_pending,
+            })
         })
     }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::account::{
     is_india_phone, validate_e164_phone, AppleRevocationEvent, AppleRevocationEventType,
-    AuthBinding, DltConfig, UserAccount,
+    AuthBinding, DisplayNameCheckResult, DltConfig, UserAccount, UserProfileMeta,
 };
 use crate::compliance::{
     GrievanceOfficerContact, GrievanceRegistry, GrievanceTicket, GrievanceTicketId,
@@ -17,6 +17,11 @@ use crate::deep_link::{DeepLinkRegistry, DeepLinkTarget, DeferredDeepLinkIntent}
 use crate::jwt::{sign_jwt, verify_jwt, AuthClaims, JwtConfig, TokenPair};
 use crate::moderation::{
     AbuseReport, ModerationContext, ModerationFilter, ModerationStore, ReportAbuseRequest,
+};
+use crate::names::{
+    append_name_suffix, candidate_name_suggestions, canonical_player_name_key,
+    is_reserved_player_name, normalize_player_name, sanitize_signup_display_name,
+    DISPLAY_NAME_RENAME_COOLDOWN_SECS, MAX_PLAYER_NAME_LEN, MIN_PLAYER_NAME_LEN,
 };
 use crate::otp::{OtpConfig, OtpDispatchInfo, SlidingWindowOtpRateLimiter};
 use crate::providers::{OidcProvider, OidcVerifierPort, SmsProviderPort};
@@ -46,6 +51,41 @@ pub trait AuthPort: Send + Sync {
     /// real name in table chat instead of a numeric ID).
     fn get_display_name<'a>(&'a self, _user_id: UserId) -> BoxFuture<'a, Option<String>> {
         Box::pin(async { None })
+    }
+
+    /// Fetch profile metadata including rename cooldown status for `user_id`.
+    fn get_user_profile_meta<'a>(
+        &'a self,
+        user_id: UserId,
+    ) -> BoxFuture<'a, Result<UserProfileMeta, AuthError>> {
+        Box::pin(async move { Err(AuthError::UserNotFound(user_id)) })
+    }
+
+    /// Check whether `candidate` display name is available, valid, and not reserved.
+    fn check_display_name_availability<'a>(
+        &'a self,
+        _user_id: UserId,
+        candidate: &'a str,
+    ) -> BoxFuture<'a, Result<DisplayNameCheckResult, AuthError>> {
+        Box::pin(async move {
+            let normalized = normalize_player_name(candidate).unwrap_or_default();
+            Ok(DisplayNameCheckResult {
+                available: false,
+                normalized,
+                reason: Some("Display name checks are not configured.".to_owned()),
+                suggestions: Vec::new(),
+            })
+        })
+    }
+
+    /// Update a user's display name under global canonical uniqueness, reserved-name, and
+    /// 30-day cooldown rules (one free initial rename).
+    fn update_user_display_name<'a>(
+        &'a self,
+        user_id: UserId,
+        _new_display_name: &'a str,
+    ) -> BoxFuture<'a, Result<UserProfileMeta, AuthError>> {
+        Box::pin(async move { Err(AuthError::UserNotFound(user_id)) })
     }
 }
 
@@ -111,6 +151,8 @@ struct RefreshTokenRecord {
 struct AuthState {
     next_user_id: u64,
     users: HashMap<UserId, UserAccount>,
+    last_display_name_change_at: HashMap<UserId, Timestamp>,
+    free_rename_available: HashSet<UserId>,
     phone_index: HashMap<String, UserId>,
     oidc_index: HashMap<(OidcProvider, String), UserId>,
     suspensions: HashMap<UserId, String>,
@@ -132,6 +174,8 @@ impl AuthState {
         Self {
             next_user_id: 1,
             users: HashMap::new(),
+            last_display_name_change_at: HashMap::new(),
+            free_rename_available: HashSet::new(),
             phone_index: HashMap::new(),
             oidc_index: HashMap::new(),
             suspensions: HashMap::new(),
@@ -240,20 +284,101 @@ impl AuthState {
         explicit: Option<&str>,
         oidc_fallback: Option<&str>,
     ) -> Result<String, AuthError> {
-        if let Some(name) = explicit {
-            return self
-                .moderation_filter
-                .sanitize_or_reject(name, ModerationContext::DisplayName);
+        let seed = user_id.as_u64() ^ 0xA5A5_1234_5678_9ABC;
+        let base = if let Some(name) = explicit {
+            sanitize_signup_display_name(name, seed)
+        } else if let Some(candidate) = oidc_fallback {
+            sanitize_signup_display_name(candidate, seed)
+        } else {
+            format!("Player{}", user_id.as_u64())
+                .chars()
+                .take(MAX_PLAYER_NAME_LEN)
+                .collect()
+        };
+        let is_taken = |cand: &str| {
+            let key = canonical_player_name_key(cand);
+            if key.is_empty() || is_reserved_player_name(cand) {
+                return true;
+            }
+            self.users.values().any(|u| {
+                u.user_id != user_id && {
+                    let uk = canonical_player_name_key(&u.display_name);
+                    uk != "deleteduser" && !uk.is_empty() && uk == key
+                }
+            })
+        };
+        if !is_taken(&base) {
+            return Ok(base);
         }
-        if let Some(candidate) = oidc_fallback {
-            if let Ok(clean) = self
-                .moderation_filter
-                .sanitize_or_reject(candidate, ModerationContext::DisplayName)
-            {
-                return Ok(clean);
+        for n in 2..=9999u32 {
+            let suffix = format!(" {n}");
+            let cand = append_name_suffix(&base, &suffix);
+            if !is_taken(&cand) {
+                return Ok(cand);
             }
         }
-        Ok(format!("Player{}", user_id.as_u64()))
+        Ok(format!("Player {}", user_id.as_u64())
+            .chars()
+            .take(MAX_PLAYER_NAME_LEN)
+            .collect())
+    }
+
+    fn is_display_name_key_taken(&self, user_id: UserId, key: &str) -> bool {
+        if key.is_empty() || key == "deleteduser" {
+            return false;
+        }
+        self.users.values().any(|u| {
+            u.user_id != user_id && {
+                let uk = canonical_player_name_key(&u.display_name);
+                uk != "deleteduser" && !uk.is_empty() && uk == key
+            }
+        })
+    }
+
+    fn available_suggestions(&self, user_id: UserId, base: &str, seed: u64) -> Vec<String> {
+        let mut out = Vec::with_capacity(3);
+        let mut seen = HashSet::new();
+        for cand in candidate_name_suggestions(base, seed) {
+            let key = canonical_player_name_key(&cand);
+            if key.is_empty()
+                || is_reserved_player_name(&cand)
+                || self.moderation_filter.contains_profanity(&cand)
+                || !seen.insert(key.clone())
+                || self.is_display_name_key_taken(user_id, &key)
+            {
+                continue;
+            }
+            out.push(cand);
+            if out.len() == 3 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn profile_meta_for(&self, user_id: UserId, now: Timestamp) -> Result<UserProfileMeta, AuthError> {
+        let account = self.users.get(&user_id).ok_or(AuthError::UserNotFound(user_id))?;
+        let free = self.free_rename_available.contains(&user_id);
+        let (remaining, next_allowed) = if free {
+            (0, None)
+        } else if let Some(last) = self.last_display_name_change_at.get(&user_id) {
+            let allowed = last.as_secs().saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
+            if now.as_secs() < allowed {
+                (allowed - now.as_secs(), Some(allowed))
+            } else {
+                (0, None)
+            }
+        } else {
+            (0, None)
+        };
+        Ok(UserProfileMeta {
+            display_name: account.display_name.clone(),
+            age_verified_18_plus: account.age_verified_18_plus,
+            avatar_id: None,
+            free_rename_available: free,
+            rename_cooldown_remaining_secs: remaining,
+            next_rename_available_at_secs: next_allowed,
+        })
     }
 }
 
@@ -376,6 +501,7 @@ where
             };
             guard.phone_index.insert(e164, uid);
             guard.users.insert(uid, account);
+            guard.free_rename_available.insert(uid);
             (uid, true)
         };
 
@@ -452,6 +578,7 @@ where
             };
             guard.oidc_index.insert(key, uid);
             guard.users.insert(uid, account);
+            guard.free_rename_available.insert(uid);
             (uid, true)
         };
 
@@ -679,16 +806,70 @@ where
         Ok(account.clone())
     }
 
-    /// Updates a user's display name after validating it with [`ModerationFilter`].
+    /// Updates a user's display name after validating uniqueness, reserved words, profanity,
+    /// and 30-day rename cooldown (waived once when `free_rename_available` is set).
     pub fn update_display_name(
         &self,
         user_id: UserId,
         new_display_name: &str,
     ) -> Result<UserAccount, AuthError> {
+        let now = self.clock.now();
         let mut guard = self.lock_state()?;
+        let seed = user_id.as_u64() ^ now.as_secs();
+        let prev_name = guard
+            .users
+            .get(&user_id)
+            .ok_or(AuthError::UserNotFound(user_id))?
+            .display_name
+            .clone();
+        if new_display_name.chars().any(char::is_control) {
+            return Err(AuthError::InvalidDisplayName(
+                "Display name contains invalid control characters.".to_owned(),
+            ));
+        }
+        let Some(clean) = normalize_player_name(new_display_name) else {
+            return Err(AuthError::InvalidDisplayName(format!(
+                "Display name must be {MIN_PLAYER_NAME_LEN} to {MAX_PLAYER_NAME_LEN} letters or numbers."
+            )));
+        };
+        let char_len = clean.chars().count();
+        if !(MIN_PLAYER_NAME_LEN..=MAX_PLAYER_NAME_LEN).contains(&char_len) {
+            return Err(AuthError::InvalidDisplayName(format!(
+                "Display name must be {MIN_PLAYER_NAME_LEN} to {MAX_PLAYER_NAME_LEN} letters or numbers."
+            )));
+        }
         let clean = guard
             .moderation_filter
-            .sanitize_or_reject(new_display_name, ModerationContext::DisplayName)?;
+            .sanitize_or_reject(&clean, ModerationContext::DisplayName)?;
+        if is_reserved_player_name(&clean) {
+            let suggestions = guard.available_suggestions(user_id, "Player", seed);
+            return Err(AuthError::DisplayNameReserved {
+                reason: "That player name is reserved.".to_owned(),
+                suggestions,
+            });
+        }
+        let prev_key = canonical_player_name_key(&prev_name);
+        let next_key = canonical_player_name_key(&clean);
+        if next_key != prev_key {
+            let free = guard.free_rename_available.contains(&user_id);
+            if !free {
+                if let Some(last) = guard.last_display_name_change_at.get(&user_id) {
+                    let allowed = last.as_secs().saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
+                    if now.as_secs() < allowed {
+                        return Err(AuthError::DisplayNameCooldown {
+                            retry_after_secs: allowed - now.as_secs(),
+                            next_allowed_at_secs: allowed,
+                        });
+                    }
+                }
+            }
+            if guard.is_display_name_key_taken(user_id, &next_key) {
+                let suggestions = guard.available_suggestions(user_id, &clean, seed);
+                return Err(AuthError::DisplayNameTaken { suggestions });
+            }
+            guard.free_rename_available.remove(&user_id);
+            guard.last_display_name_change_at.insert(user_id, now);
+        }
         let account = guard
             .users
             .get_mut(&user_id)
@@ -1033,6 +1214,102 @@ where
                 .get(&user_id)
                 .map(|u| u.display_name.clone())
                 .filter(|n| !n.trim().is_empty())
+        })
+    }
+
+    fn get_user_profile_meta<'a>(
+        &'a self,
+        user_id: UserId,
+    ) -> BoxFuture<'a, Result<UserProfileMeta, AuthError>> {
+        Box::pin(async move {
+            let now = self.clock.now();
+            let guard = self.lock_state()?;
+            guard.profile_meta_for(user_id, now)
+        })
+    }
+
+    fn check_display_name_availability<'a>(
+        &'a self,
+        user_id: UserId,
+        candidate: &'a str,
+    ) -> BoxFuture<'a, Result<DisplayNameCheckResult, AuthError>> {
+        Box::pin(async move {
+            let now = self.clock.now();
+            let seed = user_id.as_u64() ^ now.as_secs();
+            let guard = self.lock_state()?;
+            if candidate.chars().any(char::is_control) {
+                return Ok(DisplayNameCheckResult {
+                    available: false,
+                    normalized: String::new(),
+                    reason: Some("Display name contains invalid control characters.".to_owned()),
+                    suggestions: guard.available_suggestions(user_id, "Player", seed),
+                });
+            }
+            let Some(normalized) = normalize_player_name(candidate) else {
+                return Ok(DisplayNameCheckResult {
+                    available: false,
+                    normalized: String::new(),
+                    reason: Some(format!(
+                        "Display name must be {MIN_PLAYER_NAME_LEN} to {MAX_PLAYER_NAME_LEN} letters or numbers."
+                    )),
+                    suggestions: guard.available_suggestions(user_id, "Player", seed),
+                });
+            };
+            if normalized.chars().count() < MIN_PLAYER_NAME_LEN {
+                return Ok(DisplayNameCheckResult {
+                    available: false,
+                    normalized,
+                    reason: Some(format!(
+                        "Display name must be at least {MIN_PLAYER_NAME_LEN} characters."
+                    )),
+                    suggestions: guard.available_suggestions(user_id, "Player", seed),
+                });
+            }
+            if guard.moderation_filter.contains_profanity(&normalized) {
+                return Ok(DisplayNameCheckResult {
+                    available: false,
+                    normalized,
+                    reason: Some("Display name contains disallowed words.".to_owned()),
+                    suggestions: guard.available_suggestions(user_id, "Player", seed),
+                });
+            }
+            if is_reserved_player_name(&normalized) {
+                return Ok(DisplayNameCheckResult {
+                    available: false,
+                    normalized,
+                    reason: Some("That player name is reserved.".to_owned()),
+                    suggestions: guard.available_suggestions(user_id, "Player", seed),
+                });
+            }
+            let key = canonical_player_name_key(&normalized);
+            if guard.is_display_name_key_taken(user_id, &key) {
+                let suggestions = guard.available_suggestions(user_id, &normalized, seed);
+                return Ok(DisplayNameCheckResult {
+                    available: false,
+                    normalized,
+                    reason: Some("That player name is already taken.".to_owned()),
+                    suggestions,
+                });
+            }
+            Ok(DisplayNameCheckResult {
+                available: true,
+                normalized,
+                reason: None,
+                suggestions: Vec::new(),
+            })
+        })
+    }
+
+    fn update_user_display_name<'a>(
+        &'a self,
+        user_id: UserId,
+        new_display_name: &'a str,
+    ) -> BoxFuture<'a, Result<UserProfileMeta, AuthError>> {
+        Box::pin(async move {
+            self.update_display_name(user_id, new_display_name)?;
+            let now = self.clock.now();
+            let guard = self.lock_state()?;
+            guard.profile_meta_for(user_id, now)
         })
     }
 

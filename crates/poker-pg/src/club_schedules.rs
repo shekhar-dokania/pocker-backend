@@ -32,6 +32,8 @@ pub struct ClubGameScheduleRow {
     pub cancelled_at_ms: Option<i64>,
     /// Creation timestamp in epoch milliseconds.
     pub created_at_ms: i64,
+    /// Shareable 8-character uppercase invite code for `/game/{invite_code}`.
+    pub invite_code: String,
 }
 
 /// API projection of a scheduled club game enriched with RSVP counts and viewer metadata.
@@ -65,6 +67,8 @@ pub struct ClubGameScheduleView {
     pub viewer_rsvp: Option<String>,
     /// Whether the viewer can manage (cancel) this schedule.
     pub can_manage: bool,
+    /// Shareable 8-character uppercase invite code for `/game/{invite_code}`.
+    pub invite_code: String,
 }
 
 /// Parameters for inserting a new club game schedule.
@@ -90,6 +94,8 @@ pub struct CreateClubScheduleParams {
     pub recurrence: String,
     /// Creation timestamp in epoch milliseconds.
     pub created_at_ms: i64,
+    /// Shareable 8-character uppercase invite code for `/game/{invite_code}`.
+    pub invite_code: String,
 }
 
 /// PostgreSQL repository for `club_game_schedules` and `club_game_rsvps`.
@@ -142,12 +148,12 @@ impl PgClubScheduleRepo {
             r#"
             INSERT INTO club_game_schedules (
                 club_id, created_by, title, variant, small_blind, big_blind,
-                max_seats, scheduled_start_ms, recurrence, created_at_ms
+                max_seats, scheduled_start_ms, recurrence, created_at_ms, invite_code
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             RETURNING id, club_id, created_by, title, variant, small_blind, big_blind,
                       max_seats, scheduled_start_ms, recurrence, reminder_sent_for_ms,
-                      cancelled_at_ms, created_at_ms
+                      cancelled_at_ms, created_at_ms, invite_code
             "#,
         )
         .bind(params.club_id)
@@ -160,6 +166,7 @@ impl PgClubScheduleRepo {
         .bind(params.scheduled_start_ms)
         .bind(&params.recurrence)
         .bind(params.created_at_ms)
+        .bind(&params.invite_code)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -187,6 +194,7 @@ impl PgClubScheduleRepo {
                 s.max_seats,
                 s.scheduled_start_ms,
                 s.recurrence,
+                s.invite_code,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
                 COALESCE(SUM(CASE WHEN r.status = 'out' THEN 1 ELSE 0 END), 0)::BIGINT AS out_count,
@@ -230,6 +238,7 @@ impl PgClubScheduleRepo {
                 s.max_seats,
                 s.scheduled_start_ms,
                 s.recurrence,
+                s.invite_code,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
                 COALESCE(SUM(CASE WHEN r.status = 'out' THEN 1 ELSE 0 END), 0)::BIGINT AS out_count,
@@ -242,6 +251,46 @@ impl PgClubScheduleRepo {
         )
         .bind(schedule_id)
         .bind(club_id)
+        .bind(viewer_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        Ok(row.as_ref().map(|r| row_to_view(r, can_manage)))
+    }
+
+    /// Fetch an active schedule view by its uppercase `invite_code`.
+    pub async fn get_active_by_invite_code(
+        &self,
+        invite_code: &str,
+        viewer_user_id: i64,
+        can_manage: bool,
+    ) -> Result<Option<ClubGameScheduleView>, String> {
+        let code = invite_code.trim().to_ascii_uppercase();
+        let row = sqlx::query(
+            r#"
+            SELECT
+                s.id,
+                s.club_id,
+                s.title,
+                s.variant,
+                s.small_blind,
+                s.big_blind,
+                s.max_seats,
+                s.scheduled_start_ms,
+                s.recurrence,
+                s.invite_code,
+                COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
+                COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
+                COALESCE(SUM(CASE WHEN r.status = 'out' THEN 1 ELSE 0 END), 0)::BIGINT AS out_count,
+                MAX(CASE WHEN r.user_id = $2 THEN r.status ELSE NULL END) AS viewer_rsvp
+            FROM club_game_schedules s
+            LEFT JOIN club_game_rsvps r ON r.schedule_id = s.id
+            WHERE upper(s.invite_code) = $1 AND s.cancelled_at_ms IS NULL
+            GROUP BY s.id
+            "#,
+        )
+        .bind(&code)
         .bind(viewer_user_id)
         .fetch_optional(&self.pool)
         .await
@@ -336,7 +385,7 @@ impl PgClubScheduleRepo {
             r#"
             SELECT id, club_id, created_by, title, variant, small_blind, big_blind,
                    max_seats, scheduled_start_ms, recurrence, reminder_sent_for_ms,
-                   cancelled_at_ms, created_at_ms
+                   cancelled_at_ms, created_at_ms, invite_code
             FROM club_game_schedules
             WHERE cancelled_at_ms IS NULL
               AND scheduled_start_ms BETWEEN $1 AND $2
@@ -484,6 +533,7 @@ fn row_to_schedule(row: &sqlx::postgres::PgRow) -> ClubGameScheduleRow {
         reminder_sent_for_ms: row.get("reminder_sent_for_ms"),
         cancelled_at_ms: row.get("cancelled_at_ms"),
         created_at_ms: row.get("created_at_ms"),
+        invite_code: row.get("invite_code"),
     }
 }
 
@@ -503,5 +553,6 @@ fn row_to_view(row: &sqlx::postgres::PgRow, can_manage: bool) -> ClubGameSchedul
         out_count: row.get("out_count"),
         viewer_rsvp: row.get("viewer_rsvp"),
         can_manage,
+        invite_code: row.get("invite_code"),
     }
 }

@@ -44,6 +44,8 @@ pub struct PersistedTableRecord {
     pub is_quick_seat: bool,
     /// Cumulative virtual play chips collected into the Club Pool for this table.
     pub club_pool_collected: u64,
+    /// Serialized `Vec<u64>` of delegated per-table co-host user IDs.
+    pub co_host_user_ids_json: serde_json::Value,
 }
 
 /// Durable per-table player session accounting record.
@@ -240,8 +242,8 @@ impl PgTableRepo {
         };
         sqlx::query(
             "INSERT INTO active_tables
-             (table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, is_quick_seat)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             (table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, is_quick_seat, co_host_user_ids_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (table_id) DO NOTHING",
         )
         .bind(rec.table_id.0 as i64)
@@ -255,6 +257,7 @@ impl PgTableRepo {
         .bind(cfg_val)
         .bind(rec.created_at_ms as i64)
         .bind(rec.is_quick_seat)
+        .bind(&rec.co_host_user_ids_json)
         .execute(&self.pool)
         .await
         .map_err(|e| format!("pg save active_table: {e}"))?;
@@ -264,7 +267,7 @@ impl PgTableRepo {
     /// List all persisted active tables ordered by creation time (used on server boot).
     pub async fn list_tables(&self) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected, co_host_user_ids_json
              FROM active_tables
              WHERE status = 'Active'
              ORDER BY created_at_ms ASC",
@@ -282,7 +285,7 @@ impl PgTableRepo {
         limit: i64,
     ) -> Result<Vec<PersistedTableRecord>, String> {
         let rows = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected, co_host_user_ids_json
              FROM active_tables
              WHERE status = 'Terminated'
              ORDER BY COALESCE(terminated_at_ms, created_at_ms) DESC
@@ -302,7 +305,7 @@ impl PgTableRepo {
         table_id: TableId,
     ) -> Result<Option<PersistedTableRecord>, String> {
         let row = sqlx::query(
-            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected
+            "SELECT table_id, table_name, club_id, owner_id, launched_by, tier, region, room_code, config_json, created_at_ms, status, terminated_at_ms, pending_terminate, pending_chip_requests_json, next_chip_request_id, is_quick_seat, club_pool_collected, co_host_user_ids_json
              FROM active_tables
              WHERE table_id = $1",
         )
@@ -360,7 +363,7 @@ impl PgTableRepo {
             "SELECT t.table_id, t.table_name, t.club_id, t.owner_id, t.launched_by,
                     t.tier, t.region, t.room_code, t.config_json, t.created_at_ms,
                     t.status, t.terminated_at_ms, t.pending_terminate,
-                    t.pending_chip_requests_json, t.next_chip_request_id, t.is_quick_seat, t.club_pool_collected,
+                    t.pending_chip_requests_json, t.next_chip_request_id, t.is_quick_seat, t.club_pool_collected, t.co_host_user_ids_json,
                     COALESCE(s.player_count, 0)::BIGINT AS player_count,
                     COALESCE(s.total_buy_in, 0)::BIGINT AS total_buy_in,
                     COALESCE(s.total_chips_out, 0)::BIGINT AS total_chips_out,
@@ -429,6 +432,9 @@ impl PgTableRepo {
         let next_chip_request_id: i64 = row.try_get("next_chip_request_id").unwrap_or(1);
         let is_quick_seat: bool = row.try_get("is_quick_seat").unwrap_or(false);
         let club_pool_collected: i64 = row.try_get("club_pool_collected").unwrap_or(0);
+        let co_host_user_ids_json: serde_json::Value = row
+            .try_get("co_host_user_ids_json")
+            .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
 
         let cfg_dto: TableConfigDto =
             serde_json::from_value(cfg_val).map_err(|e| format!("decode config_json: {e}"))?;
@@ -454,6 +460,7 @@ impl PgTableRepo {
             next_chip_request_id: next_chip_request_id.max(1) as u64,
             is_quick_seat,
             club_pool_collected: club_pool_collected.max(0) as u64,
+            co_host_user_ids_json,
         })
     }
 
@@ -502,6 +509,23 @@ impl PgTableRepo {
         .execute(&self.pool)
         .await
         .map_err(|e| format!("pg update_club_pool_collected: {e}"))?;
+        Ok(())
+    }
+
+    /// Persist updated delegated per-table co-host user IDs for `table_id`.
+    pub async fn update_co_hosts(
+        &self,
+        table_id: TableId,
+        co_host_user_ids_json: serde_json::Value,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE active_tables SET co_host_user_ids_json = $2 WHERE table_id = $1",
+        )
+        .bind(table_id.0 as i64)
+        .bind(co_host_user_ids_json)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("pg update_co_hosts: {e}"))?;
         Ok(())
     }
 

@@ -224,6 +224,25 @@ pub enum AuthError {
     InvalidPhoneNumber(String),
     /// Display name is invalid (e.g., empty or out of bounds).
     InvalidDisplayName(String),
+    /// Desired display name is already claimed by another player.
+    DisplayNameTaken {
+        /// Up to 3 currently available alternative display names.
+        suggestions: Vec<String>,
+    },
+    /// Desired display name is reserved for platform staff, system, or brand protection.
+    DisplayNameReserved {
+        /// Human-readable reason.
+        reason: String,
+        /// Up to 3 currently available alternative display names.
+        suggestions: Vec<String>,
+    },
+    /// User attempted a manual rename before the 30-day cooldown elapsed.
+    DisplayNameCooldown {
+        /// Seconds remaining until the next manual rename is allowed.
+        retry_after_secs: u64,
+        /// Epoch seconds when the next manual rename is allowed.
+        next_allowed_at_secs: u64,
+    },
     /// Indian `+91` OTP delivery requires valid DLT entity, sender, and template IDs.
     DltConfigurationMissing(String),
     /// SMS delivery failed at the provider boundary.
@@ -282,7 +301,11 @@ impl AuthError {
             | Self::InvalidOidcToken(_) => 401,
             Self::AgeVerificationRequired | Self::AccountSuspended { .. } => 403,
             Self::UserNotFound(_) | Self::DeepLinkNotFound | Self::GrievanceNotFound(_) => 404,
-            Self::ProviderAlreadyBound | Self::DeepLinkAlreadyConsumed => 409,
+            Self::ProviderAlreadyBound
+            | Self::DeepLinkAlreadyConsumed
+            | Self::DisplayNameTaken { .. }
+            | Self::DisplayNameReserved { .. }
+            | Self::DisplayNameCooldown { .. } => 409,
             Self::DeepLinkExpired | Self::OtpChallengeExpired => 410,
             Self::OtpRateLimited { .. } | Self::OtpLockedOut { .. } => 429,
             Self::SmsDeliveryFailed(_) => 502,
@@ -312,6 +335,9 @@ impl AuthError {
             Self::UserNotFound(_) => "UserNotFound",
             Self::InvalidPhoneNumber(_) => "InvalidPhoneNumber",
             Self::InvalidDisplayName(_) => "InvalidDisplayName",
+            Self::DisplayNameTaken { .. } => "DisplayNameTaken",
+            Self::DisplayNameReserved { .. } => "DisplayNameReserved",
+            Self::DisplayNameCooldown { .. } => "DisplayNameCooldown",
             Self::DltConfigurationMissing(_) => "DltConfigurationMissing",
             Self::SmsDeliveryFailed(_) => "SmsDeliveryFailed",
             Self::OtpRateLimited { .. } => "OtpRateLimited",
@@ -348,6 +374,16 @@ impl fmt::Display for AuthError {
             Self::UserNotFound(uid) => write!(f, "user not found: {uid}"),
             Self::InvalidPhoneNumber(msg) => write!(f, "invalid phone number: {msg}"),
             Self::InvalidDisplayName(msg) => write!(f, "invalid display name: {msg}"),
+            Self::DisplayNameTaken { .. } => {
+                write!(f, "that player name is already taken")
+            }
+            Self::DisplayNameReserved { reason, .. } => write!(f, "reserved display name: {reason}"),
+            Self::DisplayNameCooldown {
+                retry_after_secs, ..
+            } => write!(
+                f,
+                "player name rename cooldown active; retry after {retry_after_secs}s"
+            ),
             Self::DltConfigurationMissing(msg) => write!(f, "missing DLT configuration: {msg}"),
             Self::SmsDeliveryFailed(msg) => write!(f, "SMS delivery failed: {msg}"),
             Self::OtpRateLimited { retry_after_secs } => {

@@ -543,6 +543,7 @@ fn auto_table_name_generation_and_roe_variant_over_http_and_ws() {
     handle.shutdown();
 }
 
+
 #[test]
 fn buyin_reload_approval_notifications_and_table_resumed_e2e() {
     let (auth, sms, _clubs, billing, notifs, handle) = setup_env();
@@ -818,6 +819,7 @@ fn buyin_reload_approval_notifications_and_table_resumed_e2e() {
     handle.shutdown();
 }
 
+
 #[test]
 fn hand_replay_is_restricted_to_participants_and_does_not_leak_seeds() {
     let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
@@ -1066,6 +1068,7 @@ fn shared_hand_html_landing_and_public_replay_endpoint() {
 
     handle.shutdown();
 }
+
 
 #[test]
 fn pre_actions_owner_redaction_zero_leak_auto_clear_and_call_any_over_ws() {
@@ -1462,6 +1465,7 @@ fn pre_actions_owner_redaction_zero_leak_auto_clear_and_call_any_over_ws() {
     handle.shutdown();
 }
 
+
 #[test]
 fn executed_pre_action_never_triggers_timeout_sitout_notice_even_with_sitout_next_hand() {
     let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
@@ -1641,6 +1645,7 @@ fn executed_pre_action_never_triggers_timeout_sitout_notice_even_with_sitout_nex
     handle.shutdown();
 }
 
+
 #[test]
 fn pre_action_short_stack_all_in_and_showdown_rejection_over_ws() {
     let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
@@ -1819,6 +1824,7 @@ fn pre_action_short_stack_all_in_and_showdown_rejection_over_ws() {
 
     handle.shutdown();
 }
+
 
 fn make_completed_hand(
     hand_id: u64,
@@ -2077,6 +2083,746 @@ fn hand_bookmarks_end_to_end_auth_and_50_cap() {
     );
     assert_eq!(st, 200);
     assert_eq!(shared_replay["bookmarked"], false);
+
+    handle.shutdown();
+}
+
+
+#[test]
+fn table_host_cohost_and_floor_auth_end_to_end() {
+    let (auth, sms, clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+    let (owner_uid, _owner_jwt) = create_verified_user(&auth, &sms, "+15550009201", "Owner");
+    let (host_uid, host_jwt) = create_verified_user(&auth, &sms, "+15550009202", "HostMember");
+    let (cohost_uid, cohost_jwt) = create_verified_user(&auth, &sms, "+15550009203", "CoHostMember");
+    let (player_uid, player_jwt) = create_verified_user(&auth, &sms, "+15550009204", "PlayerMember");
+    let (outsider_uid, _outsider_jwt) =
+        create_verified_user(&auth, &sms, "+15550009205", "Outsider");
+    billing.seed_balance(poker_billing::UserId::from(owner_uid.0.to_string()), 10_000);
+    billing.seed_balance(poker_billing::UserId::from(host_uid.0.to_string()), 10_000);
+    billing.seed_balance(poker_billing::UserId::from(player_uid.0.to_string()), 10_000);
+
+    // Create club with allow_members_to_host = true so a regular Member launches the table.
+    let (club, invite) =
+        block_on(clubs.create_club(owner_uid, "Host Auth Club", "Owner")).unwrap();
+    let club_id = club.club_id;
+    let mut guardrails = club.guardrails.clone();
+    guardrails.allow_members_to_host = true;
+    clubs
+        .update_guardrails(club_id, owner_uid, guardrails)
+        .unwrap();
+    for (uid, name) in [
+        (host_uid, "HostMember"),
+        (cohost_uid, "CoHostMember"),
+        (player_uid, "PlayerMember"),
+    ] {
+        let _ = block_on(clubs.redeem_invite(&invite.code, uid, name)).unwrap();
+        clubs.approve_member(club_id, owner_uid, uid).unwrap();
+    }
+
+    // 1. Regular Member launches a club table -> becomes primary host + funding owner.
+    let (st, created) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&host_jwt),
+        Some(&format!(
+            r#"{{
+                "club_id": {},
+                "table_name": "Member Hosted Table",
+                "variant": "nlh",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 100,
+                "max_buyin": 5000
+            }}"#,
+            club_id.0
+        )),
+    );
+    assert_eq!(st, 201, "member launch table failed: {created}");
+    let tid_u64 = created["table_id"].as_u64().unwrap();
+    let tid = TableId(tid_u64);
+
+    // Host gets can_manage_floor, can_manage_co_hosts, can_terminate.
+    let (st, host_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(host_view["can_manage_floor"], true);
+    assert_eq!(host_view["can_manage_co_hosts"], true);
+    assert_eq!(host_view["can_terminate"], true);
+
+    // Seat host, cohost, and player on the table.
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/seat"),
+        Some(&host_jwt),
+        Some(r#"{"seat": 0, "buyin": 1000}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/seat"),
+        Some(&cohost_jwt),
+        Some(r#"{"seat": 1, "buyin": 1000}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/seat"),
+        Some(&player_jwt),
+        Some(r#"{"seat": 2, "buyin": 1000}"#),
+    );
+    assert_eq!(st, 200);
+
+    let mut host_ws = WsClient::connect(addr);
+    host_ws.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: tid_u64.to_string(),
+        auth_jwt: host_jwt.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let mut cohost_ws = WsClient::connect(addr);
+    cohost_ws.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: tid_u64.to_string(),
+        auth_jwt: cohost_jwt.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let mut player_ws = WsClient::connect(addr);
+    player_ws.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: tid_u64.to_string(),
+        auth_jwt: player_jwt.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = host_ws.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    let _ = cohost_ws.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    let _ = player_ws.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+
+    // Host Member can pause & resume over WS (Option B!).
+    host_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Host break".into(),
+        })),
+    }));
+    let _ = host_ws
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.is_paused));
+    host_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: false,
+            reason: String::new(),
+        })),
+    }));
+    let _ = host_ws
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if !s.is_paused));
+
+    // 2. Non-host regular Member gets false flags and an explicit WS ModerationNotice (never silent).
+    let (st, player_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&player_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(player_view["can_manage_floor"], false);
+    assert_eq!(player_view["can_manage_co_hosts"], false);
+    assert_eq!(player_view["can_terminate"], false);
+
+    player_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Unauthorized".into(),
+        })),
+    }));
+    let _denied = player_ws.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::Moderation(ref m))
+            })) if m.message.contains("floor controls")
+        )
+    });
+    assert!(!handle.project_table_view(tid, None).unwrap().paused);
+
+    // Outsider cannot be promoted to Co-Host on a club table.
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/co-hosts"),
+        Some(&host_jwt),
+        Some(&format!(r#"{{"user_id": {}}}"#, outsider_uid.0)),
+    );
+    assert_eq!(st, 400);
+
+    // 3. Host promotes CoHostMember -> broadcasts Co-Host notice & unlocks floor controls only.
+    let (st, promoted) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/co-hosts"),
+        Some(&host_jwt),
+        Some(&format!(r#"{{"user_id": {}}}"#, cohost_uid.0)),
+    );
+    assert_eq!(st, 200, "promote co-host failed: {promoted}");
+    assert_eq!(promoted["is_co_host"], true);
+    assert_eq!(
+        promoted["co_host_user_ids"],
+        serde_json::json!([cohost_uid.0])
+    );
+    let _ = cohost_ws.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::Moderation(ref m))
+            })) if m.message.contains("Co-Host")
+        )
+    });
+
+    let (st, cohost_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&cohost_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(cohost_view["can_manage_floor"], true);
+    assert_eq!(cohost_view["can_manage_co_hosts"], false);
+    assert_eq!(cohost_view["can_terminate"], false);
+    assert_eq!(
+        cohost_view["co_host_user_ids"],
+        serde_json::json!([cohost_uid.0])
+    );
+
+    // 4. Co-Host can WS Pause/Resume and update rules, but CANNOT terminate or promote others.
+    cohost_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Co-host break".into(),
+        })),
+    }));
+    let _ = cohost_ws
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if s.is_paused));
+    cohost_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: false,
+            reason: String::new(),
+        })),
+    }));
+    let _ = cohost_ws
+        .recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(ref s)) if !s.is_paused));
+
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/rules"),
+        Some(&cohost_jwt),
+        Some(r#"{"allow_rabbit_hunt": false}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, _) = send_http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&cohost_jwt),
+        None,
+    );
+    assert_eq!(st, 403);
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid_u64}/co-hosts"),
+        Some(&cohost_jwt),
+        Some(&format!(r#"{{"user_id": {}}}"#, player_uid.0)),
+    );
+    assert_eq!(st, 403);
+
+    // 5. Removing Co-Host revokes floor access immediately.
+    let (st, revoked) = send_http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/tables/{tid_u64}/co-hosts/{}", cohost_uid.0),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(revoked["is_co_host"], false);
+    assert_eq!(revoked["co_host_user_ids"], serde_json::json!([]));
+    let (st, cohost_after) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&cohost_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(cohost_after["can_manage_floor"], false);
+    cohost_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Revoked".into(),
+        })),
+    }));
+    let _revoked_notice = cohost_ws.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::Moderation(ref m))
+            })) if m.message.contains("floor controls")
+        )
+    });
+
+    // 6. Banned former launcher immediately loses floor/terminate/co-host access.
+    clubs
+        .ban_member(club_id, owner_uid, host_uid, "Test ban")
+        .unwrap();
+    host_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Banned".into(),
+        })),
+    }));
+    let _banned_notice = host_ws.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::Moderation(ref m))
+            })) if m.message.contains("floor controls")
+        )
+    });
+    let (st, _) = send_http_json(
+        addr,
+        "DELETE",
+        &format!("/v1/tables/{tid_u64}"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st, 403);
+
+    // 7. Quick Seat table returns can_manage_floor=false and denies WS floor commands.
+    let (st, qs) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/quick-seat",
+        Some(&player_jwt),
+        Some(r#"{"variant": "NLH", "max_seats": 6}"#),
+    );
+    assert_eq!(st, 201, "quick seat create failed: {qs}");
+    let qs_tid = qs["table_id"].as_u64().unwrap();
+    let (st, qs_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{qs_tid}"),
+        Some(&player_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(qs_view["can_manage_floor"], false);
+    assert_eq!(qs_view["can_manage_co_hosts"], false);
+    let mut qs_ws = WsClient::connect(addr);
+    qs_ws.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: qs_tid.to_string(),
+        auth_jwt: player_jwt.clone(),
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let _ = qs_ws.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    qs_ws.send_envelope(ClientPayload::FloorCmd(FloorCommand {
+        command: Some(FloorControlKind::Pause(PauseTable {
+            paused: true,
+            reason: "Quick seat pause".into(),
+        })),
+    }));
+    let _qs_denied = qs_ws.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Notice(SessionNotice {
+                notice: Some(SessionNoticeKind::Moderation(ref m))
+            })) if m.message.contains("Quick Seat")
+        )
+    });
+
+    handle.shutdown();
+}
+
+fn send_http_raw_ua(
+    addr: SocketAddr,
+    path: &str,
+    user_agent: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect raw");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let ua_hdr = user_agent
+        .map(|ua| format!("User-Agent: {ua}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{ua_hdr}Connection: close\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body.to_owned())
+}
+
+#[test]
+fn global_display_name_uniqueness_cooldown_seated_guard_and_suggestions() {
+    let (auth, sms, _clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+
+    // 1. First-time signup collision auto-disambiguates cleanly without failing.
+    let (u1_uid, u1_jwt) = create_verified_user(&auth, &sms, "+15550009301", "Alex");
+    let (u2_uid, u2_jwt) = create_verified_user(&auth, &sms, "+15550009302", "Alex");
+    let u1_name = auth.get_account(u1_uid).unwrap().display_name;
+    let u2_name = auth.get_account(u2_uid).unwrap().display_name;
+    assert_eq!(u1_name, "Alex");
+    assert_eq!(u2_name, "Alex 2");
+
+    // 2. Availability check rejects exact, space-collapsed, Cyrillic confusable, and reserved names.
+    for taken in ["Alex", "a l e x", "Аlеx", "Ace Kicker", "Admin"] {
+        let encoded = taken.replace(' ', "%20");
+        let (st, chk) = send_http_json(
+            addr,
+            "GET",
+            &format!("/v1/users/me/display-name/check?name={encoded}"),
+            Some(&u2_jwt),
+            None,
+        );
+        assert_eq!(st, 200, "check failed for {taken}: {chk}");
+        assert_eq!(chk["available"], false, "expected unavailable for {taken}: {chk}");
+        let suggestions = chk["suggestions"].as_array().expect("suggestions array");
+        assert!(
+            !suggestions.is_empty() && suggestions.len() <= 3,
+            "expected 1..=3 suggestions for {taken}: {chk}"
+        );
+    }
+
+    // Check own name & casing polish remain available.
+    let (st, own_chk) = send_http_json(
+        addr,
+        "GET",
+        "/v1/users/me/display-name/check?name=alex%202",
+        Some(&u2_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(own_chk["available"], true);
+
+    // 3. Seated-at-live-table guard blocks canonical rename while allowing avatar-only edits.
+    billing.seed_balance(poker_billing::UserId::from(u2_uid.0.to_string()), 10_000);
+    let (st, table) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&u2_jwt),
+        Some(r#"{"table_name":"Name Guard Table","variant":"nlh","max_seats":6,"small_blind":5,"big_blind":10,"min_buyin":100,"max_buyin":2000}"#),
+    );
+    assert_eq!(st, 201, "create standalone failed: {table}");
+    let tid = table["table_id"].as_u64().unwrap();
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/seat"),
+        Some(&u2_jwt),
+        Some(r#"{"seat":0,"buyin":500}"#),
+    );
+    assert_eq!(st, 200);
+
+    let (st, seated_err) = send_http_json(
+        addr,
+        "PUT",
+        "/v1/users/me/profile",
+        Some(&u2_jwt),
+        Some(r#"{"display_name":"RiverTitan"}"#),
+    );
+    assert_eq!(st, 409, "seated rename must be blocked: {seated_err}");
+    assert_eq!(seated_err["code"], "seated_at_active_table");
+
+    // Avatar-only update stays allowed while seated.
+    let (st, avatar_ok) = send_http_json(
+        addr,
+        "PUT",
+        "/v1/users/me/profile",
+        Some(&u2_jwt),
+        Some(r#"{"avatar_id":"shark"}"#),
+    );
+    assert_eq!(st, 200, "avatar update while seated failed: {avatar_ok}");
+    assert_eq!(avatar_ok["avatar_id"], "shark");
+
+    // Stand up -> rename rules take over cleanly.
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{tid}/stand"),
+        Some(&u2_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+
+    // 4. Rejects duplicate / confusable with 409 + suggestions.
+    let (st, dup_err) = send_http_json(
+        addr,
+        "PUT",
+        "/v1/users/me/profile",
+        Some(&u2_jwt),
+        Some(r#"{"display_name":"A l e x"}"#),
+    );
+    assert_eq!(st, 409, "duplicate rename must fail: {dup_err}");
+    assert_eq!(dup_err["code"], "display_name_taken");
+    assert_eq!(dup_err["suggestions"].as_array().unwrap().len(), 3);
+
+    // 5. First free rename succeeds and consumes free_rename_available.
+    let (st, renamed) = send_http_json(
+        addr,
+        "PUT",
+        "/v1/users/me/profile",
+        Some(&u2_jwt),
+        Some(r#"{"display_name":"RiverTitan"}"#),
+    );
+    assert_eq!(st, 200, "first free rename failed: {renamed}");
+    assert_eq!(renamed["display_name"], "RiverTitan");
+    assert_eq!(renamed["free_rename_available"], false);
+    assert!(renamed["rename_cooldown_remaining_secs"].as_u64().unwrap() > 0);
+
+    // 6. Immediate second canonical rename hits 30-day cooldown.
+    let (st, cd_err) = send_http_json(
+        addr,
+        "PUT",
+        "/v1/users/me/profile",
+        Some(&u2_jwt),
+        Some(r#"{"display_name":"VelvetFox"}"#),
+    );
+    assert_eq!(st, 409, "cooldown must block second rename: {cd_err}");
+    assert_eq!(cd_err["code"], "display_name_cooldown");
+    assert!(cd_err["retry_after_secs"].as_u64().unwrap() > 29 * 86_400);
+
+    // 7. Casing/spacing tweak of own canonical name still passes during cooldown.
+    let (st, polish_ok) = send_http_json(
+        addr,
+        "PUT",
+        "/v1/users/me/profile",
+        Some(&u2_jwt),
+        Some(r#"{"display_name":"river_titan"}"#),
+    );
+    assert_eq!(st, 200, "own canonical polish failed: {polish_ok}");
+    assert_eq!(polish_ok["display_name"], "River Titan");
+
+    // 8. Profile endpoint exposes additive cooldown metadata.
+    let (st, me) = send_http_json(addr, "GET", "/v1/users/me", Some(&u1_jwt), None);
+    assert_eq!(st, 200);
+    assert_eq!(me["free_rename_available"], true);
+    assert_eq!(me["rename_cooldown_remaining_secs"], 0);
+
+    handle.shutdown();
+}
+
+#[test]
+fn schedule_invite_link_aasa_og_rsvp_auto_join_and_pending_queue() {
+    let (auth, sms, clubs, _billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+
+    let (owner_uid, owner_jwt) = create_verified_user(&auth, &sms, "+15550009401", "SchedOwner");
+    let (_guest1_uid, guest1_jwt) =
+        create_verified_user(&auth, &sms, "+15550009402", "GuestAuto");
+    let (_guest2_uid, guest2_jwt) =
+        create_verified_user(&auth, &sms, "+15550009403", "GuestPend");
+    let (_guest3_uid, guest3_jwt) =
+        create_verified_user(&auth, &sms, "+15550009404", "GuestOut");
+    let (banned_uid, banned_jwt) =
+        create_verified_user(&auth, &sms, "+15550009405", "GuestBanned");
+
+    // 1. AASA includes /game/* universal link path.
+    let (st, aasa) = send_http_json(
+        addr,
+        "GET",
+        "/.well-known/apple-app-site-association",
+        None,
+        None,
+    );
+    assert_eq!(st, 200);
+    let components = aasa["applinks"]["details"][0]["components"]
+        .as_array()
+        .expect("aasa components");
+    assert!(
+        components.iter().any(|c| c["/"] == "/game/*"),
+        "missing /game/* in AASA: {aasa}"
+    );
+
+    // 2. Club with auto_approve_join_requests = true.
+    let (club_auto, _inv_auto) =
+        block_on(clubs.create_club(owner_uid, "Auto Approve Club", "SchedOwner")).unwrap();
+    let mut g_auto = club_auto.guardrails.clone();
+    g_auto.auto_approve_join_requests = true;
+    clubs
+        .update_guardrails(club_auto.club_id, owner_uid, g_auto)
+        .unwrap();
+
+    let future_ms = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64)
+        + 3 * 3_600 * 1_000;
+    let (st, sched_auto) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/clubs/{}/schedules", club_auto.club_id.0),
+        Some(&owner_jwt),
+        Some(&format!(
+            r#"{{"title":"Friday Night NLH","variant":"NLH","small_blind":1,"big_blind":2,"max_seats":9,"scheduled_start_ms":{future_ms},"recurrence":"weekly"}}"#
+        )),
+    );
+    assert_eq!(st, 201, "create auto schedule failed: {sched_auto}");
+    let auto_code = sched_auto["schedule"]["invite_code"]
+        .as_str()
+        .expect("invite_code")
+        .to_owned();
+    assert!(
+        sched_auto["schedule"]["invite_url"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("/game/{auto_code}")),
+        "missing invite_url: {sched_auto}"
+    );
+
+    // 3. Public landing serves smart redirect script for mobile browsers, ZERO redirect JS for crawlers.
+    let (st, html_mobile) = send_http_raw_ua(
+        addr,
+        &format!("/game/{auto_code}"),
+        Some("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1"),
+    );
+    assert_eq!(st, 200);
+    assert!(html_mobile.contains("apple-itunes-app"));
+    assert!(html_mobile.contains("intent://acekicker.app/game/"));
+
+    let (st, html_crawler) = send_http_raw_ua(
+        addr,
+        &format!("/game/{auto_code}"),
+        Some("WhatsApp/2.24.1 i"),
+    );
+    assert_eq!(st, 200);
+    assert!(html_crawler.contains("og:title"));
+    assert!(!html_crawler.contains("intent://acekicker.app/game/"));
+
+    // 4. Non-member RSVP "in" on auto-approve club -> joins as Active immediately.
+    let (st, rsvp_auto) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/schedules/invite/{auto_code}/rsvp"),
+        Some(&guest1_jwt),
+        Some(r#"{"status":"in"}"#),
+    );
+    assert_eq!(st, 200, "auto rsvp failed: {rsvp_auto}");
+    assert_eq!(rsvp_auto["club_membership_status"], "Active");
+    assert_eq!(rsvp_auto["joined_club"], true);
+    assert_eq!(rsvp_auto["club_join_pending"], false);
+    assert_eq!(rsvp_auto["schedule"]["in_count"], 1);
+
+    // 5. Club with auto_approve_join_requests = false (approval required).
+    let (club_pend, _inv_pend) =
+        block_on(clubs.create_club(owner_uid, "Approval Club", "SchedOwner")).unwrap();
+    let mut g_pend = club_pend.guardrails.clone();
+    g_pend.auto_approve_join_requests = false;
+    clubs
+        .update_guardrails(club_pend.club_id, owner_uid, g_pend)
+        .unwrap();
+    clubs
+        .ban_member(club_pend.club_id, owner_uid, banned_uid, "Banned user test")
+        .unwrap();
+
+    let (st, sched_pend) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/clubs/{}/schedules", club_pend.club_id.0),
+        Some(&owner_jwt),
+        Some(&format!(
+            r#"{{"title":"Saturday Private Game","variant":"PLO4","small_blind":2,"big_blind":5,"max_seats":6,"scheduled_start_ms":{future_ms},"recurrence":"once"}}"#
+        )),
+    );
+    assert_eq!(st, 201, "create approval schedule failed: {sched_pend}");
+    let pend_code = sched_pend["schedule"]["invite_code"]
+        .as_str()
+        .expect("invite_code")
+        .to_owned();
+
+    // GET invite detail shows auto_approve_join_requests = false.
+    let (st, detail) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/schedules/invite/{pend_code}"),
+        Some(&guest2_jwt),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(detail["auto_approve_join_requests"], false);
+    assert_eq!(detail["club_membership_status"], "none");
+
+    // Non-member RSVP "in" -> queued as Pending + RSVP saved.
+    let (st, rsvp_pend) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/schedules/invite/{pend_code}/rsvp"),
+        Some(&guest2_jwt),
+        Some(r#"{"status":"in"}"#),
+    );
+    assert_eq!(st, 200, "pending rsvp failed: {rsvp_pend}");
+    assert_eq!(rsvp_pend["club_membership_status"], "Pending");
+    assert_eq!(rsvp_pend["joined_club"], false);
+    assert_eq!(rsvp_pend["club_join_pending"], true);
+    assert_eq!(rsvp_pend["schedule"]["in_count"], 1);
+
+    // Non-member RSVP "out" -> does NOT join club.
+    let (st, rsvp_out) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/schedules/invite/{pend_code}/rsvp"),
+        Some(&guest3_jwt),
+        Some(r#"{"status":"out"}"#),
+    );
+    assert_eq!(st, 200, "out rsvp failed: {rsvp_out}");
+    assert_eq!(rsvp_out["club_membership_status"], "none");
+    assert_eq!(rsvp_out["joined_club"], false);
+    assert_eq!(rsvp_out["club_join_pending"], false);
+
+    // Banned member gets 403 on both GET and POST RSVP.
+    let (st, _) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/schedules/invite/{pend_code}"),
+        Some(&banned_jwt),
+        None,
+    );
+    assert_eq!(st, 403);
+    let (st, _) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/schedules/invite/{pend_code}/rsvp"),
+        Some(&banned_jwt),
+        Some(r#"{"status":"in"}"#),
+    );
+    assert_eq!(st, 403);
 
     handle.shutdown();
 }

@@ -5,9 +5,12 @@ use std::sync::Mutex;
 
 use poker_auth::crypto::{generate_opaque_token, hex_encode, hmac_sha256, sha256};
 use poker_auth::{
-    sign_jwt, verify_jwt, AppleRevocationEvent, AppleRevocationEventType, AuthClaims, AuthError,
-    AuthPort, BoxFuture, Clock, ConnId, JwtConfig, SystemClock, TableId, Timestamp, TokenPair,
-    UserId,
+    candidate_name_suggestions, canonical_player_name_key, is_reserved_player_name,
+    normalize_player_name, sanitize_signup_display_name, sign_jwt, verify_jwt,
+    AppleRevocationEvent, AppleRevocationEventType, AuthClaims, AuthError, AuthPort, BoxFuture,
+    Clock, ConnId, DisplayNameCheckResult, JwtConfig, ModerationFilter, SystemClock, TableId,
+    Timestamp, TokenPair, UserId, UserProfileMeta, DISPLAY_NAME_RENAME_COOLDOWN_SECS,
+    MAX_PLAYER_NAME_LEN, MIN_PLAYER_NAME_LEN,
 };
 use sqlx::{PgPool, Row};
 
@@ -342,6 +345,11 @@ impl PgAuthRepo {
             }
         }
 
+        sqlx::query("SELECT pg_advisory_xact_lock(1112231244)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg lock signup: {e}")))?;
+
         let next_row = sqlx::query("SELECT COALESCE(MAX(user_id), 0) + 1 AS next_id FROM users")
             .fetch_one(&mut *tx)
             .await
@@ -349,13 +357,26 @@ impl PgAuthRepo {
         let new_uid: i64 = next_row
             .try_get("next_id")
             .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get next_id: {e}")))?;
+        let sanitized_signup = sanitize_signup_display_name(
+            display_name,
+            (new_uid as u64) ^ now_secs.as_secs(),
+        );
+        let unique_display_name: String =
+            sqlx::query_scalar("SELECT resolve_unique_display_name($1, $2)")
+                .bind(new_uid)
+                .bind(&sanitized_signup)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg resolve unique display_name: {e}"))
+                })?;
 
         sqlx::query(
-            "INSERT INTO users (user_id, display_name, age_verified_18_plus, globally_suspended, identity_tombstoned, created_at_secs)
-             VALUES ($1, $2, FALSE, FALSE, $4, $3)",
+            "INSERT INTO users (user_id, display_name, age_verified_18_plus, globally_suspended, identity_tombstoned, free_rename_available, created_at_secs)
+             VALUES ($1, $2, FALSE, FALSE, $4, TRUE, $3)",
         )
         .bind(new_uid)
-        .bind(display_name)
+        .bind(&unique_display_name)
         .bind(now_secs.as_secs() as i64)
         .bind(is_tombstoned)
         .execute(&mut *tx)
@@ -509,52 +530,410 @@ impl PgAuthRepo {
         Ok(())
     }
 
-    /// Update a user's `display_name` and/or preset `avatar_id`, returning the resulting `(display_name, avatar_id)`.
+    /// Fetch profile metadata including rename cooldown status for an existing user.
+    pub async fn get_user_profile_meta_pg(
+        &self,
+        user_id: UserId,
+    ) -> Result<UserProfileMeta, AuthError> {
+        let now_secs = SystemClock.now().as_secs();
+        let row = sqlx::query(
+            "SELECT display_name, age_verified_18_plus, avatar_id, last_display_name_change_at_secs, free_rename_available
+             FROM users WHERE user_id = $1",
+        )
+        .bind(user_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg get profile meta: {e}")))?;
+
+        let Some(row) = row else {
+            return Err(AuthError::UserNotFound(user_id));
+        };
+        let display_name: String = row
+            .try_get("display_name")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg display_name: {e}")))?;
+        let age_verified_18_plus: bool = row
+            .try_get("age_verified_18_plus")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg age col: {e}")))?;
+        let avatar_id: Option<String> = row
+            .try_get("avatar_id")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg avatar_id col: {e}")))?;
+        let last_change: Option<i64> = row
+            .try_get("last_display_name_change_at_secs")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg last_change col: {e}")))?;
+        let free_rename_available: bool = row
+            .try_get("free_rename_available")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg free_rename col: {e}")))?;
+
+        let (rename_cooldown_remaining_secs, next_rename_available_at_secs) =
+            if free_rename_available {
+                (0, None)
+            } else if let Some(last) = last_change.filter(|&v| v > 0) {
+                let allowed = (last as u64).saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
+                if now_secs < allowed {
+                    (allowed - now_secs, Some(allowed))
+                } else {
+                    (0, None)
+                }
+            } else {
+                (0, None)
+            };
+
+        Ok(UserProfileMeta {
+            display_name,
+            age_verified_18_plus,
+            avatar_id,
+            free_rename_available,
+            rename_cooldown_remaining_secs,
+            next_rename_available_at_secs,
+        })
+    }
+
+    async fn available_name_suggestions_pg(
+        &self,
+        user_id: UserId,
+        base: &str,
+        seed: u64,
+    ) -> Result<Vec<String>, AuthError> {
+        let mod_filter = ModerationFilter::new();
+        let mut candidates = Vec::new();
+        let mut keys = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for cand in candidate_name_suggestions(base, seed) {
+            let key = canonical_player_name_key(&cand);
+            if key.is_empty()
+                || is_reserved_player_name(&cand)
+                || mod_filter.contains_profanity(&cand)
+                || !seen.insert(key.clone())
+            {
+                continue;
+            }
+            candidates.push(cand);
+            keys.push(key);
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let taken_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT canonical_name_key(display_name)
+             FROM users
+             WHERE user_id <> $1
+               AND canonical_name_key(display_name) = ANY($2)",
+        )
+        .bind(user_id.0 as i64)
+        .bind(&keys)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg check suggestions: {e}")))?;
+        let taken_set: std::collections::HashSet<String> = taken_keys.into_iter().collect();
+
+        let mut out = Vec::with_capacity(3);
+        for (cand, key) in candidates.into_iter().zip(keys.into_iter()) {
+            if !taken_set.contains(&key) {
+                out.push(cand);
+                if out.len() == 3 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Check whether `raw_candidate` is valid, not reserved, and globally available.
+    pub async fn check_display_name_availability_pg(
+        &self,
+        user_id: UserId,
+        raw_candidate: &str,
+    ) -> Result<DisplayNameCheckResult, AuthError> {
+        let seed = user_id.0 ^ SystemClock.now().as_secs();
+        if raw_candidate.chars().any(char::is_control) {
+            return Ok(DisplayNameCheckResult {
+                available: false,
+                normalized: String::new(),
+                reason: Some("Display name contains invalid control characters.".to_owned()),
+                suggestions: self
+                    .available_name_suggestions_pg(user_id, "Player", seed)
+                    .await?,
+            });
+        }
+        let Some(normalized) = normalize_player_name(raw_candidate) else {
+            return Ok(DisplayNameCheckResult {
+                available: false,
+                normalized: String::new(),
+                reason: Some(format!(
+                    "Display name must be {MIN_PLAYER_NAME_LEN} to {MAX_PLAYER_NAME_LEN} letters or numbers."
+                )),
+                suggestions: self
+                    .available_name_suggestions_pg(user_id, "Player", seed)
+                    .await?,
+            });
+        };
+        if normalized.chars().count() < MIN_PLAYER_NAME_LEN {
+            return Ok(DisplayNameCheckResult {
+                available: false,
+                normalized,
+                reason: Some(format!(
+                    "Display name must be at least {MIN_PLAYER_NAME_LEN} characters."
+                )),
+                suggestions: self
+                    .available_name_suggestions_pg(user_id, "Player", seed)
+                    .await?,
+            });
+        }
+        if ModerationFilter::new().contains_profanity(&normalized) {
+            return Ok(DisplayNameCheckResult {
+                available: false,
+                normalized,
+                reason: Some("Display name contains disallowed words.".to_owned()),
+                suggestions: self
+                    .available_name_suggestions_pg(user_id, "Player", seed)
+                    .await?,
+            });
+        }
+        if is_reserved_player_name(&normalized) {
+            return Ok(DisplayNameCheckResult {
+                available: false,
+                normalized,
+                reason: Some("That player name is reserved.".to_owned()),
+                suggestions: self
+                    .available_name_suggestions_pg(user_id, "Player", seed)
+                    .await?,
+            });
+        }
+        let key = canonical_player_name_key(&normalized);
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM users
+                WHERE user_id <> $1
+                  AND canonical_name_key(display_name) <> ''
+                  AND canonical_name_key(display_name) <> 'deleteduser'
+                  AND canonical_name_key(display_name) = $2
+            )",
+        )
+        .bind(user_id.0 as i64)
+        .bind(&key)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg check name taken: {e}")))?;
+
+        if taken {
+            let suggestions = self
+                .available_name_suggestions_pg(user_id, &normalized, seed)
+                .await?;
+            return Ok(DisplayNameCheckResult {
+                available: false,
+                normalized,
+                reason: Some("That player name is already taken.".to_owned()),
+                suggestions,
+            });
+        }
+
+        Ok(DisplayNameCheckResult {
+            available: true,
+            normalized,
+            reason: None,
+            suggestions: Vec::new(),
+        })
+    }
+
+    /// Update a user's `display_name` and/or preset `avatar_id`, enforcing global canonical
+    /// uniqueness, reserved-name guards, and the 30-day rename cooldown (waived once when
+    /// `free_rename_available` is set). Returns full [`UserProfileMeta`].
     pub async fn update_user_profile(
         &self,
         user_id: UserId,
         display_name: Option<&str>,
         update_avatar: bool,
         avatar_id: Option<&str>,
-    ) -> Result<(String, Option<String>), AuthError> {
-        let (prev_name, _, prev_avatar) = self.get_user_profile_with_avatar(user_id).await?;
-        let next_name = display_name.unwrap_or(prev_name.as_str()).to_owned();
+    ) -> Result<UserProfileMeta, AuthError> {
+        let now_secs = SystemClock.now().as_secs();
+        let seed = user_id.0 ^ now_secs;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin profile: {e}")))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock(1112231244)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg lock profile: {e}")))?;
+
+        let row = sqlx::query(
+            "SELECT display_name, age_verified_18_plus, avatar_id, last_display_name_change_at_secs, free_rename_available
+             FROM users WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user_id.0 as i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg select profile: {e}")))?;
+
+        let Some(row) = row else {
+            return Err(AuthError::UserNotFound(user_id));
+        };
+        let prev_name: String = row
+            .try_get("display_name")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg display_name: {e}")))?;
+        let age_verified_18_plus: bool = row
+            .try_get("age_verified_18_plus")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg age col: {e}")))?;
+        let prev_avatar: Option<String> = row
+            .try_get("avatar_id")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg avatar_id col: {e}")))?;
+        let mut last_change: Option<i64> = row
+            .try_get("last_display_name_change_at_secs")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg last_change col: {e}")))?;
+        let mut free_rename_available: bool = row
+            .try_get("free_rename_available")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg free_rename col: {e}")))?;
+
         let next_avatar = if update_avatar {
             avatar_id.map(str::to_owned)
         } else {
             prev_avatar
         };
 
-        let res =
-            sqlx::query("UPDATE users SET display_name = $2, avatar_id = $3 WHERE user_id = $1")
-                .bind(user_id.0 as i64)
-                .bind(&next_name)
-                .bind(next_avatar.as_deref())
-                .execute(&self.pool)
-                .await
-                .map_err(|e| {
-                    AuthError::InvalidComplianceInput(format!("pg update profile: {e}"))
-                })?;
-        if res.rows_affected() == 0 {
-            return Err(AuthError::UserNotFound(user_id));
+        let next_name = match display_name {
+            None => prev_name,
+            Some(candidate) => {
+                if candidate.chars().any(char::is_control) {
+                    return Err(AuthError::InvalidDisplayName(
+                        "Display name contains invalid control characters.".to_owned(),
+                    ));
+                }
+                let Some(clean) = normalize_player_name(candidate) else {
+                    return Err(AuthError::InvalidDisplayName(format!(
+                        "Display name must be {MIN_PLAYER_NAME_LEN} to {MAX_PLAYER_NAME_LEN} letters or numbers."
+                    )));
+                };
+                if !(MIN_PLAYER_NAME_LEN..=MAX_PLAYER_NAME_LEN).contains(&clean.chars().count()) {
+                    return Err(AuthError::InvalidDisplayName(format!(
+                        "Display name must be {MIN_PLAYER_NAME_LEN} to {MAX_PLAYER_NAME_LEN} letters or numbers."
+                    )));
+                }
+                if ModerationFilter::new().contains_profanity(&clean) {
+                    return Err(AuthError::ModerationRejected {
+                        reason: "Display name contains disallowed words.".to_owned(),
+                    });
+                }
+                if is_reserved_player_name(&clean) {
+                    drop(tx);
+                    let suggestions = self
+                        .available_name_suggestions_pg(user_id, "Player", seed)
+                        .await?;
+                    return Err(AuthError::DisplayNameReserved {
+                        reason: "That player name is reserved.".to_owned(),
+                        suggestions,
+                    });
+                }
+
+                let prev_key = canonical_player_name_key(&prev_name);
+                let next_key = canonical_player_name_key(&clean);
+                if next_key != prev_key {
+                    if !free_rename_available {
+                        if let Some(last) = last_change.filter(|&v| v > 0) {
+                            let allowed =
+                                (last as u64).saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
+                            if now_secs < allowed {
+                                return Err(AuthError::DisplayNameCooldown {
+                                    retry_after_secs: allowed - now_secs,
+                                    next_allowed_at_secs: allowed,
+                                });
+                            }
+                        }
+                    }
+
+                    let taken: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM users
+                            WHERE user_id <> $1
+                              AND canonical_name_key(display_name) <> ''
+                              AND canonical_name_key(display_name) <> 'deleteduser'
+                              AND canonical_name_key(display_name) = $2
+                        )",
+                    )
+                    .bind(user_id.0 as i64)
+                    .bind(&next_key)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        AuthError::InvalidComplianceInput(format!("pg check unique name: {e}"))
+                    })?;
+                    if taken {
+                        drop(tx);
+                        let suggestions = self
+                            .available_name_suggestions_pg(user_id, &clean, seed)
+                            .await?;
+                        return Err(AuthError::DisplayNameTaken { suggestions });
+                    }
+
+                    last_change = Some(now_secs as i64);
+                    free_rename_available = false;
+                }
+                clean
+            }
+        };
+
+        let update_res = sqlx::query(
+            "UPDATE users
+             SET display_name = $2,
+                 avatar_id = $3,
+                 last_display_name_change_at_secs = $4,
+                 free_rename_available = $5
+             WHERE user_id = $1",
+        )
+        .bind(user_id.0 as i64)
+        .bind(&next_name)
+        .bind(next_avatar.as_deref())
+        .bind(last_change)
+        .bind(free_rename_available)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(e) = update_res {
+            if let sqlx::Error::Database(db_err) = &e {
+                if db_err.code().as_deref() == Some("23505") {
+                    drop(tx);
+                    let suggestions = self
+                        .available_name_suggestions_pg(user_id, &next_name, seed)
+                        .await?;
+                    return Err(AuthError::DisplayNameTaken { suggestions });
+                }
+            }
+            return Err(AuthError::InvalidComplianceInput(format!(
+                "pg update profile: {e}"
+            )));
         }
 
-        if display_name.is_some() && next_name != prev_name {
-            let _ = sqlx::query(
-                "UPDATE club_memberships
-                 SET club_nickname = $2
-                 WHERE user_id = $1
-                   AND nickname_locked = FALSE
-                   AND (club_nickname = $3 OR club_nickname = '')",
-            )
-            .bind(user_id.0 as i64)
-            .bind(&next_name)
-            .bind(&prev_name)
-            .execute(&self.pool)
-            .await;
-        }
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg commit profile: {e}")))?;
 
-        Ok((next_name, next_avatar))
+        // Note: `trg_users_propagate_display_name` (migration 0035) propagates `display_name`
+        // into unlocked `club_memberships.club_nickname` rows via `resolve_unique_club_nickname`.
+
+        let (rename_cooldown_remaining_secs, next_rename_available_at_secs) =
+            if free_rename_available {
+                (0, None)
+            } else if let Some(last) = last_change.filter(|&v| v > 0) {
+                let allowed = (last as u64).saturating_add(DISPLAY_NAME_RENAME_COOLDOWN_SECS);
+                if now_secs < allowed {
+                    (allowed - now_secs, Some(allowed))
+                } else {
+                    (0, None)
+                }
+            } else {
+                (0, None)
+            };
+
+        Ok(UserProfileMeta {
+            display_name: next_name,
+            age_verified_18_plus,
+            avatar_id: next_avatar,
+            free_rename_available,
+            rename_cooldown_remaining_secs,
+            next_rename_available_at_secs,
+        })
     }
 
     /// Load all non-empty `(user_id, avatar_id)` mappings for startup cache hydration.
@@ -1691,6 +2070,35 @@ impl AuthPort for PgAuthRepo {
                     .ok()
                     .flatten();
             name.filter(|n| !n.trim().is_empty())
+        })
+    }
+
+    fn get_user_profile_meta<'a>(
+        &'a self,
+        user_id: UserId,
+    ) -> BoxFuture<'a, Result<UserProfileMeta, AuthError>> {
+        Box::pin(async move { self.get_user_profile_meta_pg(user_id).await })
+    }
+
+    fn check_display_name_availability<'a>(
+        &'a self,
+        user_id: UserId,
+        candidate: &'a str,
+    ) -> BoxFuture<'a, Result<DisplayNameCheckResult, AuthError>> {
+        Box::pin(async move {
+            self.check_display_name_availability_pg(user_id, candidate)
+                .await
+        })
+    }
+
+    fn update_user_display_name<'a>(
+        &'a self,
+        user_id: UserId,
+        new_display_name: &'a str,
+    ) -> BoxFuture<'a, Result<UserProfileMeta, AuthError>> {
+        Box::pin(async move {
+            self.update_user_profile(user_id, Some(new_display_name), false, None)
+                .await
         })
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use poker_auth::{AuthPort, BoxFuture, ClubId, Timestamp, UserId};
+use poker_auth::{AuthPort, BoxFuture, Clock, ClubId, SystemClock, Timestamp, UserId};
 use poker_clubs::{
     check_floor_permission, generate_club_code, normalize_club_code, ClubError, ClubGuardrails,
     ClubLaunchPermit, ClubMemberProfile, ClubMembership, ClubPort, ClubRole, FloorPermission,
@@ -383,7 +383,7 @@ impl PgClubRepo {
         };
 
         let club_row =
-            sqlx::query("SELECT name, owner_id, guardrails_json FROM clubs WHERE club_id = $1")
+            sqlx::query("SELECT name, owner_id, guardrails_json FROM clubs WHERE club_id = $1 FOR UPDATE")
                 .bind(club_id.0 as i64)
                 .fetch_optional(&mut **tx)
                 .await
@@ -445,7 +445,17 @@ impl PgClubRepo {
                 });
             }
 
-            let resolved_nick = requested_nick.unwrap_or(existing_nick);
+            let candidate_nick = requested_nick.unwrap_or(existing_nick);
+            let resolved_nick: String =
+                sqlx::query_scalar("SELECT resolve_unique_club_nickname($1, $2, $3)")
+                    .bind(club_id.0 as i64)
+                    .bind(user_id.0 as i64)
+                    .bind(&candidate_nick)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(|e| {
+                        ClubError::InvalidOperation(format!("pg resolve unique nickname: {e}"))
+                    })?;
             let next_status = if guardrails.auto_approve_join_requests {
                 "Active"
             } else {
@@ -478,7 +488,7 @@ impl PgClubRepo {
             });
         }
 
-        let resolved_nick = match requested_nick {
+        let candidate_nick = match requested_nick {
             Some(n) => n,
             None => {
                 let db_name: Option<String> =
@@ -489,15 +499,24 @@ impl PgClubRepo {
                         .map_err(|e| {
                             ClubError::InvalidOperation(format!("pg fetch user display_name: {e}"))
                         })?;
-                let candidate = db_name
+                db_name
                     .as_deref()
                     .and_then(poker_auth::normalize_player_name)
                     .unwrap_or_else(|| {
                         poker_auth::random_poker_alias(user_id.0 ^ now_secs.as_secs())
-                    });
-                candidate
+                    })
             }
         };
+        let resolved_nick: String =
+            sqlx::query_scalar("SELECT resolve_unique_club_nickname($1, $2, $3)")
+                .bind(club_id.0 as i64)
+                .bind(user_id.0 as i64)
+                .bind(&candidate_nick)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| {
+                    ClubError::InvalidOperation(format!("pg resolve unique nickname: {e}"))
+                })?;
 
         let initial_status = if guardrails.auto_approve_join_requests {
             "Active"
@@ -528,6 +547,211 @@ impl PgClubRepo {
             allow_members_to_host: guardrails.allow_members_to_host,
             show_ledger_to_all: guardrails.show_ledger_to_all,
         })
+    }
+
+    /// Ensure a user responding `"in"` or `"maybe"` to a shareable scheduled game link has a
+    /// club membership row respecting `guardrails.auto_approve_join_requests`.
+    ///
+    /// Returns `(summary, newly_joined_active, newly_queued_pending)`.
+    /// Banned members are always rejected with [`ClubError::MemberBanned`].
+    pub async fn ensure_member_for_schedule(
+        &self,
+        club_id: ClubId,
+        user_id: UserId,
+        requested_nick: Option<&str>,
+        now_secs: Timestamp,
+    ) -> Result<(UserClubSummary, bool, bool), ClubError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg begin: {e}")))?;
+
+        let club_row =
+            sqlx::query("SELECT name, owner_id, guardrails_json FROM clubs WHERE club_id = $1 FOR UPDATE")
+                .bind(club_id.0 as i64)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| ClubError::InvalidOperation(format!("pg fetch club: {e}")))?
+                .ok_or(ClubError::ClubNotFound(club_id))?;
+        let club_name: String = club_row
+            .try_get("name")
+            .map_err(|e| ClubError::InvalidOperation(format!("name col: {e}")))?;
+        let owner_id = UserId(
+            club_row
+                .try_get::<i64, _>("owner_id")
+                .map_err(|e| ClubError::InvalidOperation(format!("owner_id col: {e}")))?
+                as u64,
+        );
+        let guardrails: ClubGuardrails = club_row
+            .try_get::<serde_json::Value, _>("guardrails_json")
+            .ok()
+            .and_then(|v| serde_json::from_value::<ClubGuardrailsDto>(v).ok())
+            .map(Into::into)
+            .unwrap_or_default();
+
+        let existing = sqlx::query(
+            "SELECT role, club_nickname, status
+             FROM club_memberships
+             WHERE club_id = $1 AND user_id = $2
+             FOR UPDATE",
+        )
+        .bind(club_id.0 as i64)
+        .bind(user_id.0 as i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg fetch membership: {e}")))?;
+
+        if let Some(row) = existing {
+            let role: String = row
+                .try_get("role")
+                .map_err(|e| ClubError::InvalidOperation(format!("role col: {e}")))?;
+            let existing_nick: String = row
+                .try_get("club_nickname")
+                .map_err(|e| ClubError::InvalidOperation(format!("nick col: {e}")))?;
+            let status: String = row
+                .try_get("status")
+                .map_err(|e| ClubError::InvalidOperation(format!("status col: {e}")))?;
+            if status == "Banned" {
+                return Err(ClubError::MemberBanned(user_id));
+            }
+            if status == "Active" {
+                tx.commit()
+                    .await
+                    .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+                return Ok((
+                    UserClubSummary {
+                        club_id,
+                        name: club_name,
+                        owner_id,
+                        role,
+                        nickname: existing_nick,
+                        status: "Active".to_owned(),
+                        allow_members_to_host: guardrails.allow_members_to_host,
+                        show_ledger_to_all: guardrails.show_ledger_to_all,
+                    },
+                    false,
+                    false,
+                ));
+            }
+            if guardrails.auto_approve_join_requests {
+                sqlx::query(
+                    "UPDATE club_memberships SET status = 'Active' WHERE club_id = $1 AND user_id = $2",
+                )
+                .bind(club_id.0 as i64)
+                .bind(user_id.0 as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ClubError::InvalidOperation(format!("pg promote member: {e}")))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+                return Ok((
+                    UserClubSummary {
+                        club_id,
+                        name: club_name,
+                        owner_id,
+                        role,
+                        nickname: existing_nick,
+                        status: "Active".to_owned(),
+                        allow_members_to_host: guardrails.allow_members_to_host,
+                        show_ledger_to_all: guardrails.show_ledger_to_all,
+                    },
+                    true,
+                    false,
+                ));
+            }
+            tx.commit()
+                .await
+                .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+            return Ok((
+                UserClubSummary {
+                    club_id,
+                    name: club_name,
+                    owner_id,
+                    role,
+                    nickname: existing_nick,
+                    status: "Pending".to_owned(),
+                    allow_members_to_host: guardrails.allow_members_to_host,
+                    show_ledger_to_all: guardrails.show_ledger_to_all,
+                },
+                false,
+                false,
+            ));
+        }
+
+        let cleaned_req = requested_nick
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let candidate_nick = match cleaned_req {
+            Some(n) => n,
+            None => {
+                let db_name: Option<String> =
+                    sqlx::query_scalar("SELECT display_name FROM users WHERE user_id = $1")
+                        .bind(user_id.0 as i64)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| {
+                            ClubError::InvalidOperation(format!("pg fetch user display_name: {e}"))
+                        })?;
+                db_name
+                    .as_deref()
+                    .and_then(poker_auth::normalize_player_name)
+                    .unwrap_or_else(|| {
+                        poker_auth::random_poker_alias(user_id.0 ^ now_secs.as_secs())
+                    })
+            }
+        };
+        let resolved_nick: String =
+            sqlx::query_scalar("SELECT resolve_unique_club_nickname($1, $2, $3)")
+                .bind(club_id.0 as i64)
+                .bind(user_id.0 as i64)
+                .bind(&candidate_nick)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    ClubError::InvalidOperation(format!("pg resolve unique nickname: {e}"))
+                })?;
+
+        let (initial_status, newly_active, newly_pending) =
+            if guardrails.auto_approve_join_requests {
+                ("Active", true, false)
+            } else {
+                ("Pending", false, true)
+            };
+        sqlx::query(
+            "INSERT INTO club_memberships
+             (club_id, user_id, role, club_nickname, nickname_locked, status, joined_at_secs)
+             VALUES ($1, $2, 'Member', $3, FALSE, $5, $4)",
+        )
+        .bind(club_id.0 as i64)
+        .bind(user_id.0 as i64)
+        .bind(&resolved_nick)
+        .bind(now_secs.as_secs() as i64)
+        .bind(initial_status)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ClubError::InvalidOperation(format!("pg insert schedule member: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| ClubError::InvalidOperation(format!("pg commit: {e}")))?;
+
+        Ok((
+            UserClubSummary {
+                club_id,
+                name: club_name,
+                owner_id,
+                role: "Member".to_owned(),
+                nickname: resolved_nick,
+                status: initial_status.to_owned(),
+                allow_members_to_host: guardrails.allow_members_to_host,
+                show_ledger_to_all: guardrails.show_ledger_to_all,
+            },
+            newly_active,
+            newly_pending,
+        ))
     }
 
     /// Leave a club voluntarily (any non-owner member or manager).
@@ -1597,6 +1821,56 @@ impl ClubPort for PgClubRepo {
             serde_json::from_value::<ClubGuardrailsDto>(guardrails_val)
                 .map(|dto| dto.allow_opponent_hud)
                 .unwrap_or(true)
+        })
+    }
+
+    fn club_recruitment_snapshot<'a>(
+        &'a self,
+        club_id: ClubId,
+        viewer_id: Option<UserId>,
+    ) -> BoxFuture<'a, Result<Option<poker_clubs::ClubRecruitmentSnapshot>, ClubError>> {
+        Box::pin(async move {
+            let Some(info) = self.get_club_recruitment_info(club_id, viewer_id).await? else {
+                return Ok(None);
+            };
+            let viewer_status = match info.viewer_status.as_str() {
+                "active" => "Active",
+                "pending" => "Pending",
+                "banned" => "Banned",
+                _ => "none",
+            }
+            .to_owned();
+            Ok(Some(poker_clubs::ClubRecruitmentSnapshot {
+                club_name: info.club_name,
+                active_member_count: info.active_member_count,
+                auto_approve_join_requests: info.auto_approve_join_requests,
+                viewer_status,
+            }))
+        })
+    }
+
+    fn ensure_member_for_schedule_invite<'a>(
+        &'a self,
+        club_id: ClubId,
+        user_id: UserId,
+        requested_nick: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<poker_clubs::ScheduleMemberJoinOutcome, ClubError>> {
+        Box::pin(async move {
+            let (summary, newly_active, newly_pending) = self
+                .ensure_member_for_schedule(
+                    club_id,
+                    user_id,
+                    requested_nick,
+                    SystemClock.now(),
+                )
+                .await?;
+            Ok(poker_clubs::ScheduleMemberJoinOutcome {
+                club_name: summary.name,
+                membership_status: summary.status,
+                nickname: summary.nickname,
+                newly_active,
+                newly_pending,
+            })
         })
     }
 }

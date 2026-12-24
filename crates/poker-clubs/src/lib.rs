@@ -23,5 +23,7 @@ pub use rbac::{
     check_floor_permission, ClubMemberBanned, ClubMemberProfile, ClubMembership, ClubRole,
     FloorPermission, ManagerPermissions, MembershipStatus,
 };
-pub use service::{ClubInfo, ClubPort, InMemoryClubService};
+pub use service::{
+    ClubInfo, ClubPort, ClubRecruitmentSnapshot, InMemoryClubService, ScheduleMemberJoinOutcome,
+};
 pub use types::{AnnouncementId, ClubError, ClubLimitsConfig, InviteId, TemplateId};

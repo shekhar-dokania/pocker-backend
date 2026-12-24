@@ -3219,6 +3219,7 @@ fn restore_persisted_table_does_not_overwrite_on_wal_read_error() {
         next_chip_request_id: 1,
         is_quick_seat: false,
         club_pool_collected: 0,
+        co_host_user_ids_json: serde_json::Value::Array(Vec::new()),
     });
     assert!(
         matches!(res, Err(ServerError::Wal(_))),
@@ -3359,6 +3360,7 @@ fn restore_persisted_table_preserves_runtime_state_and_disconnects_seats() {
         next_chip_request_id: 42,
         is_quick_seat: false,
         club_pool_collected: 0,
+        co_host_user_ids_json: serde_json::Value::Array(Vec::new()),
     })
     .unwrap();
 
@@ -3520,6 +3522,7 @@ fn crash_during_pending_runout_recovers_last_hand_history() {
         next_chip_request_id: 1,
         is_quick_seat: false,
         club_pool_collected: 0,
+        co_host_user_ids_json: serde_json::Value::Array(Vec::new()),
     })
     .unwrap();
 
@@ -3653,6 +3656,7 @@ fn long_outage_recovery_auto_pauses_notifies_and_resumes_when_players_return() {
         next_chip_request_id: 1,
         is_quick_seat: false,
         club_pool_collected: 0,
+        co_host_user_ids_json: serde_json::Value::Array(Vec::new()),
     })
     .unwrap();
 

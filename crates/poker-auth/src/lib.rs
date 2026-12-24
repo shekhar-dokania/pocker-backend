@@ -19,7 +19,7 @@ pub mod types;
 
 pub use account::{
     is_india_phone, validate_e164_phone, AppleRevocationEvent, AppleRevocationEventType,
-    AuthBinding, DltConfig, UserAccount,
+    AuthBinding, DisplayNameCheckResult, DltConfig, UserAccount, UserProfileMeta,
 };
 pub use compliance::{
     GrievanceCategory, GrievanceOfficerContact, GrievanceRegistry, GrievanceSlaStatus,
@@ -36,7 +36,12 @@ pub use moderation::{
     AbuseCategory, AbuseReport, AbuseReportStatus, ModerationContext, ModerationFilter,
     ModerationStore, ReportAbuseRequest,
 };
-pub use names::{normalize_player_name, normalize_player_name_or_random, random_poker_alias};
+pub use names::{
+    append_name_suffix, candidate_name_suggestions, canonical_player_name_key,
+    fold_confusable_char, is_invisible_name_char, is_reserved_player_name, normalize_player_name,
+    normalize_player_name_or_random, random_poker_alias, sanitize_signup_display_name,
+    DISPLAY_NAME_RENAME_COOLDOWN_SECS, MAX_PLAYER_NAME_LEN, MIN_PLAYER_NAME_LEN,
+};
 pub use otp::{OtpChallenge, OtpConfig, OtpDispatchInfo, SlidingWindowOtpRateLimiter};
 pub use providers::{
     MockOidcVerifier, MockSmsProvider, OAuthCodeExchangeRequest, OidcClaims, OidcProvider,

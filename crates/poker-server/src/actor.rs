@@ -1,6 +1,6 @@
 //! Single-writer `TableActor`, delta ring buffer (`N = 128`), `SessionMeter`, and proto projection.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +78,9 @@ impl WalStore for SharedWalStore {
     }
 }
 
+/// Maximum number of delegated co-hosts permitted per table.
+pub const MAX_TABLE_CO_HOSTS: usize = 8;
+
 /// Static and lifecycle metadata for a hosted table.
 #[derive(Clone, Debug)]
 pub struct TableMetadata {
@@ -106,6 +109,8 @@ pub struct TableMetadata {
     pub tournament_id: Option<u64>,
     /// Owning Club Tournament name when this table is a tournament child table.
     pub tournament_name: Option<String>,
+    /// Sorted list of delegated per-table co-host user IDs.
+    pub co_host_user_ids: Vec<u64>,
 }
 
 /// One player session row in a table-level ledger (either live seated or closed).
@@ -355,6 +360,8 @@ pub struct RecoveredRuntimeState {
     pub pending_chip_requests: Vec<PendingChipRequest>,
     /// Next monotonic `request_id` for pending chip requests.
     pub next_chip_request_id: u64,
+    /// Delegated per-table co-host user IDs restored from `active_tables`.
+    pub co_host_user_ids: Vec<u64>,
 }
 
 /// Minimum outage downtime (ms) that triggers automatic mid-hand pause + recovery push notification.
@@ -662,6 +669,19 @@ pub enum ActorInput {
         target_user_id: Option<UserId>,
         /// Whether this frame should use critical queue headroom.
         critical: bool,
+    },
+    /// Promote or revoke a delegated per-table co-host on this table.
+    SetCoHost {
+        /// Target user ID.
+        target_user_id: UserId,
+        /// `true` to promote, `false` to revoke.
+        promote: bool,
+        /// Optional display name hint when the target is not currently seated.
+        display_name_hint: Option<String>,
+        /// Timestamp in milliseconds.
+        now_ms: u64,
+        /// Reply returning the updated sorted list of co-host user IDs.
+        reply: oneshot::Sender<Result<Vec<u64>, String>>,
     },
 }
 
@@ -1091,6 +1111,28 @@ impl TableActorHandle {
             critical,
         });
     }
+
+    /// Promote or revoke a delegated per-table co-host on this table actor.
+    pub async fn set_co_host_async(
+        &self,
+        target_user_id: UserId,
+        promote: bool,
+        display_name_hint: Option<String>,
+        now_ms: u64,
+    ) -> Result<Vec<u64>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(ActorInput::SetCoHost {
+                target_user_id,
+                promote,
+                display_name_hint,
+                now_ms,
+                reply,
+            })
+            .map_err(|_| "table actor offline".to_owned())?;
+        rx.await
+            .map_err(|_| "table actor dropped co-host reply".to_owned())?
+    }
 }
 
 /// Spawn a new [`TableActor`] backed by a fresh `WalTableSession`.
@@ -1198,6 +1240,14 @@ fn spawn_actor_loop(
             actor.pending_terminate = rt.pending_terminate;
             actor.pending_chip_requests = rt.pending_chip_requests;
             actor.next_chip_request_id = rt.next_chip_request_id.max(1);
+            let mut set = BTreeSet::new();
+            for uid in rt.co_host_user_ids {
+                if uid > 0 && set.len() < MAX_TABLE_CO_HOSTS {
+                    set.insert(UserId(uid));
+                }
+            }
+            actor.metadata.co_host_user_ids = set.iter().map(|u| u.0).collect();
+            actor.co_host_user_ids = set;
         }
         if let Some((rec_ms, downtime_ms)) = recovery_info {
             actor
@@ -1405,6 +1455,8 @@ struct TableActor {
     self_tx: Option<tokio_mpsc::WeakSender<ActorInput>>,
     /// Users whose next `PlayerStoodUp` must not emit cash-game ledger closes (tournament moves/removals).
     suppress_ledger_close: HashSet<UserId>,
+    /// Delegated per-table co-hosts authorized for floor controls (excluding table termination/co-host mgmt).
+    co_host_user_ids: BTreeSet<UserId>,
 }
 
 /// Outcome of joining a real player into a shared Quick Seat table.
@@ -1671,6 +1723,14 @@ impl TableActor {
         } else {
             None
         };
+        let co_host_user_ids: BTreeSet<UserId> = metadata
+            .co_host_user_ids
+            .iter()
+            .copied()
+            .filter(|&uid| uid > 0)
+            .take(MAX_TABLE_CO_HOSTS)
+            .map(UserId)
+            .collect();
         Self {
             wal,
             metadata,
@@ -1711,6 +1771,7 @@ impl TableActor {
             last_quick_seat_billing_ms: init_ms,
             self_tx: None,
             suppress_ledger_close: HashSet::new(),
+            co_host_user_ids,
         }
     }
 
@@ -2881,6 +2942,16 @@ impl TableActor {
                     }
                 }
             }
+            ActorInput::SetCoHost {
+                target_user_id,
+                promote,
+                display_name_hint,
+                now_ms,
+                reply,
+            } => {
+                let res = self.handle_set_co_host(target_user_id, promote, display_name_hint, now_ms);
+                let _ = reply.send(res);
+            }
             ActorInput::RequestTerminate { .. }
             | ActorInput::CrashImmediately
             | ActorInput::Shutdown
@@ -3924,6 +3995,96 @@ impl TableActor {
         }
     }
 
+    fn handle_set_co_host(
+        &mut self,
+        target_user_id: UserId,
+        promote: bool,
+        display_name_hint: Option<String>,
+        t_ms: u64,
+    ) -> Result<Vec<u64>, String> {
+        if self.metadata.is_quick_seat {
+            return Err("Co-hosts are unavailable on Quick Seat tables.".to_owned());
+        }
+        if self.metadata.tournament_id.is_some() || self.wal.state().config.tournament_mode {
+            return Err("Co-hosts are disabled on tournament tables.".to_owned());
+        }
+        if target_user_id.0 == 0 || crate::quick_seat_bots::is_quick_seat_bot_id(target_user_id) {
+            return Err("Invalid player for Co-Host.".to_owned());
+        }
+        if promote
+            && (target_user_id == self.metadata.launched_by
+                || (self.metadata.club_id.is_none() && target_user_id == self.metadata.owner_id))
+        {
+            return Err("This player is already the primary table host.".to_owned());
+        }
+        let is_present = self
+            .wal
+            .state()
+            .seats
+            .iter()
+            .flatten()
+            .any(|s| s.player_id == target_user_id)
+            || self.clients.values().any(|c| c.user_id == target_user_id);
+        if promote && self.metadata.club_id.is_none() && !is_present {
+            return Err("Player must be at the table to be made Co-Host.".to_owned());
+        }
+        let changed = if promote {
+            if !self.co_host_user_ids.contains(&target_user_id)
+                && self.co_host_user_ids.len() >= MAX_TABLE_CO_HOSTS
+            {
+                return Err(format!(
+                    "Maximum of {MAX_TABLE_CO_HOSTS} Co-Hosts per table reached."
+                ));
+            }
+            self.co_host_user_ids.insert(target_user_id)
+        } else {
+            self.co_host_user_ids.remove(&target_user_id)
+        };
+        let updated: Vec<u64> = self.co_host_user_ids.iter().map(|u| u.0).collect();
+        self.metadata.co_host_user_ids = updated.clone();
+        if changed {
+            let name = self
+                .wal
+                .state()
+                .seats
+                .iter()
+                .flatten()
+                .find(|s| s.player_id == target_user_id)
+                .map(|s| s.display_name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| {
+                    self.player_display_names
+                        .get(&target_user_id)
+                        .filter(|n| !n.trim().is_empty())
+                        .cloned()
+                })
+                .or_else(|| {
+                    display_name_hint
+                        .map(|h| h.trim().to_owned())
+                        .filter(|h| !h.is_empty())
+                })
+                .unwrap_or_else(|| format!("Player #{}", target_user_id.0));
+            let message = if promote {
+                format!("{name} is now a Co-Host for this table.")
+            } else {
+                format!("{name} is no longer a Co-Host for this table.")
+            };
+            let notice = ServerEnvelope::new(
+                self.server_seq,
+                t_ms,
+                ServerPayload::Notice(SessionNotice {
+                    notice: Some(SessionNoticeKind::Moderation(ModerationNotice {
+                        message,
+                    })),
+                }),
+            );
+            for c in self.clients.values() {
+                c.outbound.push_envelope(&notice);
+            }
+        }
+        Ok(updated)
+    }
+
     async fn handle_floor_command(
         &mut self,
         conn_id: ConnId,
@@ -3931,13 +4092,22 @@ impl TableActor {
         kind: FloorControlKind,
         t_ms: u64,
     ) {
+        if self.metadata.is_quick_seat {
+            self.send_moderation_notice_to_conn(
+                conn_id,
+                "Floor controls are unavailable on Quick Seat tables.",
+                t_ms,
+            );
+            return;
+        }
         let perm = match &kind {
             FloorControlKind::Kick(_) => FloorPermission::ManageTableFloor,
             _ => FloorPermission::ManageTableFloor,
         };
 
         let authorized = if let Some(cid) = self.metadata.club_id {
-            self.ports
+            if self
+                .ports
                 .clubs
                 .authorize_floor_action(
                     poker_auth::ClubId(cid.0),
@@ -3946,8 +4116,25 @@ impl TableActor {
                 )
                 .await
                 .is_ok()
+            {
+                true
+            } else if actor == self.metadata.launched_by || self.co_host_user_ids.contains(&actor)
+            {
+                self.ports
+                    .clubs
+                    .verify_table_join_eligible(
+                        poker_auth::ClubId(cid.0),
+                        poker_auth::UserId(actor.0),
+                    )
+                    .await
+                    .is_ok()
+            } else {
+                false
+            }
         } else {
-            actor == self.metadata.owner_id || actor == self.metadata.launched_by
+            actor == self.metadata.owner_id
+                || actor == self.metadata.launched_by
+                || self.co_host_user_ids.contains(&actor)
         };
 
         let is_inactivity_resume = matches!(
@@ -3966,6 +4153,11 @@ impl TableActor {
             .any(|s| s.player_id == actor);
 
         if !authorized && !(is_inactivity_resume && is_seated_actor) {
+            self.send_moderation_notice_to_conn(
+                conn_id,
+                "Only club owners, managers, or the table host/co-host can use floor controls.",
+                t_ms,
+            );
             return;
         }
 
@@ -8024,6 +8216,7 @@ mod tests {
             is_quick_seat: true,
             tournament_id: None,
             tournament_name: None,
+            co_host_user_ids: Vec::new(),
         };
         let ports = ActorPorts {
             clubs: services.clubs,

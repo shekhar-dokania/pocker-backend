@@ -115,6 +115,7 @@ fn table_record_with_bomb_pot(
         next_chip_request_id: 1,
         is_quick_seat: false,
         club_pool_collected: 0,
+        co_host_user_ids_json: serde_json::Value::Array(Vec::new()),
     }
 }
 

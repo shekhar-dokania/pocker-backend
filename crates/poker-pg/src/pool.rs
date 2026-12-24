@@ -257,6 +257,21 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "club_game_schedules",
                     include_str!("../../../migrations/0033_club_game_schedules.sql"),
                 ),
+                (
+                    34,
+                    "table_co_hosts",
+                    include_str!("../../../migrations/0034_table_co_hosts.sql"),
+                ),
+                (
+                    35,
+                    "club_nickname_uniqueness",
+                    include_str!("../../../migrations/0035_club_nickname_uniqueness.sql"),
+                ),
+                (
+                    36,
+                    "schedule_invite_codes",
+                    include_str!("../../../migrations/0036_schedule_invite_codes.sql"),
+                ),
             ];
             Ok(files
                 .iter()

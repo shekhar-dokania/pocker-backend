@@ -138,6 +138,7 @@ struct ApiState {
     rate_limiter: Arc<IpRateLimiter>,
     redeem_limiter: Arc<RedeemRateLimiter>,
     stats_user_limiter: Arc<UserRateLimiter>,
+    name_check_limiter: Arc<UserRateLimiter>,
     admin_limiter: Arc<IpRateLimiter>,
     ws_limits: Arc<WsConnectionLimiter>,
     collusion_tracker: Arc<crate::anti_collusion::TableCollusionTracker>,
@@ -516,11 +517,31 @@ impl From<AuthError> for ApiError {
                 "auth_error",
                 "Please enter a valid phone number.",
             ),
-            AuthError::InvalidDisplayName(_) => Self::new(
+            AuthError::InvalidDisplayName(msg) => Self::new(
                 StatusCode::BAD_REQUEST,
-                "auth_error",
-                "Please enter a valid display name.",
+                "invalid_display_name",
+                msg,
             ),
+            AuthError::DisplayNameTaken { .. } => Self::new(
+                StatusCode::CONFLICT,
+                "display_name_taken",
+                "That player name is already taken. Try another name.",
+            ),
+            AuthError::DisplayNameReserved { reason, .. } => Self::new(
+                StatusCode::CONFLICT,
+                "display_name_reserved",
+                reason,
+            ),
+            AuthError::DisplayNameCooldown {
+                retry_after_secs, ..
+            } => {
+                let days = retry_after_secs.div_ceil(86_400).max(1);
+                Self::new(
+                    StatusCode::CONFLICT,
+                    "display_name_cooldown",
+                    format!("You can change your player name again in {days} day(s)."),
+                )
+            }
             AuthError::InvalidOtpCode => Self::new(
                 StatusCode::BAD_REQUEST,
                 "auth_error",
@@ -874,6 +895,7 @@ pub fn build_router(
     let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit_rpm));
     let redeem_limiter = Arc::new(RedeemRateLimiter::new(config.redeem_rate_limit_rpm));
     let stats_user_limiter = Arc::new(UserRateLimiter::new(15));
+    let name_check_limiter = Arc::new(UserRateLimiter::new(30));
     let admin_limiter = Arc::new(IpRateLimiter::new(5));
     let ws_limits = Arc::new(WsConnectionLimiter::new(
         MAX_GLOBAL_WS_CONNECTIONS,
@@ -940,6 +962,7 @@ pub fn build_router(
         rate_limiter,
         redeem_limiter,
         stats_user_limiter,
+        name_check_limiter,
         admin_limiter,
         ws_limits,
         collusion_tracker,
@@ -978,6 +1001,15 @@ pub fn build_router(
         .route(
             "/tourney/{invite_code}",
             get(public_tournament_invite_landing_handler),
+        )
+        .route("/game/{invite_code}", get(public_schedule_invite_landing_handler))
+        .route(
+            "/v1/schedules/invite/{invite_code}",
+            get(get_schedule_by_invite_handler),
+        )
+        .route(
+            "/v1/schedules/invite/{invite_code}/rsvp",
+            post(rsvp_schedule_by_invite_handler),
         )
         .route(
             "/v1/tournaments/invite/{invite_code}",
@@ -1088,6 +1120,10 @@ pub fn build_router(
         )
         .route("/v1/users/me/avatar", put(update_my_avatar_handler))
         .route("/v1/users/me/profile", put(update_my_profile_handler))
+        .route(
+            "/v1/users/me/display-name/check",
+            get(check_display_name_handler),
+        )
         .route("/v1/compliance/grievances", post(submit_grievance_handler))
         .route(
             "/v1/moderation/blocks",
@@ -1183,6 +1219,14 @@ pub fn build_router(
         .route(
             "/v1/tables/{id_or_code}/rules",
             post(update_table_rules_handler),
+        )
+        .route(
+            "/v1/tables/{id_or_code}/co-hosts",
+            post(add_table_co_host_handler),
+        )
+        .route(
+            "/v1/tables/{id_or_code}/co-hosts/{user_id}",
+            delete(remove_table_co_host_handler),
         )
         .route("/v1/tables/{id_or_code}/seat", post(seat_player_handler))
         .route("/v1/tables/{id_or_code}/stand", post(stand_up_handler))
@@ -2288,6 +2332,109 @@ fn render_store_buttons_html() -> String {
     )
 }
 
+fn is_link_preview_crawler(headers: &HeaderMap) -> bool {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ua.is_empty() {
+        return false;
+    }
+    const CRAWLERS: &[&str] = &[
+        "whatsapp",
+        "facebookexternalhit",
+        "facebot",
+        "twitterbot",
+        "slackbot",
+        "telegrambot",
+        "discordbot",
+        "imessage",
+        "applebot",
+        "linkedinbot",
+        "googlebot",
+        "bingbot",
+        "pinterest",
+        "skypeuripreview",
+        "embedly",
+        "bot",
+        "crawler",
+        "spider",
+        "preview",
+    ];
+    CRAWLERS.iter().any(|needle| ua.contains(needle))
+}
+
+fn render_smart_app_redirect_head_meta(web_path: &str) -> String {
+    let clean_path = web_path.trim_start_matches('/');
+    format!(
+        r#"<meta name="apple-itunes-app" content="app-id=6846965652, app-argument=https://acekicker.app/{clean_path}" />"#
+    )
+}
+
+fn render_smart_app_redirect_script(
+    custom_scheme_url: &str,
+    web_path: &str,
+    is_crawler: bool,
+) -> String {
+    if is_crawler {
+        return String::new();
+    }
+    let clean_path = web_path.trim_start_matches('/');
+    let js_scheme = custom_scheme_url
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    let js_path = clean_path.replace('\\', "\\\\").replace('\'', "\\'");
+    let js_play = PLAY_STORE_URL.replace('\\', "\\\\").replace('\'', "\\'");
+    let js_app_store = APP_STORE_URL.replace('\\', "\\\\").replace('\'', "\\'");
+    format!(
+        r#"<script>
+(function(){{
+  var ua = navigator.userAgent || '';
+  var isAndroid = /android/i.test(ua);
+  var isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var appUrl = '{js_scheme}';
+  var playUrl = '{js_play}';
+  var appStoreUrl = '{js_app_store}';
+  var intentUrl = 'intent://acekicker.app/{js_path}#Intent;scheme=https;package=com.shekhardokania.clubpoker;S.browser_fallback_url=' + encodeURIComponent(playUrl) + ';end';
+  var cancelled = false;
+  var cancel = function(){{ cancelled = true; }};
+  document.addEventListener('visibilitychange', function(){{ if (document.hidden) cancel(); }});
+  window.addEventListener('pagehide', cancel);
+  function openOrStore(isAuto){{
+    if (isAndroid) {{
+      window.location.href = intentUrl;
+      return;
+    }}
+    if (isIOS) {{
+      var t = setTimeout(function(){{
+        if (!cancelled && !document.hidden) {{
+          window.location.href = appStoreUrl;
+        }}
+      }}, isAuto ? 1400 : 1200);
+      window.location.href = appUrl;
+      window.addEventListener('pagehide', function(){{ clearTimeout(t); }}, {{ once: true }});
+    }}
+  }}
+  var btn = document.getElementById('open-app-btn');
+  if (btn && (isAndroid || isIOS)) {{
+    btn.addEventListener('click', function(ev){{
+      ev.preventDefault();
+      cancelled = false;
+      openOrStore(false);
+    }});
+  }}
+  var key = 'ak_dl_' + '{js_path}';
+  var tried = false;
+  try {{ tried = sessionStorage.getItem(key) === '1'; if (!tried) sessionStorage.setItem(key, '1'); }} catch (e) {{}}
+  if (!tried && (isAndroid || isIOS)) {{
+    setTimeout(function(){{ openOrStore(true); }}, 250);
+  }}
+}})();
+</script>"#
+    )
+}
+
 fn escape_html(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -2809,7 +2956,8 @@ async fn apple_app_site_association_handler() -> impl IntoResponse {
                             { "/": "/h/*" },
                             { "/": "/t/*" },
                             { "/": "/join/*" },
-                            { "/": "/tourney/*" }
+                            { "/": "/tourney/*" },
+                            { "/": "/game/*" }
                         ]
                     }
                 ]
@@ -2927,6 +3075,11 @@ async fn public_table_invite_landing_handler(
         "{subtitle} • Room Code {code} • Join this private Play Chips table in Ace Kicker (No Cash Value)."
     ));
     let store_buttons_html = render_store_buttons_html();
+    let web_path = format!("t/{code}");
+    let custom_scheme = format!("clubpoker://t/{code}");
+    let smart_meta = render_smart_app_redirect_head_meta(&web_path);
+    let smart_script =
+        render_smart_app_redirect_script(&custom_scheme, &web_path, is_link_preview_crawler(&headers));
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -2934,6 +3087,7 @@ async fn public_table_invite_landing_handler(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Join {escaped_name} — Ace Kicker</title>
+{smart_meta}
 <meta property="og:type" content="website" />
 <meta property="og:title" content="{og_title}" />
 <meta property="og:description" content="{og_desc}" />
@@ -2959,11 +3113,12 @@ async fn public_table_invite_landing_handler(
     <p>{escaped_subtitle}</p>
     <div class="code">{escaped_code}</div>
     <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
-    <a class="btn" href="clubpoker://t/{escaped_code}">Open in Ace Kicker</a>
+    <a id="open-app-btn" class="btn" href="clubpoker://t/{escaped_code}">Open in Ace Kicker</a>
     {store_buttons_html}
     <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
   </div>
   {INVITE_COPY_SCRIPT}
+  {smart_script}
 </body>
 </html>"#
     );
@@ -4228,35 +4383,96 @@ struct UpdateProfileRequest {
     update_avatar: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct DisplayNameCheckQuery {
+    #[serde(default)]
+    name: String,
+}
+
 async fn get_my_profile_handler(
     headers: HeaderMap,
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
+    let avatar_cached = state
+        .handle
+        .services()
+        .avatars
+        .read()
+        .ok()
+        .and_then(|map| map.get(&UserId(claims.sub.0)).cloned());
     if let Some(pg_auth) = state.pg_auth.as_ref() {
-        let (display_name, age_verified, avatar_id) =
-            pg_auth.get_user_profile_with_avatar(claims.sub).await?;
+        let meta = pg_auth.get_user_profile_meta_pg(claims.sub).await?;
         Ok(Json(serde_json::json!({
             "user_id": claims.sub.0,
-            "display_name": display_name,
-            "age_verified_18_plus": age_verified,
-            "avatar_id": avatar_id,
+            "display_name": meta.display_name,
+            "age_verified_18_plus": meta.age_verified_18_plus,
+            "avatar_id": meta.avatar_id,
+            "free_rename_available": meta.free_rename_available,
+            "rename_cooldown_remaining_secs": meta.rename_cooldown_remaining_secs,
+            "next_rename_available_at_secs": meta.next_rename_available_at_secs,
+        })))
+    } else if let Ok(meta) = state
+        .handle
+        .services()
+        .auth
+        .get_user_profile_meta(claims.sub)
+        .await
+    {
+        Ok(Json(serde_json::json!({
+            "user_id": claims.sub.0,
+            "display_name": meta.display_name,
+            "age_verified_18_plus": meta.age_verified_18_plus,
+            "avatar_id": avatar_cached,
+            "free_rename_available": meta.free_rename_available,
+            "rename_cooldown_remaining_secs": meta.rename_cooldown_remaining_secs,
+            "next_rename_available_at_secs": meta.next_rename_available_at_secs,
         })))
     } else {
-        let avatar_id = state
-            .handle
-            .services()
-            .avatars
-            .read()
-            .ok()
-            .and_then(|map| map.get(&UserId(claims.sub.0)).cloned());
         Ok(Json(serde_json::json!({
             "user_id": claims.sub.0,
             "display_name": format!("Player #{}", claims.sub.0),
             "age_verified_18_plus": claims.age_verified_18_plus,
-            "avatar_id": avatar_id,
+            "avatar_id": avatar_cached,
+            "free_rename_available": false,
+            "rename_cooldown_remaining_secs": 0,
+            "next_rename_available_at_secs": serde_json::Value::Null,
         })))
     }
+}
+
+async fn check_display_name_handler(
+    headers: HeaderMap,
+    Query(query): Query<DisplayNameCheckQuery>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if !state.name_check_limiter.allow(claims.sub.0) {
+        telemetry::inc_rate_limit_rejected("display_name_check");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many name checks. Please pause a moment and try again.",
+        ));
+    }
+    let result = if let Some(pg_auth) = state.pg_auth.as_ref() {
+        pg_auth
+            .check_display_name_availability_pg(claims.sub, &query.name)
+            .await?
+    } else {
+        state
+            .handle
+            .services()
+            .auth
+            .check_display_name_availability(claims.sub, &query.name)
+            .await?
+    };
+    Ok(Json(serde_json::json!({
+        "available": result.available,
+        "normalized": result.normalized,
+        "reason": result.reason,
+        "suggestions": result.suggestions,
+    })))
 }
 
 async fn update_my_avatar_handler(
@@ -4352,7 +4568,7 @@ async fn update_my_profile_handler(
     headers: HeaderMap,
     State(state): State<ApiState>,
     Json(body): Json<UpdateProfileRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let claims = authenticate_bearer(&headers, &state).await?;
 
     let validated_name = match body.display_name.as_deref() {
@@ -4368,9 +4584,26 @@ async fn update_my_profile_handler(
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "invalid_display_name",
-                    "Display name must be 1 to 32 letters or numbers.",
+                    format!(
+                        "Display name must be {} to {} letters or numbers.",
+                        poker_auth::MIN_PLAYER_NAME_LEN,
+                        poker_auth::MAX_PLAYER_NAME_LEN
+                    ),
                 ));
             };
+            if !(poker_auth::MIN_PLAYER_NAME_LEN..=poker_auth::MAX_PLAYER_NAME_LEN)
+                .contains(&normalized.chars().count())
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_display_name",
+                    format!(
+                        "Display name must be {} to {} letters or numbers.",
+                        poker_auth::MIN_PLAYER_NAME_LEN,
+                        poker_auth::MAX_PLAYER_NAME_LEN
+                    ),
+                ));
+            }
             if state
                 .handle
                 .services()
@@ -4408,36 +4641,149 @@ async fn update_my_profile_handler(
         }
     }
 
-    let (final_name, final_avatar) = if let Some(pg_auth) = state.pg_auth.as_ref() {
-        pg_auth
-            .update_user_profile(
-                claims.sub,
-                validated_name.as_deref(),
-                should_update_avatar,
-                normalized_avatar.as_deref(),
-            )
-            .await?
-    } else {
-        let fallback_name = validated_name
-            .clone()
-            .unwrap_or_else(|| format!("Player #{}", claims.sub.0));
-        let fallback_avatar = if should_update_avatar {
-            normalized_avatar.clone()
-        } else {
-            state
-                .handle
-                .services()
-                .avatars
-                .read()
+    // Block canonical renames while seated at any active table (avatar-only updates and
+    // casing/spacing tweaks of the user's own canonical name stay permitted).
+    if let Some(ref candidate) = validated_name {
+        let current_name = if let Some(pg_auth) = state.pg_auth.as_ref() {
+            pg_auth
+                .get_user_profile_meta_pg(claims.sub)
+                .await
+                .map(|m| m.display_name)
                 .ok()
-                .and_then(|map| map.get(&UserId(claims.sub.0)).cloned())
+        } else {
+            state.handle.services().auth.get_display_name(claims.sub).await
         };
-        (fallback_name, fallback_avatar)
+        let canonical_changed = current_name.as_deref().is_none_or(|prev| {
+            poker_auth::canonical_player_name_key(prev)
+                != poker_auth::canonical_player_name_key(candidate)
+        });
+        if canonical_changed {
+            let active_tables = state.handle.list_active_tables();
+            for meta in active_tables {
+                if let Ok(view) = state
+                    .handle
+                    .project_table_view_async(meta.table_id, None)
+                    .await
+                {
+                    if view
+                        .seats
+                        .iter()
+                        .flatten()
+                        .any(|seat| seat.player_id == UserId(claims.sub.0))
+                    {
+                        return Ok((
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "code": "seated_at_active_table",
+                                "error": "Stand up from your active table before changing your player name.",
+                                "message": "Stand up from your active table before changing your player name.",
+                            })),
+                        )
+                            .into_response());
+                    }
+                }
+            }
+        }
+    }
+
+    let profile_res: Result<poker_auth::UserProfileMeta, AuthError> =
+        if let Some(pg_auth) = state.pg_auth.as_ref() {
+            pg_auth
+                .update_user_profile(
+                    claims.sub,
+                    validated_name.as_deref(),
+                    should_update_avatar,
+                    normalized_avatar.as_deref(),
+                )
+                .await
+        } else {
+            let avatar_out = if should_update_avatar {
+                normalized_avatar.clone()
+            } else {
+                state
+                    .handle
+                    .services()
+                    .avatars
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(&UserId(claims.sub.0)).cloned())
+            };
+            match validated_name.as_deref() {
+                Some(new_name) => state
+                    .handle
+                    .services()
+                    .auth
+                    .update_user_display_name(claims.sub, new_name)
+                    .await
+                    .map(|mut m| {
+                        m.avatar_id = avatar_out;
+                        m
+                    }),
+                None => state
+                    .handle
+                    .services()
+                    .auth
+                    .get_user_profile_meta(claims.sub)
+                    .await
+                    .map(|mut m| {
+                        m.avatar_id = avatar_out;
+                        m
+                    }),
+            }
+        };
+
+    let meta = match profile_res {
+        Ok(m) => m,
+        Err(AuthError::DisplayNameTaken { suggestions }) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "display_name_taken",
+                    "error": "That player name is already taken.",
+                    "message": "That player name is already taken.",
+                    "suggestions": suggestions,
+                })),
+            )
+                .into_response());
+        }
+        Err(AuthError::DisplayNameReserved {
+            reason,
+            suggestions,
+        }) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "display_name_reserved",
+                    "error": reason,
+                    "message": reason,
+                    "suggestions": suggestions,
+                })),
+            )
+                .into_response());
+        }
+        Err(AuthError::DisplayNameCooldown {
+            retry_after_secs,
+            next_allowed_at_secs,
+        }) => {
+            let days = retry_after_secs.div_ceil(86_400).max(1);
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "display_name_cooldown",
+                    "error": "You can change your player name once every 30 days.",
+                    "message": format!("You can change your player name again in {days} day(s)."),
+                    "retry_after_secs": retry_after_secs,
+                    "next_allowed_at_secs": next_allowed_at_secs,
+                })),
+            )
+                .into_response());
+        }
+        Err(other) => return Err(other.into()),
     };
 
     if should_update_avatar {
         if let Ok(mut map) = state.handle.services().avatars.write() {
-            match final_avatar {
+            match meta.avatar_id {
                 Some(ref id) => {
                     map.insert(UserId(claims.sub.0), id.clone());
                 }
@@ -4448,19 +4794,23 @@ async fn update_my_profile_handler(
         }
     }
 
-    if let Some(ref new_name) = validated_name {
+    if validated_name.is_some() {
         state
             .handle
-            .update_player_display_name(UserId(claims.sub.0), new_name.clone());
+            .update_player_display_name(UserId(claims.sub.0), meta.display_name.clone());
     } else {
         state.handle.refresh_all_table_snapshots();
     }
 
     Ok(Json(serde_json::json!({
         "user_id": claims.sub.0,
-        "display_name": final_name,
-        "avatar_id": final_avatar,
-    })))
+        "display_name": meta.display_name,
+        "avatar_id": meta.avatar_id,
+        "free_rename_available": meta.free_rename_available,
+        "rename_cooldown_remaining_secs": meta.rename_cooldown_remaining_secs,
+        "next_rename_available_at_secs": meta.next_rename_available_at_secs,
+    }))
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -5305,6 +5655,7 @@ async fn create_club_invite_handler(
 }
 
 async fn public_club_invite_landing_handler(
+    headers: HeaderMap,
     Path(club_code): Path<String>,
     State(state): State<ApiState>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -5324,6 +5675,11 @@ async fn public_club_invite_landing_handler(
         preview.club_name, preview.club_code
     ));
     let store_buttons_html = render_store_buttons_html();
+    let web_path = format!("join/{}", preview.club_code);
+    let custom_scheme = format!("clubpoker://join/{}", preview.club_code);
+    let smart_meta = render_smart_app_redirect_head_meta(&web_path);
+    let smart_script =
+        render_smart_app_redirect_script(&custom_scheme, &web_path, is_link_preview_crawler(&headers));
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -5331,6 +5687,7 @@ async fn public_club_invite_landing_handler(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Join {escaped_name} — Ace Kicker</title>
+{smart_meta}
 <meta property="og:type" content="website" />
 <meta property="og:title" content="{og_title}" />
 <meta property="og:description" content="{og_desc}" />
@@ -5356,11 +5713,12 @@ async fn public_club_invite_landing_handler(
     <p>Request to join this private Ace Kicker club. An admin or manager will approve your request.</p>
     <div class="code">{escaped_code}</div>
     <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
-    <a class="btn" href="clubpoker://join/{escaped_code}">Open in Ace Kicker</a>
+    <a id="open-app-btn" class="btn" href="clubpoker://join/{escaped_code}">Open in Ace Kicker</a>
     {store_buttons_html}
     <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
   </div>
   {INVITE_COPY_SCRIPT}
+  {smart_script}
 </body>
 </html>"#
     );
@@ -6119,6 +6477,7 @@ async fn persist_launched_table(
         next_chip_request_id: 1,
         is_quick_seat: meta.is_quick_seat,
         club_pool_collected: 0,
+        co_host_user_ids_json: serde_json::json!(meta.co_host_user_ids),
     };
     if let Err(first_err) = pg_tables.save_table(&rec).await {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -6463,10 +6822,7 @@ async fn can_terminate_table(
     user_id: AuthUserId,
 ) -> bool {
     if let Some(cid) = meta.club_id {
-        if meta.launched_by.0 == user_id.0 {
-            return true;
-        }
-        state
+        if state
             .handle
             .services()
             .clubs
@@ -6477,6 +6833,19 @@ async fn can_terminate_table(
             )
             .await
             .is_ok()
+        {
+            return true;
+        }
+        if meta.launched_by.0 == user_id.0 {
+            return state
+                .handle
+                .services()
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid.0), user_id)
+                .await
+                .is_ok();
+        }
+        false
     } else {
         meta.owner_id.0 == user_id.0 || meta.launched_by.0 == user_id.0
     }
@@ -6527,11 +6896,11 @@ async fn update_table_rules_handler(
         ));
     }
 
-    if !can_terminate_table(&state, &meta, claims.sub).await {
+    if !is_table_floor_authorized(&state, &meta, claims.sub).await {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "only the table host, club admin, or club manager can update game settings",
+            "only the table host, co-host, club owner, or club manager can update game settings",
         ));
     }
 
@@ -7840,6 +8209,7 @@ async fn list_club_tables_handler(
             continue;
         };
 
+        // `list_club_tables_handler` already verified active membership in `club_id` above.
         let can_terminate = can_floor_terminate || m.launched_by.0 == claims.sub.0;
         let status = if terminating {
             "Terminating"
@@ -8420,7 +8790,12 @@ async fn list_active_tables_handler(
             }
             let can_terminate = if m.tournament_id.is_some() {
                 false
-            } else if m.is_quick_seat || m.launched_by.0 == claims.sub.0 {
+            } else if m.is_quick_seat {
+                true
+            } else if m.club_id.is_none() && m.launched_by.0 == claims.sub.0 {
+                true
+            } else if m.launched_by.0 == claims.sub.0 && preloaded_summary.is_some() {
+                // `preloaded_summary` is populated only from active club memberships.
                 true
             } else {
                 match (m.club_id, preloaded_summary) {
@@ -8500,11 +8875,11 @@ async fn is_table_floor_authorized(
     meta: &crate::actor::TableMetadata,
     user_id: AuthUserId,
 ) -> bool {
+    if meta.is_quick_seat || meta.tournament_id.is_some() {
+        return false;
+    }
     if let Some(cid) = meta.club_id {
-        if meta.launched_by.0 == user_id.0 {
-            return true;
-        }
-        state
+        if state
             .handle
             .services()
             .clubs
@@ -8515,9 +8890,193 @@ async fn is_table_floor_authorized(
             )
             .await
             .is_ok()
+        {
+            return true;
+        }
+        if meta.launched_by.0 == user_id.0 || meta.co_host_user_ids.contains(&user_id.0) {
+            return state
+                .handle
+                .services()
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid.0), user_id)
+                .await
+                .is_ok();
+        }
+        false
+    } else {
+        meta.owner_id.0 == user_id.0
+            || meta.launched_by.0 == user_id.0
+            || meta.co_host_user_ids.contains(&user_id.0)
+    }
+}
+
+async fn can_manage_table_co_hosts(
+    state: &ApiState,
+    meta: &crate::actor::TableMetadata,
+    user_id: AuthUserId,
+) -> bool {
+    if meta.is_quick_seat || meta.tournament_id.is_some() {
+        return false;
+    }
+    if let Some(cid) = meta.club_id {
+        if state
+            .handle
+            .services()
+            .clubs
+            .authorize_floor_action(
+                AuthClubId(cid.0),
+                user_id,
+                FloorPermission::ManageTableFloor,
+            )
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        if meta.launched_by.0 == user_id.0 {
+            return state
+                .handle
+                .services()
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid.0), user_id)
+                .await
+                .is_ok();
+        }
+        false
     } else {
         meta.owner_id.0 == user_id.0 || meta.launched_by.0 == user_id.0
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct AddCoHostPayload {
+    user_id: u64,
+}
+
+async fn add_table_co_host_handler(
+    headers: HeaderMap,
+    Path(id_or_code): Path<String>,
+    State(state): State<ApiState>,
+    Json(body): Json<AddCoHostPayload>,
+) -> Result<Response, ApiError> {
+    set_table_co_host_inner(headers, id_or_code, state, body.user_id, true).await
+}
+
+async fn remove_table_co_host_handler(
+    headers: HeaderMap,
+    Path((id_or_code, target_user_id)): Path<(String, u64)>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    set_table_co_host_inner(headers, id_or_code, state, target_user_id, false).await
+}
+
+async fn set_table_co_host_inner(
+    headers: HeaderMap,
+    id_or_code: String,
+    state: ApiState,
+    target_user_id: u64,
+    promote: bool,
+) -> Result<Response, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    if let Some(replay_resp) = maybe_fly_replay(&state, &headers, &id_or_code).await? {
+        return Ok(replay_resp);
+    }
+    let tid = state
+        .handle
+        .resolve_table_id(&id_or_code)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+    tracing::Span::current().record("table_id", tid.0);
+    let meta = state
+        .handle
+        .table_metadata(tid)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
+
+    if meta.is_quick_seat {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Co-hosts are unavailable on Quick Seat tables.",
+        ));
+    }
+    let view = state.handle.project_table_view_async(tid, None).await?;
+    if meta.tournament_id.is_some() || view.config.tournament_mode {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "tournament_table_managed",
+            "Co-hosts are disabled on tournament tables.",
+        ));
+    }
+    if !can_manage_table_co_hosts(&state, &meta, claims.sub).await {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the table host, club owner, or club manager can manage co-hosts.",
+        ));
+    }
+    if promote && target_user_id == claims.sub.0 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "already_host",
+            "You already have host or manager controls for this table.",
+        ));
+    }
+
+    let mut display_name_hint: Option<String> = None;
+    if promote {
+        if let Some(cid) = meta.club_id {
+            let profile = state
+                .handle
+                .services()
+                .clubs
+                .verify_table_join_eligible(AuthClubId(cid.0), AuthUserId(target_user_id))
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_co_host",
+                        "Co-host must be an active member of this club.",
+                    )
+                })?;
+            let trimmed = profile.club_nickname.trim();
+            if !trimmed.is_empty() {
+                display_name_hint = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    let updated_ids = state
+        .handle
+        .set_table_co_host_async(tid, UserId(target_user_id), promote, display_name_hint)
+        .await
+        .map_err(|e| match e {
+            crate::server::ServerError::Engine(msg) => {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid_co_host", msg)
+            }
+            other => ApiError::from(other),
+        })?;
+
+    if let Some(pg_tables) = &state.pg_tables {
+        if !meta.is_quick_seat {
+            if let Err(err) = pg_tables
+                .update_co_hosts(tid, serde_json::json!(&updated_ids))
+                .await
+            {
+                tracing::warn!(
+                    table_id = tid.0,
+                    error = %err,
+                    "failed to persist updated table co-hosts"
+                );
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "table_id": tid.0,
+        "user_id": target_user_id,
+        "is_co_host": promote,
+        "co_host_user_ids": updated_ids,
+    }))
+    .into_response())
 }
 
 async fn seat_player_handler(
@@ -9134,6 +9693,24 @@ async fn get_table_view_handler(
         .handle
         .project_table_view_async(tid, Some(UserId(claims.sub.0)))
         .await?;
+    let is_tournament = meta.as_ref().is_some_and(|m| m.tournament_id.is_some())
+        || view.config.tournament_mode;
+    let can_manage_floor = match &meta {
+        Some(m) if !m.is_quick_seat && !is_tournament => {
+            is_table_floor_authorized(&state, m, claims.sub).await
+        }
+        _ => false,
+    };
+    let can_manage_co_hosts = match &meta {
+        Some(m) if !m.is_quick_seat && !is_tournament => {
+            can_manage_table_co_hosts(&state, m, claims.sub).await
+        }
+        _ => false,
+    };
+    let co_host_user_ids: Vec<u64> = match &meta {
+        Some(m) if !m.is_quick_seat && !is_tournament => m.co_host_user_ids.clone(),
+        _ => Vec::new(),
+    };
     let pot_total: u64 = view.pots.iter().map(|p| p.amount).sum::<u64>()
         + view
             .seats
@@ -9163,6 +9740,9 @@ async fn get_table_view_handler(
         "pot_total": pot_total,
         "seated_players": view.seats.iter().flatten().count(),
         "can_terminate": can_terminate,
+        "can_manage_floor": can_manage_floor,
+        "can_manage_co_hosts": can_manage_co_hosts,
+        "co_host_user_ids": co_host_user_ids,
         "is_quick_seat": meta.as_ref().is_some_and(|m| m.is_quick_seat),
         "tournament_id": meta.as_ref().and_then(|m| m.tournament_id),
         "tournament_name": meta.as_ref().and_then(|m| m.tournament_name.clone()),
@@ -12046,6 +12626,7 @@ async fn enrich_tournament_lobby_response(
 }
 
 async fn public_tournament_invite_landing_handler(
+    headers: HeaderMap,
     client_ip: Option<Extension<ClientIp>>,
     Path(invite_code): Path<String>,
     State(state): State<ApiState>,
@@ -12136,6 +12717,11 @@ async fn public_tournament_invite_landing_handler(
         preview.starting_stack, preview.table_size
     );
     let store_buttons_html = render_store_buttons_html();
+    let web_path = format!("tourney/{}", preview.invite_code);
+    let custom_scheme = format!("clubpoker://tourney/{}", preview.invite_code);
+    let smart_meta = render_smart_app_redirect_head_meta(&web_path);
+    let smart_script =
+        render_smart_app_redirect_script(&custom_scheme, &web_path, is_link_preview_crawler(&headers));
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -12143,6 +12729,7 @@ async fn public_tournament_invite_landing_handler(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Join {escaped_tourney} — Ace Kicker</title>
+{smart_meta}
 <meta property="og:type" content="website" />
 <meta property="og:title" content="Join {escaped_tourney} — {escaped_club}" />
 <meta property="og:description" content="{og_desc}" />
@@ -12171,11 +12758,12 @@ async fn public_tournament_invite_landing_handler(
     <div class="meta">{}/{} players registered</div>
     <div class="code">{escaped_code}</div>
     <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
-    <a class="btn" href="clubpoker://tourney/{escaped_code}">Open in Ace Kicker</a>
+    <a id="open-app-btn" class="btn" href="clubpoker://tourney/{escaped_code}">Open in Ace Kicker</a>
     {store_buttons_html}
     <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
   </div>
   {INVITE_COPY_SCRIPT}
+  {smart_script}
 </body>
 </html>"#,
         preview.table_size,
@@ -13283,6 +13871,20 @@ fn map_club_schedule_error(err: crate::club_schedules::ClubScheduleError) -> Api
     }
 }
 
+fn schedule_view_to_json(
+    schedule: &poker_pg::ClubGameScheduleView,
+    web_origin: &str,
+) -> serde_json::Value {
+    let mut val = serde_json::to_value(schedule).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "invite_url".to_owned(),
+            serde_json::json!(format!("{web_origin}/game/{}", schedule.invite_code)),
+        );
+    }
+    val
+}
+
 async fn list_club_schedules_handler(
     headers: HeaderMap,
     Path(club_id): Path<u64>,
@@ -13305,7 +13907,12 @@ async fn list_club_schedules_handler(
         .list_schedules(club_id_i64, claims.sub.0, can_manage)
         .await
         .map_err(map_club_schedule_error)?;
-    Ok((StatusCode::OK, Json(serde_json::json!({ "schedules": schedules }))))
+    let web_origin = resolve_public_web_origin(&headers, &state);
+    let enriched: Vec<serde_json::Value> = schedules
+        .iter()
+        .map(|s| schedule_view_to_json(s, &web_origin))
+        .collect();
+    Ok((StatusCode::OK, Json(serde_json::json!({ "schedules": enriched }))))
 }
 
 async fn create_club_schedule_handler(
@@ -13374,7 +13981,11 @@ async fn create_club_schedule_handler(
         });
     }
 
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "schedule": schedule }))))
+    let web_origin = resolve_public_web_origin(&headers, &state);
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "schedule": schedule_view_to_json(&schedule, &web_origin) })),
+    ))
 }
 
 async fn rsvp_club_schedule_handler(
@@ -13401,7 +14012,353 @@ async fn rsvp_club_schedule_handler(
         .rsvp_schedule(club_id_i64, schedule_id, claims.sub.0, &body.status, can_manage, cur_ms)
         .await
         .map_err(map_club_schedule_error)?;
-    Ok((StatusCode::OK, Json(serde_json::json!({ "schedule": schedule }))))
+    let web_origin = resolve_public_web_origin(&headers, &state);
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "schedule": schedule_view_to_json(&schedule, &web_origin) })),
+    ))
+}
+
+async fn public_schedule_invite_landing_handler(
+    headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
+    Path(invite_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<Response, ApiError> {
+    let ip = client_ip
+        .map(|Extension(c)| c.0)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !state.redeem_limiter.allow_ip(ip) {
+        telemetry::inc_rate_limit_rejected("schedule_invite");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many invite lookups. Please try again in a minute.",
+        ));
+    }
+    let schedule = state
+        .club_schedules
+        .get_by_invite_code(&invite_code, 0, false)
+        .await
+        .map_err(map_club_schedule_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Scheduled game invite not found or cancelled.",
+            )
+        })?;
+    let club_id = u64::try_from(schedule.club_id).unwrap_or(0);
+    let snapshot = state
+        .handle
+        .services()
+        .clubs
+        .club_recruitment_snapshot(AuthClubId(club_id), None)
+        .await
+        .ok()
+        .flatten();
+    let club_name = snapshot
+        .as_ref()
+        .map(|s| s.club_name.clone())
+        .unwrap_or_else(|| "Ace Kicker Club".to_owned());
+    let member_count = snapshot.as_ref().map(|s| s.active_member_count).unwrap_or(0);
+    let members_note = if member_count > 0 {
+        format!(" • {member_count} members")
+    } else {
+        String::new()
+    };
+    let escaped_title = escape_html(&schedule.title);
+    let escaped_club = escape_html(&club_name);
+    let escaped_code = escape_html(&schedule.invite_code);
+    let escaped_variant = escape_html(&schedule.variant);
+    let start_ms = schedule.scheduled_start_ms;
+    let og_desc = escape_html(&format!(
+        "{} {}/{} • {}-Max • {}/{} In • Tap to RSVP in Ace Kicker (Virtual Play Chips Only).",
+        schedule.variant,
+        schedule.small_blind,
+        schedule.big_blind,
+        schedule.max_seats,
+        schedule.in_count,
+        schedule.max_seats
+    ));
+    let store_buttons_html = render_store_buttons_html();
+    let web_path = format!("game/{}", schedule.invite_code);
+    let custom_scheme = format!("clubpoker://game/{}", schedule.invite_code);
+    let smart_meta = render_smart_app_redirect_head_meta(&web_path);
+    let smart_script =
+        render_smart_app_redirect_script(&custom_scheme, &web_path, is_link_preview_crawler(&headers));
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{escaped_title} — Ace Kicker</title>
+{smart_meta}
+<meta property="og:type" content="website" />
+<meta property="og:title" content="{escaped_title} — {escaped_club}" />
+<meta property="og:description" content="{og_desc}" />
+<meta property="og:image" content="{OG_IMAGE_URL}" />
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: radial-gradient(circle at top, #0f2920 0%, #071310 60%); color: #f3f8f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }}
+  .card {{ background: #0e211b; border: 1px solid #d9b25f55; border-radius: 20px; padding: 28px; max-width: 400px; width: 100%; text-align: center; box-shadow: 0 18px 40px rgba(0,0,0,0.45); }}
+  .badge {{ display: inline-block; background: #d9b25f22; color: #d9b25f; border: 1px solid #d9b25f55; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; padding: 4px 12px; margin-bottom: 10px; }}
+  .code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 26px; letter-spacing: 3px; color: #d9b25f; background: #153128; padding: 12px 16px; border-radius: 12px; margin: 16px 0 10px; }}
+  .meta {{ color: #c7dcd3; font-size: 14px; margin: 8px 0 4px; }}
+  .btn {{ display: block; background: #d9b25f; color: #1b1405; font-weight: 800; text-decoration: none; padding: 14px 20px; border-radius: 12px; width: 100%; font-size: 15px; border: none; cursor: pointer; margin-top: 8px; }}
+  .btn.sec {{ background: #132b22; color: #d9b25f; border: 1px solid #d9b25f55; font-weight: 700; padding: 11px 16px; font-size: 13.5px; margin-top: 0; }}
+  .store-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }}
+  .btn-store {{ display: block; background: #132b22; color: #f3f8f5; border: 1px solid #35806288; font-weight: 700; text-decoration: none; padding: 10px 10px; border-radius: 10px; text-align: center; font-size: 12px; }}
+  p {{ color: #9bb8ac; font-size: 14px; margin: 8px 0; }}
+  .compliance {{ font-size: 11px; color: #7f9c90; margin-top: 14px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">UPCOMING CLUB GAME</div>
+    <h2>{escaped_title}</h2>
+    <p>Hosted by <strong>{escaped_club}</strong>{members_note}</p>
+    <div class="meta">{escaped_variant} • {}/{} • {}-Max</div>
+    <div class="meta" id="start-time" data-ms="{start_ms}">Scheduled game</div>
+    <div class="meta">{}/{} In • {} Maybe</div>
+    <div class="code">{escaped_code}</div>
+    <button type="button" class="btn sec" data-code="{escaped_code}" data-label="Copy Code" onclick="copyInviteCode(this)">Copy Code</button>
+    <a id="open-app-btn" class="btn" href="clubpoker://game/{escaped_code}">Open in Ace Kicker</a>
+    {store_buttons_html}
+    <p class="compliance">18+ • Virtual Play Chips Only • No Cash Value</p>
+  </div>
+  <script>
+  (function(){{
+    var el = document.getElementById('start-time');
+    if (el) {{
+      var ms = Number(el.getAttribute('data-ms') || '0');
+      if (ms > 0) {{
+        try {{
+          el.textContent = new Date(ms).toLocaleString(undefined, {{ weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }});
+        }} catch (e) {{
+          el.textContent = new Date(ms).toUTCString();
+        }}
+      }}
+    }}
+  }})();
+  </script>
+  {INVITE_COPY_SCRIPT}
+  {smart_script}
+</body>
+</html>"#,
+        schedule.small_blind,
+        schedule.big_blind,
+        schedule.max_seats,
+        schedule.in_count,
+        schedule.max_seats,
+        schedule.maybe_count,
+    );
+    Ok(Html(html).into_response())
+}
+
+async fn get_schedule_by_invite_handler(
+    headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
+    Path(invite_code): Path<String>,
+    State(state): State<ApiState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let ip = client_ip
+        .map(|Extension(c)| c.0)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !state.redeem_limiter.allow(claims.sub.0, ip) {
+        telemetry::inc_rate_limit_rejected("schedule_invite");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many invite lookups. Please try again in a minute.",
+        ));
+    }
+    let initial = state
+        .club_schedules
+        .get_by_invite_code(&invite_code, claims.sub.0, false)
+        .await
+        .map_err(map_club_schedule_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Scheduled game invite not found or cancelled.",
+            )
+        })?;
+    let club_id = u64::try_from(initial.club_id).map_err(|_| {
+        ApiError::new(StatusCode::BAD_REQUEST, "validation_error", "invalid club_id")
+    })?;
+    let snapshot = state
+        .handle
+        .services()
+        .clubs
+        .club_recruitment_snapshot(AuthClubId(club_id), Some(claims.sub))
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "club_not_found", "Club not found."))?;
+    if snapshot.viewer_status == "Banned" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "member_banned",
+            "You are banned from this club.",
+        ));
+    }
+    let can_manage = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let schedule = if can_manage {
+        state
+            .club_schedules
+            .get_by_invite_code(&invite_code, claims.sub.0, true)
+            .await
+            .map_err(map_club_schedule_error)?
+            .unwrap_or(initial)
+    } else {
+        initial
+    };
+    let web_origin = resolve_public_web_origin(&headers, &state);
+    let invite_url = format!("{web_origin}/game/{}", schedule.invite_code);
+    Ok(Json(serde_json::json!({
+        "schedule": schedule_view_to_json(&schedule, &web_origin),
+        "club_id": club_id,
+        "club_name": snapshot.club_name,
+        "club_membership_status": snapshot.viewer_status,
+        "auto_approve_join_requests": snapshot.auto_approve_join_requests,
+        "invite_url": invite_url,
+    })))
+}
+
+async fn rsvp_schedule_by_invite_handler(
+    headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
+    Path(invite_code): Path<String>,
+    State(state): State<ApiState>,
+    Json(body): Json<ClubScheduleRsvpRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let ip = client_ip
+        .map(|Extension(c)| c.0)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !state.redeem_limiter.allow(claims.sub.0, ip) {
+        telemetry::inc_rate_limit_rejected("schedule_invite");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many requests. Please try again in a minute.",
+        ));
+    }
+    let status = body.status.trim().to_ascii_lowercase();
+    if !matches!(status.as_str(), "in" | "maybe" | "out") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "status must be one of in, maybe, or out",
+        ));
+    }
+    let target = state
+        .club_schedules
+        .get_by_invite_code(&invite_code, claims.sub.0, false)
+        .await
+        .map_err(map_club_schedule_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Scheduled game invite not found or cancelled.",
+            )
+        })?;
+    let club_id = u64::try_from(target.club_id).map_err(|_| {
+        ApiError::new(StatusCode::BAD_REQUEST, "validation_error", "invalid club_id")
+    })?;
+
+    let (club_name, membership_status, joined_club, club_join_pending) = if status == "out" {
+        let snapshot = state
+            .handle
+            .services()
+            .clubs
+            .club_recruitment_snapshot(AuthClubId(club_id), Some(claims.sub))
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "club_not_found", "Club not found.")
+            })?;
+        if snapshot.viewer_status == "Banned" {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "member_banned",
+                "You are banned from this club.",
+            ));
+        }
+        (snapshot.club_name, snapshot.viewer_status, false, false)
+    } else {
+        let outcome = state
+            .handle
+            .services()
+            .clubs
+            .ensure_member_for_schedule_invite(AuthClubId(club_id), claims.sub, None)
+            .await?;
+        if outcome.newly_pending {
+            if let Some(pg_club) = state.pg_club.clone() {
+                let hub = Arc::clone(&state.notification_hub);
+                let club_name_bg = outcome.club_name.clone();
+                let applicant_nick = outcome.nickname.clone();
+                let applicant_id = claims.sub.0;
+                let game_title = target.title.clone();
+                let sched_id = target.id;
+                tokio::spawn(async move {
+                    let admins = pg_club
+                        .list_club_admin_ids(AuthClubId(club_id))
+                        .await
+                        .unwrap_or_default();
+                    let recipients: Vec<u64> = admins
+                        .into_iter()
+                        .map(|u| u.0)
+                        .filter(|&uid| uid != applicant_id)
+                        .collect();
+                    if !recipients.is_empty() {
+                        hub.notify_users(
+                            recipients,
+                            "CLUB_JOIN_REQUEST",
+                            Some(club_id),
+                            None,
+                            format!("Join request • {club_name_bg}"),
+                            format!(
+                                "{applicant_nick} RSVP'd to {game_title} and requested to join {club_name_bg}."
+                            ),
+                            serde_json::json!({
+                                "applicant_user_id": applicant_id,
+                                "schedule_id": sched_id,
+                            }),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+        (
+            outcome.club_name,
+            outcome.membership_status,
+            outcome.newly_active,
+            outcome.newly_pending,
+        )
+    };
+
+    let can_manage = is_club_owner_or_manager(&state, club_id, claims.sub).await;
+    let cur_ms = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+    let schedule = state
+        .club_schedules
+        .rsvp_schedule(target.club_id, target.id, claims.sub.0, &status, can_manage, cur_ms)
+        .await
+        .map_err(map_club_schedule_error)?;
+    let web_origin = resolve_public_web_origin(&headers, &state);
+    let invite_url = format!("{web_origin}/game/{}", schedule.invite_code);
+    Ok(Json(serde_json::json!({
+        "schedule": schedule_view_to_json(&schedule, &web_origin),
+        "club_id": club_id,
+        "club_name": club_name,
+        "club_membership_status": membership_status,
+        "joined_club": joined_club,
+        "club_join_pending": club_join_pending,
+        "invite_url": invite_url,
+    })))
 }
 
 async fn cancel_club_schedule_handler(
