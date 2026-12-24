@@ -1672,6 +1672,26 @@ impl TournamentManager {
         list
     }
 
+    /// Load `tournament_id` from PostgreSQL into memory when it is missing (e.g. finished or
+    /// cancelled tournaments that are not recovered on startup but still appear in
+    /// `GET /v1/tournaments/mine`). Enforces the `club_id` tenant guard.
+    async fn ensure_tournament_loaded(&self, club_id: u64, tournament_id: i64) {
+        {
+            let g = self.state.lock().await;
+            if g.tournaments.contains_key(&tournament_id) {
+                return;
+            }
+        }
+        let Some(pg) = &self.pg_tournaments else {
+            return;
+        };
+        if let Ok(Some(pt)) = pg.get_tournament(tournament_id).await {
+            if pt.club_id == club_id {
+                self.hydrate_tournament_from_pg(pt).await;
+            }
+        }
+    }
+
     /// Return the full tournament lobby view for `caller_user_id`.
     pub async fn get_tournament_lobby(
         &self,
@@ -1680,6 +1700,7 @@ impl TournamentManager {
         caller_user_id: u64,
         is_director: bool,
     ) -> Result<Value, TournamentApiError> {
+        self.ensure_tournament_loaded(club_id, tournament_id).await;
         let rec = {
             let g = self.state.lock().await;
             g.tournaments
@@ -1700,6 +1721,7 @@ impl TournamentManager {
         tournament_id: i64,
         is_director: bool,
     ) -> Result<Value, TournamentApiError> {
+        self.ensure_tournament_loaded(club_id, tournament_id).await;
         let rec = {
             let g = self.state.lock().await;
             g.tournaments
