@@ -20,6 +20,7 @@ struct TestEnv {
     auth: Arc<InMemoryAuthService<MockSmsProvider, MockOidcVerifier>>,
     sms: Arc<MockSmsProvider>,
     clubs: Arc<InMemoryClubService<InMemoryAuthService<MockSmsProvider, MockOidcVerifier>>>,
+    billing: Arc<InMemoryBillingService>,
     _handle: poker_server::ServerHandle,
 }
 
@@ -60,6 +61,7 @@ impl TestEnv {
             auth,
             sms,
             clubs,
+            billing,
             _handle: handle,
         }
     }
@@ -281,4 +283,120 @@ fn club_schedules_lifecycle_rbac_and_tenant_isolation() {
     );
     assert_eq!(st, 200);
     assert_eq!(list_after["schedules"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn launch_club_table_links_schedule_and_terminate_archives_once() {
+    let env = TestEnv::new();
+    let (owner_uid, owner_tok) = env.create_user("+919876500101", "SchedLaunchOwner", "127.0.0.10");
+    let (other_uid, other_tok) = env.create_user("+919876500102", "SchedLaunchOther", "127.0.0.11");
+    let _ = block_on(env.billing.grant_starter_credits(
+        poker_billing::UserId::from(owner_uid.0.to_string()),
+        now_ms() / 1_000,
+    ));
+    let _ = block_on(env.billing.grant_starter_credits(
+        poker_billing::UserId::from(other_uid.0.to_string()),
+        now_ms() / 1_000,
+    ));
+    let (club_a_info, _) =
+        block_on(env.clubs.create_club(owner_uid, "Launch Club A", "SchedLaunchOwner"))
+            .expect("create club A");
+    let club_a = club_a_info.club_id;
+    let (club_b_info, _) =
+        block_on(env.clubs.create_club(other_uid, "Launch Club B", "SchedLaunchOther"))
+            .expect("create club B");
+    let club_b = club_b_info.club_id;
+
+    let start_ms = now_ms() as i64 + 30 * 60_000;
+    let (st, created) = env.http_json(
+        "POST",
+        &format!("/v1/clubs/{}/schedules", club_a.0),
+        Some(&owner_tok),
+        Some(&json!({
+            "title": "Tonight Once Game",
+            "variant": "NLH",
+            "small_blind": 10,
+            "big_blind": 20,
+            "max_seats": 6,
+            "scheduled_start_ms": start_ms,
+            "recurrence": "once",
+            "timezone": "UTC",
+        })),
+    );
+    assert_eq!(st, 201, "create: {created}");
+    let sched_id = created["schedule"]["id"].as_i64().unwrap();
+
+    // Cross-club table launch must NOT link club A's schedule.
+    let (st, other_table) = env.http_json(
+        "POST",
+        "/v1/tables/club",
+        Some(&other_tok),
+        Some(&json!({
+            "club_id": club_b.0,
+            "table_name": "Wrong Club Table",
+            "variant": "Nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000,
+            "schedule_id": sched_id,
+        })),
+    );
+    assert_eq!(st, 201, "other table: {other_table}");
+    let (_, list_cross) = env.http_json(
+        "GET",
+        &format!("/v1/clubs/{}/schedules", club_a.0),
+        Some(&owner_tok),
+        None,
+    );
+    assert!(list_cross["schedules"][0]["launched_table_id"].is_null());
+
+    // Same-club launch links schedule -> launched_table_id populated.
+    let (st, launched) = env.http_json(
+        "POST",
+        "/v1/tables/club",
+        Some(&owner_tok),
+        Some(&json!({
+            "club_id": club_a.0,
+            "table_name": "Tonight Once Game",
+            "variant": "Nlh",
+            "max_seats": 6,
+            "small_blind": 10,
+            "big_blind": 20,
+            "min_buyin": 400,
+            "max_buyin": 2000,
+            "schedule_id": sched_id,
+        })),
+    );
+    assert_eq!(st, 201, "launch: {launched}");
+    let table_id = launched["table_id"].as_u64().unwrap();
+
+    let (st, list_live) = env.http_json(
+        "GET",
+        &format!("/v1/clubs/{}/schedules", club_a.0),
+        Some(&owner_tok),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(list_live["schedules"][0]["launched_table_id"], table_id);
+
+    // Terminating the linked table archives the one-time schedule immediately.
+    let (st, term) = env.http_json(
+        "DELETE",
+        &format!("/v1/tables/{table_id}"),
+        Some(&owner_tok),
+        None,
+    );
+    assert_eq!(st, 200, "terminate: {term}");
+    assert_eq!(term["terminated"], true);
+
+    let (st, list_done) = env.http_json(
+        "GET",
+        &format!("/v1/clubs/{}/schedules", club_a.0),
+        Some(&owner_tok),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(list_done["schedules"].as_array().unwrap().len(), 0);
 }

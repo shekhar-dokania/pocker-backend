@@ -21,6 +21,9 @@ pub const WEEKLY_INTERVAL_MS: i64 = 7 * 86_400_000;
 /// Grace period (2 hours) after `scheduled_start_ms` before a weekly schedule rolls over.
 pub const WEEKLY_ROLLOVER_GRACE_MS: i64 = 2 * 3_600 * 1_000;
 
+/// Grace period (2 hours) after `scheduled_start_ms` before an unlaunched one-time schedule auto-expires.
+pub const ONE_TIME_EXPIRY_GRACE_MS: i64 = 2 * 3_600 * 1_000;
+
 /// Notification kind sent to active club members when a new game is scheduled.
 pub const NOTIFICATION_KIND_SCHEDULED: &str = "CLUB_GAME_SCHEDULED";
 
@@ -357,6 +360,7 @@ impl InMemorySchedules {
             viewer_rsvp,
             can_manage,
             invite_code: row.invite_code.clone(),
+            launched_table_id: row.launched_table_id,
         }
     }
 }
@@ -389,33 +393,62 @@ impl ClubScheduleService {
         Self::new(None)
     }
 
-    /// List all active (non-cancelled) schedules for `club_id`.
+    /// List all active (non-cancelled, non-expired) schedules for `club_id` using current wall clock.
     pub async fn list_schedules(
         &self,
         club_id: i64,
         viewer_user_id: u64,
         can_manage: bool,
     ) -> Result<Vec<ClubGameScheduleView>, ClubScheduleError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.list_schedules_at(club_id, viewer_user_id, can_manage, now_ms)
+            .await
+    }
+
+    /// List all active (non-cancelled, non-expired) schedules for `club_id` relative to `now_ms`.
+    pub async fn list_schedules_at(
+        &self,
+        club_id: i64,
+        viewer_user_id: u64,
+        can_manage: bool,
+        now_ms: i64,
+    ) -> Result<Vec<ClubGameScheduleView>, ClubScheduleError> {
         if let Some(pg) = &self.pg {
             let viewer_i64 = i64::try_from(viewer_user_id).unwrap_or(i64::MAX);
             return pg
-                .list_active_for_club(club_id, viewer_i64, can_manage)
+                .list_active_for_club(
+                    club_id,
+                    viewer_i64,
+                    can_manage,
+                    now_ms,
+                    ONE_TIME_EXPIRY_GRACE_MS,
+                )
                 .await
                 .map_err(ClubScheduleError::Internal);
         }
 
+        let expiry_cutoff = now_ms.saturating_sub(ONE_TIME_EXPIRY_GRACE_MS);
         let guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         let mut views: Vec<ClubGameScheduleView> = guard
             .schedules
             .values()
-            .filter(|s| s.club_id == club_id && s.cancelled_at_ms.is_none())
+            .filter(|s| {
+                s.club_id == club_id
+                    && s.cancelled_at_ms.is_none()
+                    && !(s.recurrence == "once"
+                        && s.launched_table_id.is_none()
+                        && s.scheduled_start_ms < expiry_cutoff)
+            })
             .map(|s| guard.to_view(s, viewer_user_id, can_manage))
             .collect();
         views.sort_by_key(|v| (v.scheduled_start_ms, v.id));
         Ok(views)
     }
 
-    /// Fetch an active schedule view by its uppercase shareable `invite_code`.
+    /// Fetch an active (non-expired) schedule view by its uppercase shareable `invite_code`.
     pub async fn get_by_invite_code(
         &self,
         invite_code: &str,
@@ -426,18 +459,35 @@ impl ClubScheduleService {
         if code.len() < 6 || code.len() > 12 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Ok(None);
         }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         if let Some(pg) = &self.pg {
             let viewer_i64 = i64::try_from(viewer_user_id).unwrap_or(i64::MAX);
             return pg
-                .get_active_by_invite_code(&code, viewer_i64, can_manage)
+                .get_active_by_invite_code(
+                    &code,
+                    viewer_i64,
+                    can_manage,
+                    now_ms,
+                    ONE_TIME_EXPIRY_GRACE_MS,
+                )
                 .await
                 .map_err(ClubScheduleError::Internal);
         }
+        let expiry_cutoff = now_ms.saturating_sub(ONE_TIME_EXPIRY_GRACE_MS);
         let guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         let found = guard
             .schedules
             .values()
-            .find(|s| s.cancelled_at_ms.is_none() && s.invite_code.eq_ignore_ascii_case(&code))
+            .find(|s| {
+                s.cancelled_at_ms.is_none()
+                    && s.invite_code.eq_ignore_ascii_case(&code)
+                    && !(s.recurrence == "once"
+                        && s.launched_table_id.is_none()
+                        && s.scheduled_start_ms < expiry_cutoff)
+            })
             .map(|s| guard.to_view(s, viewer_user_id, can_manage));
         Ok(found)
     }
@@ -519,14 +569,22 @@ impl ClubScheduleService {
                 viewer_rsvp: None,
                 can_manage: true,
                 invite_code: row.invite_code,
+                launched_table_id: row.launched_table_id,
             });
         }
 
+        let expiry_cutoff = now_ms.saturating_sub(ONE_TIME_EXPIRY_GRACE_MS);
         let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         let active_count = guard
             .schedules
             .values()
-            .filter(|s| s.club_id == club_id && s.cancelled_at_ms.is_none())
+            .filter(|s| {
+                s.club_id == club_id
+                    && s.cancelled_at_ms.is_none()
+                    && !(s.recurrence == "once"
+                        && s.launched_table_id.is_none()
+                        && s.scheduled_start_ms < expiry_cutoff)
+            })
             .count();
         if active_count >= MAX_ACTIVE_SCHEDULES_PER_CLUB {
             return Err(ClubScheduleError::LimitExceeded(format!(
@@ -551,6 +609,8 @@ impl ClubScheduleService {
             cancelled_at_ms: None,
             created_at_ms: now_ms,
             invite_code,
+            launched_table_id: None,
+            launched_at_ms: None,
         };
         let view = guard.to_view(&row, created_by, true);
         guard.schedules.insert(id, row);
@@ -714,7 +774,82 @@ impl ClubScheduleService {
         Ok(())
     }
 
-    /// Execute one bounded reminder + weekly rollover tick.
+    /// Link a launched live table to an active schedule belonging to `club_id`.
+    ///
+    /// Enforces `club_id` tenant ownership so a launch in club A can never mutate club B's schedule.
+    pub async fn mark_table_launched(
+        &self,
+        club_id: i64,
+        schedule_id: i64,
+        table_id: u64,
+        now_ms: i64,
+    ) -> Result<bool, ClubScheduleError> {
+        let tid_i64 = i64::try_from(table_id).unwrap_or(i64::MAX);
+        if let Some(pg) = &self.pg {
+            return pg
+                .mark_table_launched(schedule_id, club_id, tid_i64, now_ms)
+                .await
+                .map_err(ClubScheduleError::Internal);
+        }
+        let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(row) = guard.schedules.get_mut(&schedule_id) else {
+            return Ok(false);
+        };
+        if row.club_id != club_id || row.cancelled_at_ms.is_some() || row.launched_table_id.is_some()
+        {
+            return Ok(false);
+        }
+        row.launched_table_id = Some(tid_i64);
+        row.launched_at_ms = Some(now_ms);
+        Ok(true)
+    }
+
+    /// Archive one-time schedules or roll weekly schedules forward when their linked table terminates.
+    pub async fn on_table_terminated(&self, table_id: u64, now_ms: i64) -> u64 {
+        let tid_i64 = i64::try_from(table_id).unwrap_or(i64::MAX);
+        if let Some(pg) = &self.pg {
+            match pg
+                .complete_for_terminated_table(tid_i64, now_ms, WEEKLY_INTERVAL_MS)
+                .await
+            {
+                Ok(n) => return n,
+                Err(e) => {
+                    tracing::warn!(table_id, error = %e, "failed to complete schedule for terminated table");
+                    return 0;
+                }
+            }
+        }
+        let mut guard = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let matched: Vec<i64> = guard
+            .schedules
+            .values()
+            .filter(|s| s.cancelled_at_ms.is_none() && s.launched_table_id == Some(tid_i64))
+            .map(|s| s.id)
+            .collect();
+        let mut handled = 0u64;
+        for id in matched {
+            let mut clear_rsvps = false;
+            if let Some(sched) = guard.schedules.get_mut(&id) {
+                if sched.recurrence == "once" {
+                    sched.cancelled_at_ms = Some(now_ms);
+                } else {
+                    sched.scheduled_start_ms =
+                        advance_weekly_start_ms(sched.scheduled_start_ms, now_ms);
+                    sched.launched_table_id = None;
+                    sched.launched_at_ms = None;
+                    sched.reminder_sent_for_ms = None;
+                    clear_rsvps = true;
+                }
+                handled += 1;
+            }
+            if clear_rsvps {
+                guard.rsvps.remove(&id);
+            }
+        }
+        handled
+    }
+
+    /// Execute one bounded reconciliation + one-time expiry + reminder + weekly rollover tick.
     ///
     /// Returns `(reminders_sent, weekly_schedules_rolled_over)`.
     pub async fn run_reminder_and_rollover_tick(
@@ -725,6 +860,19 @@ impl ClubScheduleService {
         let mut reminders_sent = 0usize;
 
         if let Some(pg) = &self.pg {
+            if let Err(e) = pg
+                .reconcile_terminated_launched_tables(now_ms, WEEKLY_INTERVAL_MS)
+                .await
+            {
+                tracing::warn!(error = %e, "failed to reconcile terminated launched schedules");
+            }
+            if let Err(e) = pg
+                .expire_past_once_schedules(now_ms, ONE_TIME_EXPIRY_GRACE_MS)
+                .await
+            {
+                tracing::warn!(error = %e, "failed to expire past one-time club schedules");
+            }
+
             let due = match pg
                 .list_due_reminders(now_ms, SCHEDULE_REMINDER_WINDOW_MS)
                 .await
@@ -803,7 +951,7 @@ impl ClubScheduleService {
             let mut due_ids: Vec<(i64, i64)> = Vec::new();
 
             for sched in guard.schedules.values() {
-                if sched.cancelled_at_ms.is_some() {
+                if sched.cancelled_at_ms.is_some() || sched.launched_table_id.is_some() {
                     continue;
                 }
                 if sched.scheduled_start_ms >= now_ms
@@ -832,6 +980,17 @@ impl ClubScheduleService {
                 }
             }
 
+            let expiry_cutoff = now_ms.saturating_sub(ONE_TIME_EXPIRY_GRACE_MS);
+            for sched in guard.schedules.values_mut() {
+                if sched.cancelled_at_ms.is_none()
+                    && sched.recurrence == "once"
+                    && sched.launched_table_id.is_none()
+                    && sched.scheduled_start_ms < expiry_cutoff
+                {
+                    sched.cancelled_at_ms = Some(now_ms);
+                }
+            }
+
             let cutoff = now_ms.saturating_sub(WEEKLY_ROLLOVER_GRACE_MS);
             let expired_ids: Vec<i64> = guard
                 .schedules
@@ -839,6 +998,7 @@ impl ClubScheduleService {
                 .filter(|s| {
                     s.cancelled_at_ms.is_none()
                         && s.recurrence == "weekly"
+                        && s.launched_table_id.is_none()
                         && s.scheduled_start_ms < cutoff
                 })
                 .map(|s| s.id)
@@ -1157,5 +1317,79 @@ mod tests {
         svc.cancel_schedule(5, created.id, now).await.expect("cancel");
         let after_cancel = svc.update_schedule(5, created.id, 1, &title_only, now).await;
         assert!(matches!(after_cancel, Err(ClubScheduleError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn one_time_schedule_expires_after_2h_and_live_table_lifecycle() {
+        let svc = ClubScheduleService::in_memory();
+        let hub = NotificationHub::in_memory();
+        let now = 1_800_000_000_000i64;
+
+        let mut once_input = sample_input(now + 10 * 60_000);
+        once_input.recurrence = "once".to_owned();
+        let once_sched = svc.create_schedule(7, 1, &once_input, now).await.expect("once");
+        let once_exp_sched = svc
+            .create_schedule(7, 1, &once_input, now)
+            .await
+            .expect("once exp");
+        let weekly_sched = svc
+            .create_schedule(7, 1, &sample_input(now + 10 * 60_000), now)
+            .await
+            .expect("weekly");
+        svc.rsvp_schedule(7, weekly_sched.id, 10, "in", false, now)
+            .await
+            .expect("rsvp");
+
+        // Cross-club launch link must be ignored.
+        assert!(!svc
+            .mark_table_launched(999, once_sched.id, 501, now)
+            .await
+            .expect("cross club"));
+        // Same-club launch links cleanly.
+        assert!(svc
+            .mark_table_launched(7, once_sched.id, 501, now)
+            .await
+            .expect("link once"));
+        assert!(svc
+            .mark_table_launched(7, weekly_sched.id, 502, now)
+            .await
+            .expect("link weekly"));
+
+        // Reminders skip already-launched schedules.
+        let (sent, rolled) = svc.run_reminder_and_rollover_tick(&hub, now).await;
+        assert_eq!(sent, 0);
+        assert_eq!(rolled, 0);
+
+        // Within 2h grace: unlaunched once schedule is still visible.
+        let within_grace = now + 10 * 60_000 + ONE_TIME_EXPIRY_GRACE_MS - 1_000;
+        let list_within = svc.list_schedules_at(7, 10, false, within_grace).await.expect("list");
+        assert!(list_within.iter().any(|s| s.id == once_exp_sched.id));
+        assert!(list_within.iter().any(|s| s.id == once_sched.id && s.launched_table_id == Some(501)));
+
+        // Past 2h grace: unlaunched once schedule disappears and expires on tick,
+        // while live linked once & weekly schedules stay visible and un-rolled.
+        let after_grace = now + 10 * 60_000 + ONE_TIME_EXPIRY_GRACE_MS + 1_000;
+        let (_, rolled_after) = svc.run_reminder_and_rollover_tick(&hub, after_grace).await;
+        assert_eq!(rolled_after, 0);
+        let list_after = svc.list_schedules_at(7, 10, false, after_grace).await.expect("list");
+        assert!(!list_after.iter().any(|s| s.id == once_exp_sched.id));
+        assert!(list_after.iter().any(|s| s.id == once_sched.id && s.launched_table_id == Some(501)));
+        assert!(list_after.iter().any(|s| s.id == weekly_sched.id && s.launched_table_id == Some(502)));
+
+        // Terminating linked tables archives once schedule and rolls weekly schedule forward clearing RSVPs.
+        assert_eq!(svc.on_table_terminated(501, after_grace).await, 1);
+        assert_eq!(svc.on_table_terminated(502, after_grace).await, 1);
+        let list_done = svc.list_schedules_at(7, 10, false, after_grace).await.expect("list");
+        assert!(!list_done.iter().any(|s| s.id == once_sched.id));
+        let rolled_weekly = list_done
+            .iter()
+            .find(|s| s.id == weekly_sched.id)
+            .expect("weekly kept");
+        assert_eq!(rolled_weekly.launched_table_id, None);
+        assert_eq!(
+            rolled_weekly.scheduled_start_ms,
+            weekly_sched.scheduled_start_ms + WEEKLY_INTERVAL_MS
+        );
+        assert_eq!(rolled_weekly.in_count, 0);
     }
 }

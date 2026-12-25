@@ -36,6 +36,10 @@ pub struct ClubGameScheduleRow {
     pub created_at_ms: i64,
     /// Shareable 8-character uppercase invite code for `/game/{invite_code}`.
     pub invite_code: String,
+    /// Linked live `active_tables.table_id` if a table was launched from this schedule.
+    pub launched_table_id: Option<i64>,
+    /// Epoch milliseconds when the linked table was launched, if any.
+    pub launched_at_ms: Option<i64>,
 }
 
 /// API projection of a scheduled club game enriched with RSVP counts and viewer metadata.
@@ -74,6 +78,9 @@ pub struct ClubGameScheduleView {
     pub can_manage: bool,
     /// Shareable 8-character uppercase invite code for `/game/{invite_code}`.
     pub invite_code: String,
+    /// Currently live `table_id` launched from this schedule, if active.
+    #[serde(default)]
+    pub launched_table_id: Option<i64>,
 }
 
 /// Parameters for inserting a new club game schedule.
@@ -275,10 +282,20 @@ impl PgClubScheduleRepo {
             return Err("club not found".to_owned());
         }
 
+        let expiry_cutoff_ms = params.created_at_ms.saturating_sub(2 * 3_600 * 1_000);
         let active_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM club_game_schedules WHERE club_id = $1 AND cancelled_at_ms IS NULL",
+            r#"
+            SELECT COUNT(*)
+            FROM club_game_schedules s
+            LEFT JOIN active_tables t ON t.table_id = s.launched_table_id
+            WHERE s.club_id = $1
+              AND s.cancelled_at_ms IS NULL
+              AND NOT (s.recurrence = 'once' AND s.launched_table_id IS NULL AND s.scheduled_start_ms < $2)
+              AND NOT (s.recurrence = 'once' AND s.launched_table_id IS NOT NULL AND (t.table_id IS NULL OR t.status <> 'Active' OR t.terminated_at_ms IS NOT NULL))
+            "#,
         )
         .bind(params.club_id)
+        .bind(expiry_cutoff_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -296,7 +313,7 @@ impl PgClubScheduleRepo {
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING id, club_id, created_by, title, variant, small_blind, big_blind,
                       max_seats, scheduled_start_ms, recurrence, timezone, reminder_sent_for_ms,
-                      cancelled_at_ms, created_at_ms, invite_code
+                      cancelled_at_ms, created_at_ms, invite_code, launched_table_id, launched_at_ms
             "#,
         )
         .bind(params.club_id)
@@ -387,14 +404,23 @@ impl PgClubScheduleRepo {
                 s.recurrence,
                 s.timezone,
                 s.invite_code,
+                CASE
+                    WHEN s.launched_table_id IS NOT NULL
+                     AND t.table_id IS NOT NULL
+                     AND t.status = 'Active'
+                     AND t.terminated_at_ms IS NULL
+                    THEN s.launched_table_id
+                    ELSE NULL
+                END AS launched_table_id,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
                 COALESCE(SUM(CASE WHEN r.status = 'out' THEN 1 ELSE 0 END), 0)::BIGINT AS out_count,
                 MAX(CASE WHEN r.user_id = $3 THEN r.status ELSE NULL END) AS viewer_rsvp
             FROM club_game_schedules s
+            LEFT JOIN active_tables t ON t.table_id = s.launched_table_id
             LEFT JOIN club_game_rsvps r ON r.schedule_id = s.id
             WHERE s.id = $1 AND s.club_id = $2 AND s.cancelled_at_ms IS NULL
-            GROUP BY s.id
+            GROUP BY s.id, t.table_id, t.status, t.terminated_at_ms
             "#,
         )
         .bind(params.schedule_id)
@@ -412,13 +438,16 @@ impl PgClubScheduleRepo {
         }))
     }
 
-    /// List all active (non-cancelled) schedules for `club_id`, ordered by `scheduled_start_ms`.
+    /// List all active (non-cancelled, non-expired) schedules for `club_id`, ordered by `scheduled_start_ms`.
     pub async fn list_active_for_club(
         &self,
         club_id: i64,
         viewer_user_id: i64,
         can_manage: bool,
+        now_ms: i64,
+        expiry_grace_ms: i64,
     ) -> Result<Vec<ClubGameScheduleView>, String> {
+        let expiry_cutoff_ms = now_ms.saturating_sub(expiry_grace_ms);
         let rows = sqlx::query(
             r#"
             SELECT
@@ -433,19 +462,32 @@ impl PgClubScheduleRepo {
                 s.recurrence,
                 s.timezone,
                 s.invite_code,
+                CASE
+                    WHEN s.launched_table_id IS NOT NULL
+                     AND t.table_id IS NOT NULL
+                     AND t.status = 'Active'
+                     AND t.terminated_at_ms IS NULL
+                    THEN s.launched_table_id
+                    ELSE NULL
+                END AS launched_table_id,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
                 COALESCE(SUM(CASE WHEN r.status = 'out' THEN 1 ELSE 0 END), 0)::BIGINT AS out_count,
                 MAX(CASE WHEN r.user_id = $2 THEN r.status ELSE NULL END) AS viewer_rsvp
             FROM club_game_schedules s
+            LEFT JOIN active_tables t ON t.table_id = s.launched_table_id
             LEFT JOIN club_game_rsvps r ON r.schedule_id = s.id
-            WHERE s.club_id = $1 AND s.cancelled_at_ms IS NULL
-            GROUP BY s.id
+            WHERE s.club_id = $1
+              AND s.cancelled_at_ms IS NULL
+              AND NOT (s.recurrence = 'once' AND s.launched_table_id IS NULL AND s.scheduled_start_ms < $3)
+              AND NOT (s.recurrence = 'once' AND s.launched_table_id IS NOT NULL AND (t.table_id IS NULL OR t.status <> 'Active' OR t.terminated_at_ms IS NOT NULL))
+            GROUP BY s.id, t.table_id, t.status, t.terminated_at_ms
             ORDER BY s.scheduled_start_ms ASC, s.id ASC
             "#,
         )
         .bind(club_id)
         .bind(viewer_user_id)
+        .bind(expiry_cutoff_ms)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -478,14 +520,23 @@ impl PgClubScheduleRepo {
                 s.recurrence,
                 s.timezone,
                 s.invite_code,
+                CASE
+                    WHEN s.launched_table_id IS NOT NULL
+                     AND t.table_id IS NOT NULL
+                     AND t.status = 'Active'
+                     AND t.terminated_at_ms IS NULL
+                    THEN s.launched_table_id
+                    ELSE NULL
+                END AS launched_table_id,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
                 COALESCE(SUM(CASE WHEN r.status = 'out' THEN 1 ELSE 0 END), 0)::BIGINT AS out_count,
                 MAX(CASE WHEN r.user_id = $3 THEN r.status ELSE NULL END) AS viewer_rsvp
             FROM club_game_schedules s
+            LEFT JOIN active_tables t ON t.table_id = s.launched_table_id
             LEFT JOIN club_game_rsvps r ON r.schedule_id = s.id
             WHERE s.id = $1 AND s.club_id = $2 AND s.cancelled_at_ms IS NULL
-            GROUP BY s.id
+            GROUP BY s.id, t.table_id, t.status, t.terminated_at_ms
             "#,
         )
         .bind(schedule_id)
@@ -498,14 +549,17 @@ impl PgClubScheduleRepo {
         Ok(row.as_ref().map(|r| row_to_view(r, can_manage)))
     }
 
-    /// Fetch an active schedule view by its uppercase `invite_code`.
+    /// Fetch an active (non-expired) schedule view by its uppercase `invite_code`.
     pub async fn get_active_by_invite_code(
         &self,
         invite_code: &str,
         viewer_user_id: i64,
         can_manage: bool,
+        now_ms: i64,
+        expiry_grace_ms: i64,
     ) -> Result<Option<ClubGameScheduleView>, String> {
         let code = invite_code.trim().to_ascii_uppercase();
+        let expiry_cutoff_ms = now_ms.saturating_sub(expiry_grace_ms);
         let row = sqlx::query(
             r#"
             SELECT
@@ -520,18 +574,31 @@ impl PgClubScheduleRepo {
                 s.recurrence,
                 s.timezone,
                 s.invite_code,
+                CASE
+                    WHEN s.launched_table_id IS NOT NULL
+                     AND t.table_id IS NOT NULL
+                     AND t.status = 'Active'
+                     AND t.terminated_at_ms IS NULL
+                    THEN s.launched_table_id
+                    ELSE NULL
+                END AS launched_table_id,
                 COALESCE(SUM(CASE WHEN r.status = 'in' THEN 1 ELSE 0 END), 0)::BIGINT AS in_count,
                 COALESCE(SUM(CASE WHEN r.status = 'maybe' THEN 1 ELSE 0 END), 0)::BIGINT AS maybe_count,
                 COALESCE(SUM(CASE WHEN r.status = 'out' THEN 1 ELSE 0 END), 0)::BIGINT AS out_count,
                 MAX(CASE WHEN r.user_id = $2 THEN r.status ELSE NULL END) AS viewer_rsvp
             FROM club_game_schedules s
+            LEFT JOIN active_tables t ON t.table_id = s.launched_table_id
             LEFT JOIN club_game_rsvps r ON r.schedule_id = s.id
-            WHERE upper(s.invite_code) = $1 AND s.cancelled_at_ms IS NULL
-            GROUP BY s.id
+            WHERE upper(s.invite_code) = $1
+              AND s.cancelled_at_ms IS NULL
+              AND NOT (s.recurrence = 'once' AND s.launched_table_id IS NULL AND s.scheduled_start_ms < $3)
+              AND NOT (s.recurrence = 'once' AND s.launched_table_id IS NOT NULL AND (t.table_id IS NULL OR t.status <> 'Active' OR t.terminated_at_ms IS NOT NULL))
+            GROUP BY s.id, t.table_id, t.status, t.terminated_at_ms
             "#,
         )
         .bind(&code)
         .bind(viewer_user_id)
+        .bind(expiry_cutoff_ms)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -625,9 +692,10 @@ impl PgClubScheduleRepo {
             r#"
             SELECT id, club_id, created_by, title, variant, small_blind, big_blind,
                    max_seats, scheduled_start_ms, recurrence, timezone, reminder_sent_for_ms,
-                   cancelled_at_ms, created_at_ms, invite_code
+                   cancelled_at_ms, created_at_ms, invite_code, launched_table_id, launched_at_ms
             FROM club_game_schedules
             WHERE cancelled_at_ms IS NULL
+              AND launched_table_id IS NULL
               AND scheduled_start_ms BETWEEN $1 AND $2
               AND reminder_sent_for_ms IS DISTINCT FROM scheduled_start_ms
             ORDER BY scheduled_start_ms ASC, id ASC
@@ -693,43 +761,251 @@ impl PgClubScheduleRepo {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Roll over expired `"weekly"` schedules whose `scheduled_start_ms < now_ms - grace_ms`.
+    /// Link a launched live table to an active schedule enforcing `club_id` tenant ownership.
     ///
-    /// Advances each in the schedule's IANA timezone using PostgreSQL calendar interval arithmetic
-    /// (`+ N * INTERVAL '7 days'`) so wall-clock times stay locked across DST transitions.
-    pub async fn rollover_expired_weekly(
+    /// Returns `Ok(true)` if linked, or `Ok(false)` if missing, cancelled, cross-club, or already
+    /// linked to a different active table.
+    pub async fn mark_table_launched(
+        &self,
+        schedule_id: i64,
+        club_id: i64,
+        table_id: i64,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        let res = sqlx::query(
+            r#"
+            UPDATE club_game_schedules s
+            SET launched_table_id = $3,
+                launched_at_ms = $4
+            WHERE s.id = $1
+              AND s.club_id = $2
+              AND s.cancelled_at_ms IS NULL
+              AND (
+                  s.launched_table_id IS NULL
+                  OR NOT EXISTS (
+                      SELECT 1
+                      FROM active_tables t
+                      WHERE t.table_id = s.launched_table_id
+                        AND t.status = 'Active'
+                        AND t.terminated_at_ms IS NULL
+                  )
+              )
+            "#,
+        )
+        .bind(schedule_id)
+        .bind(club_id)
+        .bind(table_id)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Archive unlaunched one-time (`once`) schedules past `now_ms - grace_ms`.
+    pub async fn expire_past_once_schedules(
         &self,
         now_ms: i64,
         grace_ms: i64,
-        week_ms: i64,
     ) -> Result<u64, String> {
         let cutoff = now_ms.saturating_sub(grace_ms);
-        let expired: Vec<(i64, i64, String)> = sqlx::query_as(
+        let res = sqlx::query(
             r#"
-            SELECT id, scheduled_start_ms, timezone
-            FROM club_game_schedules
+            UPDATE club_game_schedules
+            SET cancelled_at_ms = $1
             WHERE cancelled_at_ms IS NULL
-              AND recurrence = 'weekly'
-              AND scheduled_start_ms < $1
-            ORDER BY id ASC
-            LIMIT 200
+              AND recurrence = 'once'
+              AND launched_table_id IS NULL
+              AND scheduled_start_ms < $2
             "#,
         )
+        .bind(now_ms)
         .bind(cutoff)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(res.rows_affected())
+    }
+
+    /// Complete any active schedules linked to terminated `table_id`:
+    /// archives `"once"` schedules and rolls `"weekly"` schedules forward DST-safely.
+    pub async fn complete_for_terminated_table(
+        &self,
+        table_id: i64,
+        now_ms: i64,
+        week_ms: i64,
+    ) -> Result<u64, String> {
+        let rows: Vec<(i64, i64, String, String)> = sqlx::query_as(
+            r#"
+            SELECT id, scheduled_start_ms, timezone, recurrence
+            FROM club_game_schedules
+            WHERE cancelled_at_ms IS NULL
+              AND launched_table_id = $1
+            "#,
+        )
+        .bind(table_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
 
-        let mut rolled = 0u64;
-        for (schedule_id, old_start_ms, timezone) in expired {
-            let tz = if timezone.trim().is_empty() {
-                "UTC"
-            } else {
-                timezone.trim()
-            };
-            let diff = now_ms.saturating_sub(old_start_ms);
-            let mut weeks = i32::try_from(diff / week_ms + 1).unwrap_or(1).max(1);
-            let mut next_start_ms: i64 = sqlx::query_scalar(
+        let mut handled = 0u64;
+        for (schedule_id, old_start_ms, timezone, recurrence) in rows {
+            if self
+                .complete_single_launched_schedule(
+                    schedule_id,
+                    old_start_ms,
+                    &timezone,
+                    &recurrence,
+                    now_ms,
+                    week_ms,
+                )
+                .await?
+            {
+                handled += 1;
+            }
+        }
+        Ok(handled)
+    }
+
+    /// Reconcile active schedules whose linked table is no longer `'Active'` in `active_tables`.
+    pub async fn reconcile_terminated_launched_tables(
+        &self,
+        now_ms: i64,
+        week_ms: i64,
+    ) -> Result<u64, String> {
+        let rows: Vec<(i64, i64, String, String)> = sqlx::query_as(
+            r#"
+            SELECT s.id, s.scheduled_start_ms, s.timezone, s.recurrence
+            FROM club_game_schedules s
+            WHERE s.cancelled_at_ms IS NULL
+              AND s.launched_table_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM active_tables t
+                  WHERE t.table_id = s.launched_table_id
+                    AND t.status = 'Active'
+                    AND t.terminated_at_ms IS NULL
+              )
+            ORDER BY s.id ASC
+            LIMIT 200
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut handled = 0u64;
+        for (schedule_id, old_start_ms, timezone, recurrence) in rows {
+            if self
+                .complete_single_launched_schedule(
+                    schedule_id,
+                    old_start_ms,
+                    &timezone,
+                    &recurrence,
+                    now_ms,
+                    week_ms,
+                )
+                .await?
+            {
+                handled += 1;
+            }
+        }
+        Ok(handled)
+    }
+
+    async fn complete_single_launched_schedule(
+        &self,
+        schedule_id: i64,
+        old_start_ms: i64,
+        timezone: &str,
+        recurrence: &str,
+        now_ms: i64,
+        week_ms: i64,
+    ) -> Result<bool, String> {
+        if recurrence == "once" {
+            let res = sqlx::query(
+                r#"
+                UPDATE club_game_schedules
+                SET cancelled_at_ms = $2
+                WHERE id = $1 AND cancelled_at_ms IS NULL AND launched_table_id IS NOT NULL
+                "#,
+            )
+            .bind(schedule_id)
+            .bind(now_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            return Ok(res.rows_affected() > 0);
+        }
+
+        let next_start_ms = self
+            .compute_next_weekly_start_ms(old_start_ms, timezone, now_ms, week_ms)
+            .await?;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let updated = sqlx::query(
+            r#"
+            UPDATE club_game_schedules
+            SET scheduled_start_ms = $2,
+                launched_table_id = NULL,
+                launched_at_ms = NULL,
+                reminder_sent_for_ms = NULL
+            WHERE id = $1
+              AND cancelled_at_ms IS NULL
+              AND launched_table_id IS NOT NULL
+            "#,
+        )
+        .bind(schedule_id)
+        .bind(next_start_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if updated.rows_affected() > 0 {
+            sqlx::query("DELETE FROM club_game_rsvps WHERE schedule_id = $1")
+                .bind(schedule_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn compute_next_weekly_start_ms(
+        &self,
+        old_start_ms: i64,
+        timezone: &str,
+        now_ms: i64,
+        week_ms: i64,
+    ) -> Result<i64, String> {
+        let tz = if timezone.trim().is_empty() {
+            "UTC"
+        } else {
+            timezone.trim()
+        };
+        let diff = now_ms.saturating_sub(old_start_ms);
+        let mut weeks = i32::try_from(diff / week_ms + 1).unwrap_or(1).max(1);
+        let mut next_start_ms: i64 = sqlx::query_scalar(
+            r#"
+            SELECT (
+                EXTRACT(EPOCH FROM (
+                    ((to_timestamp($1::double precision / 1000.0) AT TIME ZONE $2)
+                        + ($3::int * INTERVAL '7 days'))
+                    AT TIME ZONE $2
+                )) * 1000
+            )::bigint
+            "#,
+        )
+        .bind(old_start_ms)
+        .bind(tz)
+        .bind(weeks)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if next_start_ms <= now_ms {
+            weeks = weeks.saturating_add(1);
+            next_start_ms = sqlx::query_scalar(
                 r#"
                 SELECT (
                     EXTRACT(EPOCH FROM (
@@ -746,27 +1022,44 @@ impl PgClubScheduleRepo {
             .fetch_one(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
+        }
+        Ok(next_start_ms)
+    }
 
-            if next_start_ms <= now_ms {
-                weeks = weeks.saturating_add(1);
-                next_start_ms = sqlx::query_scalar(
-                    r#"
-                    SELECT (
-                        EXTRACT(EPOCH FROM (
-                            ((to_timestamp($1::double precision / 1000.0) AT TIME ZONE $2)
-                                + ($3::int * INTERVAL '7 days'))
-                            AT TIME ZONE $2
-                        )) * 1000
-                    )::bigint
-                    "#,
-                )
-                .bind(old_start_ms)
-                .bind(tz)
-                .bind(weeks)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            }
+    /// Roll over expired `"weekly"` schedules whose `scheduled_start_ms < now_ms - grace_ms`
+    /// and which do not currently have a live linked table.
+    ///
+    /// Advances each in the schedule's IANA timezone using PostgreSQL calendar interval arithmetic
+    /// (`+ N * INTERVAL '7 days'`) so wall-clock times stay locked across DST transitions.
+    pub async fn rollover_expired_weekly(
+        &self,
+        now_ms: i64,
+        grace_ms: i64,
+        week_ms: i64,
+    ) -> Result<u64, String> {
+        let cutoff = now_ms.saturating_sub(grace_ms);
+        let expired: Vec<(i64, i64, String)> = sqlx::query_as(
+            r#"
+            SELECT id, scheduled_start_ms, timezone
+            FROM club_game_schedules
+            WHERE cancelled_at_ms IS NULL
+              AND recurrence = 'weekly'
+              AND launched_table_id IS NULL
+              AND scheduled_start_ms < $1
+            ORDER BY id ASC
+            LIMIT 200
+            "#,
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut rolled = 0u64;
+        for (schedule_id, old_start_ms, timezone) in expired {
+            let next_start_ms = self
+                .compute_next_weekly_start_ms(old_start_ms, &timezone, now_ms, week_ms)
+                .await?;
 
             let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
             let updated = sqlx::query(
@@ -777,6 +1070,7 @@ impl PgClubScheduleRepo {
                   AND scheduled_start_ms = $3
                   AND cancelled_at_ms IS NULL
                   AND recurrence = 'weekly'
+                  AND launched_table_id IS NULL
                 "#,
             )
             .bind(schedule_id)
@@ -817,6 +1111,8 @@ fn row_to_schedule(row: &sqlx::postgres::PgRow) -> ClubGameScheduleRow {
         cancelled_at_ms: row.get("cancelled_at_ms"),
         created_at_ms: row.get("created_at_ms"),
         invite_code: row.get("invite_code"),
+        launched_table_id: row.get("launched_table_id"),
+        launched_at_ms: row.get("launched_at_ms"),
     }
 }
 
@@ -838,5 +1134,6 @@ fn row_to_view(row: &sqlx::postgres::PgRow, can_manage: bool) -> ClubGameSchedul
         viewer_rsvp: row.get("viewer_rsvp"),
         can_manage,
         invite_code: row.get("invite_code"),
+        launched_table_id: row.get("launched_table_id"),
     }
 }

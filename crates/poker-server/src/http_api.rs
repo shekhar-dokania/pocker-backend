@@ -6433,6 +6433,8 @@ struct LaunchClubTablePayload {
     owner_id: Option<u64>,
     #[serde(default)]
     table_name: Option<String>,
+    #[serde(default)]
+    schedule_id: Option<i64>,
     #[serde(flatten)]
     fields: LaunchTableConfigFields,
 }
@@ -6550,6 +6552,24 @@ async fn launch_club_table_handler(
         });
     }
     persist_launched_table(&state, tid).await?;
+    if let Some(sched_id) = body.schedule_id.filter(|&id| id > 0) {
+        if let Ok(club_id_i64) = i64::try_from(body.club_id) {
+            let cur_ms = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+            if let Err(err) = state
+                .club_schedules
+                .mark_table_launched(club_id_i64, sched_id, tid.0, cur_ms)
+                .await
+            {
+                tracing::warn!(
+                    table_id = tid.0,
+                    club_id = body.club_id,
+                    schedule_id = sched_id,
+                    error = %err,
+                    "failed to link launched club table to schedule"
+                );
+            }
+        }
+    }
     telemetry::record_tables_active(state.handle.active_table_count());
     telemetry::record_funnel_event(
         telemetry::FunnelEvent::TableCreated,
@@ -7310,15 +7330,21 @@ async fn terminate_table_handler(
     }
 
     match state.handle.request_terminate_table_async(tid).await? {
-        crate::actor::TerminateTableOutcome::TerminatedNow => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "table_id": tid.0,
-                "terminated": true,
-                "status": "terminated",
-            })),
-        )
-            .into_response()),
+        crate::actor::TerminateTableOutcome::TerminatedNow => {
+            state
+                .club_schedules
+                .on_table_terminated(tid.0, i64::try_from(now_ms()).unwrap_or(i64::MAX))
+                .await;
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "table_id": tid.0,
+                    "terminated": true,
+                    "status": "terminated",
+                })),
+            )
+                .into_response())
+        }
         crate::actor::TerminateTableOutcome::ScheduledAfterHand => Ok((
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
@@ -14708,6 +14734,11 @@ async fn public_schedule_invite_landing_handler(
     let smart_meta = render_smart_app_redirect_head_meta(&web_path);
     let smart_script =
         render_smart_app_redirect_script(&custom_scheme, &web_path, is_link_preview_crawler(&headers));
+    let badge_html = if schedule.launched_table_id.is_some() {
+        r#"<div class="badge" style="background:#167a5233;color:#34d399;border-color:#34d39966">LIVE NOW • CLUB GAME</div>"#
+    } else {
+        r#"<div class="badge">UPCOMING CLUB GAME</div>"#
+    };
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -14737,7 +14768,7 @@ async fn public_schedule_invite_landing_handler(
 </head>
 <body>
   <div class="card">
-    <div class="badge">UPCOMING CLUB GAME</div>
+    {badge_html}
     <h2>{escaped_title}</h2>
     <p>Hosted by <strong>{escaped_club}</strong>{members_note}</p>
     <div class="meta">{escaped_variant} • {}/{} • {}-Max</div>

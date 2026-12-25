@@ -289,6 +289,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "schedule_timezone",
                     include_str!("../../../migrations/0039_schedule_timezone.sql"),
                 ),
+                (
+                    40,
+                    "schedule_launched_table",
+                    include_str!("../../../migrations/0040_schedule_launched_table.sql"),
+                ),
             ];
             Ok(files
                 .iter()
