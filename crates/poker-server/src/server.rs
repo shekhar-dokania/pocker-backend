@@ -720,7 +720,7 @@ impl ServerHandle {
             )
             .await
             .map_err(|e| ServerError::Club(format!("{e:?}")))?;
-        let funding_owner_id = UserId(permit.funding_owner_id.0);
+        let club_funding_owner_id = UserId(permit.funding_owner_id.0);
 
         let table_id = TableId(self.next_table_id.fetch_add(1, Ordering::SeqCst));
         let region = req
@@ -728,19 +728,62 @@ impl ServerHandle {
             .unwrap_or_else(|| self.services.default_region.clone());
         let ts_secs = now_secs();
 
-        self.services
-            .billing
-            .preflight_table_launch(LaunchBillingCheck {
-                owner_id: poker_billing::UserId::from(funding_owner_id.0.to_string()),
-                launched_by: poker_billing::UserId::from(req.actor_id.0.to_string()),
-                club_id: Some(poker_billing::ClubId::from(req.club_id.0.to_string())),
-                table_id: poker_billing::TableId::from(table_id.0.to_string()),
-                tier: req.tier,
-                region: Some(RegionId::from(region.clone())),
-                timestamp_secs: ts_secs,
-            })
-            .await
-            .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+        // Managers try their own wallet first and fall back to the club owner's wallet
+        // (enforcing manager spend caps) only on InsufficientCredits. Club owners and
+        // open-hosting members already have club_funding_owner_id == req.actor_id, so
+        // members never fall back to the club owner's wallet.
+        let funding_owner_id = if club_funding_owner_id != req.actor_id {
+            match self
+                .services
+                .billing
+                .preflight_table_launch(LaunchBillingCheck {
+                    owner_id: poker_billing::UserId::from(req.actor_id.0.to_string()),
+                    launched_by: poker_billing::UserId::from(req.actor_id.0.to_string()),
+                    club_id: Some(poker_billing::ClubId::from(req.club_id.0.to_string())),
+                    table_id: poker_billing::TableId::from(table_id.0.to_string()),
+                    tier: req.tier,
+                    region: Some(RegionId::from(region.clone())),
+                    timestamp_secs: ts_secs,
+                })
+                .await
+            {
+                Ok(_) => req.actor_id,
+                Err(poker_billing::BillingError::InsufficientCredits { .. }) => {
+                    self.services
+                        .billing
+                        .preflight_table_launch(LaunchBillingCheck {
+                            owner_id: poker_billing::UserId::from(
+                                club_funding_owner_id.0.to_string(),
+                            ),
+                            launched_by: poker_billing::UserId::from(req.actor_id.0.to_string()),
+                            club_id: Some(poker_billing::ClubId::from(req.club_id.0.to_string())),
+                            table_id: poker_billing::TableId::from(table_id.0.to_string()),
+                            tier: req.tier,
+                            region: Some(RegionId::from(region.clone())),
+                            timestamp_secs: ts_secs,
+                        })
+                        .await
+                        .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+                    club_funding_owner_id
+                }
+                Err(e) => return Err(ServerError::Billing(format!("{e:?}"))),
+            }
+        } else {
+            self.services
+                .billing
+                .preflight_table_launch(LaunchBillingCheck {
+                    owner_id: poker_billing::UserId::from(club_funding_owner_id.0.to_string()),
+                    launched_by: poker_billing::UserId::from(req.actor_id.0.to_string()),
+                    club_id: Some(poker_billing::ClubId::from(req.club_id.0.to_string())),
+                    table_id: poker_billing::TableId::from(table_id.0.to_string()),
+                    tier: req.tier,
+                    region: Some(RegionId::from(region.clone())),
+                    timestamp_secs: ts_secs,
+                })
+                .await
+                .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+            club_funding_owner_id
+        };
 
         let t_ms = now_ms();
         self.services

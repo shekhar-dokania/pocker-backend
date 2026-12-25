@@ -672,3 +672,129 @@ fn update_my_profile_validates_and_persists_name_and_avatar() {
 
     handle.shutdown();
 }
+
+#[test]
+fn manager_club_table_launch_prefers_manager_wallet_and_falls_back_to_owner() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        Arc::clone(&oidc),
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(InMemoryWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let (owner_id, _) = create_verified_user(&auth, &sms, "+919900070101", "ClubOwner");
+    let (manager_id, _) = create_verified_user(&auth, &sms, "+919900070102", "ClubManager");
+    let (member_id, _) = create_verified_user(&auth, &sms, "+919900070103", "ClubMember");
+
+    let (club, _) =
+        block_on(clubs.create_club(owner_id, "Manager Funding Club", "ClubOwner")).unwrap();
+    let invite = clubs
+        .create_invite_link(
+            club.club_id,
+            owner_id,
+            poker_clubs::InviteApprovalMode::AutoApprove {
+                max_uses: Some(10),
+                expires_at: None,
+            },
+        )
+        .unwrap();
+    block_on(clubs.redeem_invite(&invite.code, manager_id, "ClubManager")).unwrap();
+    block_on(clubs.redeem_invite(&invite.code, member_id, "ClubMember")).unwrap();
+    clubs
+        .appoint_manager(
+            club.club_id,
+            owner_id,
+            manager_id,
+            poker_clubs::ManagerPermissions::default(),
+        )
+        .unwrap();
+    let mut guardrails = poker_clubs::ClubGuardrails::default();
+    guardrails.allow_members_to_host = true;
+    clubs
+        .update_guardrails(club.club_id, owner_id, guardrails)
+        .unwrap();
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+    let handle =
+        PokerServer::start_production(ServerConfig::local_dev("127.0.0.1:0"), services, ProductionExtras::default())
+            .unwrap();
+
+    let owner_bid = poker_billing::UserId::from(owner_id.0.to_string());
+    let manager_bid = poker_billing::UserId::from(manager_id.0.to_string());
+    let member_bid = poker_billing::UserId::from(member_id.0.to_string());
+
+    let launch_as = |actor: poker_auth::UserId, name: &str| {
+        handle.launch_club_table(LaunchClubTableRequest {
+            club_id: poker_core::ClubId(club.club_id.0),
+            actor_id: UserId(actor.0),
+            owner_id: UserId(owner_id.0),
+            table_name: name.to_owned(),
+            tier: TableTier::Standard,
+            config: base_table_config(),
+            region: None,
+        })
+    };
+
+    // 1. Both wallets at 0 -> manager launch fails with InsufficientCredits.
+    let err_both_zero = launch_as(manager_id, "Both Zero").unwrap_err();
+    assert!(
+        format!("{err_both_zero:?}").contains("InsufficientCredits"),
+        "expected InsufficientCredits when both wallets empty, got: {err_both_zero:?}"
+    );
+
+    // 2. Manager funded, owner empty -> succeeds and bills manager.
+    billing.seed_balance(manager_bid.clone(), 5_000);
+    let t_mgr_only = launch_as(manager_id, "Mgr Only").unwrap();
+    let info_mgr_only = billing
+        .table_info(&poker_billing::TableId::from(t_mgr_only.0.to_string()))
+        .unwrap();
+    assert_eq!(info_mgr_only.owner_id, manager_bid);
+    assert_eq!(info_mgr_only.launched_by, manager_bid);
+    assert_eq!(handle.table_metadata(t_mgr_only).unwrap().owner_id, UserId(manager_id.0));
+
+    // 3. Both manager and owner funded -> still bills manager first.
+    billing.seed_balance(owner_bid.clone(), 5_000);
+    let t_both = launch_as(manager_id, "Both Funded").unwrap();
+    let info_both = billing
+        .table_info(&poker_billing::TableId::from(t_both.0.to_string()))
+        .unwrap();
+    assert_eq!(info_both.owner_id, manager_bid);
+    assert_eq!(info_both.launched_by, manager_bid);
+    assert_eq!(handle.table_metadata(t_both).unwrap().owner_id, UserId(manager_id.0));
+
+    // 4. Manager empty, owner funded -> falls back to club owner's wallet.
+    billing.seed_balance(manager_bid.clone(), 0);
+    let t_fallback = launch_as(manager_id, "Owner Fallback").unwrap();
+    let info_fallback = billing
+        .table_info(&poker_billing::TableId::from(t_fallback.0.to_string()))
+        .unwrap();
+    assert_eq!(info_fallback.owner_id, owner_bid);
+    assert_eq!(info_fallback.launched_by, manager_bid);
+    assert_eq!(handle.table_metadata(t_fallback).unwrap().owner_id, UserId(owner_id.0));
+
+    // 5. Open-hosting member empty, owner funded -> NEVER falls back to owner.
+    billing.seed_balance(member_bid, 0);
+    let err_member = launch_as(member_id, "Member Unfunded").unwrap_err();
+    assert!(
+        format!("{err_member:?}").contains("InsufficientCredits"),
+        "member launch must not fall back to club owner, got: {err_member:?}"
+    );
+
+    handle.shutdown();
+}
