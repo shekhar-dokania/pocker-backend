@@ -1013,44 +1013,21 @@ impl ServerHandle {
         }
         ranked_matches.sort_by_key(|(k, _, _, _)| *k);
 
-        // Try matching into the best existing live 9-Max table of the same variant.
+        // Try matching into the best existing live 9-Max table of the same variant (Quick Seat is free).
         for (_, tid, tname, handle) in ranked_matches {
-            let billing_tid =
-                poker_billing::TableId::from(format!("qs:{}:{}:{}", tid.0, req.user_id.0, t_ms));
-            self.services
-                .billing
-                .preflight_table_launch(LaunchBillingCheck {
-                    owner_id: poker_billing::UserId::from(req.user_id.0.to_string()),
-                    launched_by: poker_billing::UserId::from(req.user_id.0.to_string()),
-                    club_id: None,
-                    table_id: billing_tid.clone(),
-                    tier: TableTier::Standard,
-                    region: Some(RegionId::from(self.services.default_region.clone())),
-                    timestamp_secs: ts_secs,
-                })
-                .await
-                .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
-
             match handle
-                .join_quick_seat_human_async(
-                    req.user_id,
-                    req.display_name.clone(),
-                    2_000,
-                    billing_tid.clone(),
-                )
+                .join_quick_seat_human_async(req.user_id, req.display_name.clone(), 2_000)
                 .await
             {
                 Ok(crate::actor::QuickSeatJoinOutcome::SeatedImmediately(_))
                 | Ok(crate::actor::QuickSeatJoinOutcome::QueuedForNextHand) => {
                     return Ok((tid, tname, false));
                 }
-                Ok(crate::actor::QuickSeatJoinOutcome::FullOfHumans) | Err(_) => {
-                    let _ = self.services.billing.close_table_billing(billing_tid).await;
-                }
+                Ok(crate::actor::QuickSeatJoinOutcome::FullOfHumans) | Err(_) => {}
             }
         }
 
-        // No open matching table — bootstrap a brand-new shared 9-Max table.
+        // No open matching table — bootstrap a brand-new shared 9-Max table (Quick Seat is free).
         if self.quick_seat_table_count() >= max_quick_seat {
             return Err(ServerError::Billing(
                 "Quick Seat tables are temporarily full. Please try again shortly.".to_owned(),
@@ -1059,22 +1036,7 @@ impl ServerHandle {
 
         let table_id = TableId(self.next_table_id.fetch_add(1, Ordering::SeqCst));
         let table_name = format!("{variant_label} 10/20");
-        let billing_tid =
-            poker_billing::TableId::from(format!("qs:{}:{}:{}", table_id.0, req.user_id.0, t_ms));
-
-        self.services
-            .billing
-            .preflight_table_launch(LaunchBillingCheck {
-                owner_id: poker_billing::UserId::from(req.user_id.0.to_string()),
-                launched_by: poker_billing::UserId::from(req.user_id.0.to_string()),
-                club_id: None,
-                table_id: billing_tid.clone(),
-                tier: TableTier::Standard,
-                region: Some(RegionId::from(self.services.default_region.clone())),
-                timestamp_secs: ts_secs,
-            })
-            .await
-            .map_err(|e| ServerError::Billing(format!("{e:?}")))?;
+        let _ = ts_secs;
 
         let config = TableConfig {
             variant: req.variant,
@@ -1177,8 +1139,7 @@ impl ServerHandle {
                 )
                 .await;
         }
-        actor_handle
-            .register_quick_seat_initial_roster(initial_opponents, (req.user_id, billing_tid));
+        actor_handle.register_quick_seat_initial_roster(initial_opponents);
 
         let mut guard = self.registry.write().expect("registry rwlock poisoned");
         guard.table_meta.insert(table_id, meta);

@@ -348,9 +348,12 @@ impl PgClubRepo {
         user_id: UserId,
     ) -> Result<Vec<UserClubSummary>, ClubError> {
         let rows = sqlx::query(
-            "SELECT c.club_id, c.name, c.owner_id, c.guardrails_json, m.role, m.club_nickname, m.status
+            "SELECT c.club_id, c.name, c.owner_id, c.guardrails_json, m.role,
+                    COALESCE(NULLIF(TRIM(u.display_name), ''), m.club_nickname) AS club_nickname,
+                    m.status
              FROM club_memberships m
              INNER JOIN clubs c ON c.club_id = m.club_id
+             LEFT JOIN users u ON u.user_id = m.user_id
              WHERE m.user_id = $1 AND m.status IN ('Active', 'Pending')
              ORDER BY CASE WHEN m.status = 'Active' THEN 0 ELSE 1 END, c.club_id ASC",
         )
@@ -1301,20 +1304,26 @@ impl PgClubRepo {
         }
 
         let sql = if can_manage {
-            "SELECT user_id, club_nickname, role, status, joined_at_secs, nickname_locked
-             FROM club_memberships
-             WHERE club_id = $1 AND status IN ('Active', 'Pending')
+            "SELECT m.user_id,
+                    COALESCE(NULLIF(TRIM(u.display_name), ''), m.club_nickname) AS club_nickname,
+                    m.role, m.status, m.joined_at_secs, FALSE AS nickname_locked
+             FROM club_memberships m
+             LEFT JOIN users u ON u.user_id = m.user_id
+             WHERE m.club_id = $1 AND m.status IN ('Active', 'Pending')
              ORDER BY
-               CASE status WHEN 'Pending' THEN 0 ELSE 1 END,
-               CASE role WHEN 'Owner' THEN 0 WHEN 'Manager' THEN 1 ELSE 2 END,
-               joined_at_secs ASC"
+               CASE m.status WHEN 'Pending' THEN 0 ELSE 1 END,
+               CASE m.role WHEN 'Owner' THEN 0 WHEN 'Manager' THEN 1 ELSE 2 END,
+               m.joined_at_secs ASC"
         } else {
-            "SELECT user_id, club_nickname, role, status, joined_at_secs, nickname_locked
-             FROM club_memberships
-             WHERE club_id = $1 AND status = 'Active'
+            "SELECT m.user_id,
+                    COALESCE(NULLIF(TRIM(u.display_name), ''), m.club_nickname) AS club_nickname,
+                    m.role, m.status, m.joined_at_secs, FALSE AS nickname_locked
+             FROM club_memberships m
+             LEFT JOIN users u ON u.user_id = m.user_id
+             WHERE m.club_id = $1 AND m.status = 'Active'
              ORDER BY
-               CASE role WHEN 'Owner' THEN 0 WHEN 'Manager' THEN 1 ELSE 2 END,
-               joined_at_secs ASC"
+               CASE m.role WHEN 'Owner' THEN 0 WHEN 'Manager' THEN 1 ELSE 2 END,
+               m.joined_at_secs ASC"
         };
 
         let rows = sqlx::query(sql)
@@ -2036,8 +2045,13 @@ impl PgClubRepo {
         user_id: UserId,
     ) -> Result<(ClubMembership, Option<ManagerPermissions>), ClubError> {
         let row = sqlx::query(
-            "SELECT role, club_nickname, nickname_locked, admin_alias_note, status, manager_perms_json, joined_at_secs
-             FROM club_memberships WHERE club_id = $1 AND user_id = $2",
+            "SELECT m.role,
+                    COALESCE(NULLIF(TRIM(u.display_name), ''), m.club_nickname) AS club_nickname,
+                    FALSE AS nickname_locked,
+                    m.admin_alias_note, m.status, m.manager_perms_json, m.joined_at_secs
+             FROM club_memberships m
+             LEFT JOIN users u ON u.user_id = m.user_id
+             WHERE m.club_id = $1 AND m.user_id = $2",
         )
         .bind(club_id.0 as i64)
         .bind(user_id.0 as i64)

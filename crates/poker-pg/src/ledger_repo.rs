@@ -226,7 +226,7 @@ impl PgLedgerRepo {
                 let start_ms = window_start_ms.unwrap_or(0) as i64;
                 sqlx::query(
                     "SELECT s.user_id,
-                            COALESCE(NULLIF(TRIM(cm.club_nickname), ''), NULLIF(TRIM(u.display_name), ''), '') AS raw_name,
+                            COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(cm.club_nickname), ''), '') AS raw_name,
                             u.avatar_id AS avatar_id,
                             COALESCE(cm.role, 'Former Member') AS role,
                             SUM(s.net_delta)::BIGINT AS net_delta,
@@ -251,7 +251,7 @@ impl PgLedgerRepo {
             LeaderboardWindow::AllTime => {
                 sqlx::query(
                     "SELECT s.user_id,
-                            COALESCE(NULLIF(TRIM(cm.club_nickname), ''), NULLIF(TRIM(u.display_name), ''), '') AS raw_name,
+                            COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(cm.club_nickname), ''), '') AS raw_name,
                             u.avatar_id AS avatar_id,
                             COALESCE(cm.role, 'Former Member') AS role,
                             SUM(s.net_delta)::BIGINT AS net_delta,

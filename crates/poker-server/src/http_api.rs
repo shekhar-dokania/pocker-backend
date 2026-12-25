@@ -5055,7 +5055,8 @@ async fn submit_grievance_handler(
 struct CreateClubPayload {
     club_id: u64,
     name: String,
-    owner_nickname: String,
+    #[serde(default)]
+    owner_nickname: Option<String>,
     #[serde(default)]
     allow_members_to_host: Option<bool>,
     #[serde(default)]
@@ -5091,24 +5092,41 @@ async fn create_club_handler(
         .services()
         .moderation
         .contains_profanity(trimmed_name)
-        || state
-            .handle
-            .services()
-            .moderation
-            .contains_profanity(&body.owner_nickname)
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "moderation_rejected",
-            "Club name or nickname contains disallowed words.",
+            "Club name contains disallowed words.",
         ));
     }
+    let global_owner_name = if let Some(pg_auth) = &state.pg_auth {
+        pg_auth
+            .get_user_profile(claims.sub)
+            .await
+            .ok()
+            .and_then(|(n, _)| poker_auth::normalize_player_name(&n))
+    } else {
+        state
+            .handle
+            .services()
+            .auth
+            .get_display_name(claims.sub)
+            .await
+            .as_deref()
+            .and_then(poker_auth::normalize_player_name)
+    }
+    .or_else(|| {
+        body.owner_nickname
+            .as_deref()
+            .and_then(poker_auth::normalize_player_name)
+    })
+    .unwrap_or_else(|| poker_auth::random_poker_alias(claims.sub.0 ^ now_secs()));
     pg_club
         .create_club(
             AuthClubId(body.club_id),
             claims.sub,
             trimmed_name,
-            &body.owner_nickname,
+            &global_owner_name,
             Timestamp::from_secs(now_secs()),
             Some(poker_pg::UpdateClubSettingsPatch {
                 allow_members_to_host: body.allow_members_to_host,
@@ -5186,20 +5204,29 @@ async fn join_club_handler(
             "PostgreSQL club repository not configured",
         )
     })?;
-    if let Some(nick) = body.nickname.as_deref() {
-        if state.handle.services().moderation.contains_profanity(nick) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "moderation_rejected",
-                "Club nickname contains disallowed words.",
-            ));
-        }
-    }
+    // Ignore custom club nicknames: player identity uses a single global display_name.
+    let _ = body.nickname.as_deref();
+    let global_name = if let Some(pg_auth) = &state.pg_auth {
+        pg_auth
+            .get_user_profile(claims.sub)
+            .await
+            .ok()
+            .and_then(|(n, _)| poker_auth::normalize_player_name(&n))
+    } else {
+        state
+            .handle
+            .services()
+            .auth
+            .get_display_name(claims.sub)
+            .await
+            .as_deref()
+            .and_then(poker_auth::normalize_player_name)
+    };
     let summary = pg_club
         .join_club(
             AuthClubId(club_id),
             claims.sub,
-            body.nickname.as_deref(),
+            global_name.as_deref(),
             Timestamp::from_secs(now_secs()),
         )
         .await?;
@@ -5518,20 +5545,29 @@ async fn join_club_by_code_handler(
             "PostgreSQL club repository not configured",
         )
     })?;
-    if let Some(nick) = body.nickname.as_deref() {
-        if state.handle.services().moderation.contains_profanity(nick) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "moderation_rejected",
-                "Club nickname contains disallowed words.",
-            ));
-        }
-    }
+    // Ignore custom club nicknames: player identity uses a single global display_name.
+    let _ = body.nickname.as_deref();
+    let global_name = if let Some(pg_auth) = &state.pg_auth {
+        pg_auth
+            .get_user_profile(claims.sub)
+            .await
+            .ok()
+            .and_then(|(n, _)| poker_auth::normalize_player_name(&n))
+    } else {
+        state
+            .handle
+            .services()
+            .auth
+            .get_display_name(claims.sub)
+            .await
+            .as_deref()
+            .and_then(poker_auth::normalize_player_name)
+    };
     let summary = pg_club
         .request_join_by_code(
             &body.code,
             claims.sub,
-            body.nickname.as_deref(),
+            global_name.as_deref(),
             Timestamp::from_secs(now_secs()),
         )
         .await?;
@@ -5789,240 +5825,26 @@ async fn list_club_members_handler(
 
 #[derive(Deserialize)]
 struct UpdateClubNicknamePayload {
+    #[allow(dead_code)]
     nickname: String,
 }
 
 async fn update_club_nickname_handler(
     headers: HeaderMap,
-    Path((club_id, target_user_id)): Path<(u64, u64)>,
+    Path((_club_id, _target_user_id)): Path<(u64, u64)>,
     State(state): State<ApiState>,
-    Json(body): Json<UpdateClubNicknamePayload>,
+    Json(_body): Json<UpdateClubNicknamePayload>,
 ) -> Result<Response, ApiError> {
-    let claims = authenticate_bearer(&headers, &state).await?;
-    let raw = body.nickname.as_str();
-    if raw.chars().any(char::is_control) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_nickname",
-            "Club nickname contains invalid control characters.",
-        ));
-    }
-    let Some(clean) = poker_auth::normalize_player_name(raw) else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_nickname",
-            format!(
-                "Club nickname must be {} to {} letters or numbers.",
-                poker_auth::MIN_PLAYER_NAME_LEN,
-                poker_auth::MAX_PLAYER_NAME_LEN
-            ),
-        ));
-    };
-    if !(poker_auth::MIN_PLAYER_NAME_LEN..=poker_auth::MAX_PLAYER_NAME_LEN)
-        .contains(&clean.chars().count())
-    {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_nickname",
-            format!(
-                "Club nickname must be {} to {} letters or numbers.",
-                poker_auth::MIN_PLAYER_NAME_LEN,
-                poker_auth::MAX_PLAYER_NAME_LEN
-            ),
-        ));
-    }
-    if state
-        .handle
-        .services()
-        .moderation
-        .contains_profanity(&clean)
-    {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_nickname",
-            "Club nickname contains disallowed words.",
-        ));
-    }
-
-    // Authorize before checking live-seat state so unauthorized callers get 403
-    // instead of probing whether another member is seated at a club table.
-    if claims.sub.0 != target_user_id {
-        state
-            .handle
-            .services()
-            .clubs
-            .authorize_floor_action(
-                AuthClubId(club_id),
-                claims.sub,
-                poker_clubs::FloorPermission::ManageMembers,
-            )
-            .await?;
-    }
-
-    // Look up current club nickname so we only block canonical renames while seated at an
-    // active table in this club (casing/spacing tweaks remain permitted).
-    let current_nick = if let Some(pg_club) = state.pg_club.as_ref() {
-        pg_club
-            .get_member_nickname_info(AuthClubId(club_id), AuthUserId(target_user_id))
-            .await
-            .ok()
-            .map(|(n, _, _, _)| n)
-    } else {
-        state
-            .handle
-            .services()
-            .clubs
-            .verify_table_join_eligible(AuthClubId(club_id), AuthUserId(target_user_id))
-            .await
-            .ok()
-            .map(|p| p.club_nickname)
-    };
-
-    let canonical_changed = current_nick.as_deref().is_none_or(|prev| {
-        poker_auth::canonical_player_name_key(prev) != poker_auth::canonical_player_name_key(&clean)
-    });
-    if canonical_changed {
-        let active_tables = state.handle.list_active_tables();
-        for meta in active_tables {
-            if meta.club_id != Some(ClubId(club_id)) {
-                continue;
-            }
-            if let Ok(view) = state
-                .handle
-                .project_table_view_async(meta.table_id, None)
-                .await
-            {
-                if view
-                    .seats
-                    .iter()
-                    .flatten()
-                    .any(|seat| seat.player_id == UserId(target_user_id))
-                {
-                    return Ok((
-                        StatusCode::CONFLICT,
-                        Json(serde_json::json!({
-                            "code": "seated_at_active_table",
-                            "error": "Stand up from active club tables before changing your club nickname.",
-                            "message": "Stand up from active club tables before changing your club nickname.",
-                        })),
-                    )
-                        .into_response());
-                }
-            }
-        }
-    }
-
-    let (updated_nick, nickname_locked) = if let Some(pg_club) = state.pg_club.as_ref() {
-        match pg_club
-            .update_club_nickname(
-                AuthClubId(club_id),
-                claims.sub,
-                AuthUserId(target_user_id),
-                &clean,
-            )
-            .await
-        {
-            Ok(updated) => (updated.nickname, updated.nickname_locked),
-            Err(poker_pg::UpdateClubNicknameError::InvalidNickname(msg)) => {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_nickname",
-                    msg,
-                ));
-            }
-            Err(poker_pg::UpdateClubNicknameError::NicknameReserved {
-                reason,
-                suggestions,
-            }) => {
-                return Ok((
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "code": "club_nickname_reserved",
-                        "error": reason,
-                        "message": reason,
-                        "suggestions": suggestions,
-                    })),
-                )
-                    .into_response());
-            }
-            Err(poker_pg::UpdateClubNicknameError::NicknameTaken { suggestions }) => {
-                return Ok((
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "code": "club_nickname_taken",
-                        "error": "That nickname is already taken. Pick a different nickname.",
-                        "message": "That nickname is already taken. Pick a different nickname.",
-                        "suggestions": suggestions,
-                    })),
-                )
-                    .into_response());
-            }
-            Err(poker_pg::UpdateClubNicknameError::NicknameLocked) => {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "nickname_locked",
-                    "Club nicknames are locked by the club admin.",
-                ));
-            }
-            Err(poker_pg::UpdateClubNicknameError::Club(err)) => return Err(err.into()),
-        }
-    } else {
-        // Mirror cross-table global display_name impersonation guard in in-memory mode.
-        if canonical_changed {
-            let chk = state
-                .handle
-                .services()
-                .auth
-                .check_display_name_availability(AuthUserId(target_user_id), &clean)
-                .await?;
-            if !chk.available {
-                let code = if poker_auth::is_reserved_player_name(&clean) {
-                    "club_nickname_reserved"
-                } else {
-                    "club_nickname_taken"
-                };
-                let msg = chk
-                    .reason
-                    .unwrap_or_else(|| "That nickname is already taken.".to_owned());
-                return Ok((
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "code": code,
-                        "error": msg,
-                        "message": msg,
-                        "suggestions": chk.suggestions,
-                    })),
-                )
-                    .into_response());
-            }
-        }
-        let updated = state
-            .handle
-            .services()
-            .clubs
-            .update_member_nickname(
-                AuthClubId(club_id),
-                claims.sub,
-                AuthUserId(target_user_id),
-                &clean,
-            )
-            .await?;
-        (updated.club_nickname, updated.nickname_locked)
-    };
-
-    state.handle.update_club_player_display_name(
-        ClubId(club_id),
-        UserId(target_user_id),
-        updated_nick.clone(),
-    );
-
-    Ok(Json(serde_json::json!({
-        "club_id": club_id,
-        "user_id": target_user_id,
-        "nickname": format_display_name_for_read(&updated_nick),
-        "nickname_locked": nickname_locked,
-    }))
-    .into_response())
+    let _claims = authenticate_bearer(&headers, &state).await?;
+    Ok((
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "code": "club_nicknames_removed",
+            "error": "Club nicknames have been removed. Update your player name from your profile instead.",
+            "message": "Club nicknames have been removed. Update your player name from your profile instead.",
+        })),
+    )
+        .into_response())
 }
 
 async fn approve_club_request_handler(
@@ -9465,7 +9287,7 @@ async fn set_table_co_host_inner(
     let mut display_name_hint: Option<String> = None;
     if promote {
         if let Some(cid) = meta.club_id {
-            let profile = state
+            let _profile = state
                 .handle
                 .services()
                 .clubs
@@ -9478,10 +9300,25 @@ async fn set_table_co_host_inner(
                         "Co-host must be an active member of this club.",
                     )
                 })?;
-            let trimmed = profile.club_nickname.trim();
-            if !trimmed.is_empty() {
-                display_name_hint = Some(trimmed.to_owned());
-            }
+        }
+        let global_name = if let Some(pg_auth) = &state.pg_auth {
+            pg_auth
+                .get_user_profile(AuthUserId(target_user_id))
+                .await
+                .ok()
+                .and_then(|(n, _)| poker_auth::normalize_player_name(&n))
+        } else {
+            state
+                .handle
+                .services()
+                .auth
+                .get_display_name(AuthUserId(target_user_id))
+                .await
+                .as_deref()
+                .and_then(poker_auth::normalize_player_name)
+        };
+        if let Some(trimmed) = global_name {
+            display_name_hint = Some(trimmed);
         }
     }
 
@@ -9540,7 +9377,6 @@ async fn seat_player_handler(
         .handle
         .resolve_table_id(&id_or_code)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "table not found"))?;
-    let mut club_nickname: Option<String> = None;
     let meta = state.handle.table_metadata(tid);
     if let Some(meta) = &meta {
         if meta.tournament_id.is_some() {
@@ -9551,30 +9387,21 @@ async fn seat_player_handler(
             ));
         }
         if let Some(cid) = meta.club_id {
-            let profile = state
+            let _profile = state
                 .handle
                 .services()
                 .clubs
                 .verify_table_join_eligible(AuthClubId(cid.0), claims.sub)
                 .await?;
-            if !profile.club_nickname.trim().is_empty() {
-                club_nickname = Some(profile.club_nickname);
-            }
         } else {
             ensure_table_access(&state, tid, &id_or_code, claims.sub).await?;
         }
     }
-    // Server-authoritative display name resolution:
-    // 1. Club table: authoritative club_nickname from membership
-    // 2. Global account display_name (pg_auth or in-memory auth)
-    // 3. Fallback to client-supplied body.display_name only if neither server record exists
-    // 4. Deterministic random alias
-    let resolved_name = if let Some(nick) = club_nickname
-        .as_deref()
-        .and_then(poker_auth::normalize_player_name)
-    {
-        nick
-    } else if let Some(pg_auth) = &state.pg_auth {
+    // Server-authoritative single global display name resolution:
+    // 1. Global account display_name (pg_auth or in-memory auth)
+    // 2. Fallback to client-supplied body.display_name only if no server record exists
+    // 3. Deterministic random alias
+    let resolved_name = if let Some(pg_auth) = &state.pg_auth {
         pg_auth
             .get_user_profile(claims.sub)
             .await
@@ -12356,7 +12183,7 @@ mod tests {
         auth.confirm_age_18_plus(other.account.user_id).unwrap();
         let other_jwt = other.tokens.access_token;
 
-        // Grant starter credits to owner only first; confirm 0-credit user is rejected cleanly.
+        // Grant starter credits to owner for the private standalone table; leave other at 0 credits to confirm Quick Seat is free.
         let billing_for_test = Arc::clone(&services.billing);
         let _ = billing_for_test
             .grant_starter_credits(
@@ -12370,22 +12197,6 @@ mod tests {
         let handle = crate::server::PokerServer::start("127.0.0.1:0", services).unwrap();
         let cfg = crate::config::ServerConfig::local_dev("127.0.0.1:0");
         let app = super::build_router(handle.clone(), cfg, super::ProductionExtras::default());
-
-        // 0-credit user cannot join Quick Seat.
-        let unfunded_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/tables/quick-seat")
-                    .header("authorization", format!("Bearer {other_jwt}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"variant":"NLH"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unfunded_resp.status(), StatusCode::PAYMENT_REQUIRED);
 
         // Launch a standalone private NLH table first — Quick Seat must NEVER match into it.
         let _private_tid = handle
@@ -12489,14 +12300,7 @@ mod tests {
             "expected non-full 9-Max start (5..=8 players), got {seated_initial}"
         );
 
-        // Fund second real player and match them into the SAME shared 9-Max Quick Seat table.
-        let _ = billing_for_test
-            .grant_starter_credits(
-                poker_billing::UserId::from(other.account.user_id.0.to_string()),
-                crate::now_secs(),
-            )
-            .await
-            .unwrap();
+        // Second real player (0 credits) matches into the SAME shared 9-Max Quick Seat table for free.
         let join2_resp = app
             .clone()
             .oneshot(

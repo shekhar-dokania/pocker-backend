@@ -294,6 +294,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "schedule_launched_table",
                     include_str!("../../../migrations/0040_schedule_launched_table.sql"),
                 ),
+                (
+                    41,
+                    "unify_global_player_name",
+                    include_str!("../../../migrations/0041_unify_global_player_name.sql"),
+                ),
             ];
             Ok(files
                 .iter()
