@@ -900,6 +900,7 @@ fn disconnect_grace_timer_timebank_and_pause() {
     )
     .unwrap();
     // Turn deadline is 20_000. At 14_000, Seat 0 disconnects (6_000ms remaining on action clock).
+    // Normal action clock continues running first (no immediate grace pause).
     let evs = apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -909,20 +910,58 @@ fn disconnect_grace_timer_timebank_and_pause() {
         },
     )
     .unwrap();
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::DisconnectGraceStarted { .. })));
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.action_deadline_ms,
+        Some(20_000)
+    );
+    assert_eq!(state.hand.as_ref().unwrap().timers.grace_deadline_ms, None);
+
+    // Reconnect before action clock expires at 16_000 -> no grace used, action deadline stays 20_000.
+    let evs = apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(1),
+            connected: true,
+            now_ms: 16_000,
+        },
+    )
+    .unwrap();
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, EngineEvent::DisconnectGraceCancelled { .. })));
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.action_deadline_ms,
+        Some(20_000)
+    );
+
+    // Disconnect again at 18_000 and let action clock expire at 20_000 -> NOW grace starts (20_000 + 25_000 = 45_000)!
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(1),
+            connected: false,
+            now_ms: 18_000,
+        },
+    )
+    .unwrap();
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 20_000 }).unwrap();
     assert!(evs.iter().any(|e| matches!(
         e,
         EngineEvent::DisconnectGraceStarted {
-            deadline_ms: 39_000,
+            deadline_ms: 45_000,
             ..
         }
     )));
     assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, None);
 
-    // Tick at 25_000 (past original action deadline 20_000, but before grace 39_000): does NOT fold!
+    // Tick at 25_000 (before grace 45_000): does NOT fold!
     apply(&mut state, EngineCommand::Tick { now_ms: 25_000 }).unwrap();
     assert_eq!(state.hand.as_ref().unwrap().acting_seat, Some(0));
 
-    // Reconnect at 26_000 -> grace cancelled, action clock resumes with 6_000ms remaining (deadline 32_000)
+    // Reconnect at 26_000 -> grace cancelled, bounded reconnect window granted (min(19_000, min(10_000, 10_000)) = 10_000 -> deadline 36_000)
     let evs = apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -937,15 +976,15 @@ fn disconnect_grace_timer_timebank_and_pause() {
         .any(|e| matches!(e, EngineEvent::DisconnectGraceCancelled { .. })));
     assert_eq!(
         state.hand.as_ref().unwrap().timers.action_deadline_ms,
-        Some(32_000)
+        Some(36_000)
     );
 
-    // Pause at 30_000 (2_000ms left), Tick at 100_000 -> does NOT expire!
+    // Pause at 34_000 (2_000ms left), Tick at 100_000 -> does NOT expire!
     apply(
         &mut state,
         EngineCommand::PauseTable {
             reason: "Floor pause".into(),
-            now_ms: 30_000,
+            now_ms: 34_000,
         },
     )
     .unwrap();
@@ -1809,6 +1848,7 @@ fn disconnect_while_table_paused_preserves_grace_timer_until_resume() {
     .unwrap();
 
     // Acting player disconnects while table is paused at t=5_000.
+    // On a clocked table, the saved action clock remaining time (14_000ms) is preserved, NOT replaced by grace yet.
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -1820,23 +1860,56 @@ fn disconnect_while_table_paused_preserves_grace_timer_until_resume() {
     .unwrap();
     assert_eq!(state.hand.as_ref().unwrap().timers.grace_deadline_ms, None);
     assert_eq!(
-        state.hand.as_ref().unwrap().timers.saved_grace_remaining_ms,
-        Some(30_000)
+        state.hand.as_ref().unwrap().timers.saved_action_remaining_ms,
+        Some(14_000)
     );
 
     // Table stays paused for 10 minutes, then resumes at t=605_000.
+    // Action clock ALWAYS resumes (even though acting player is still offline) so the table never hangs.
     apply(
         &mut state,
         EngineCommand::ResumeTable { now_ms: 605_000 },
     )
     .unwrap();
     assert_eq!(
+        state.hand.as_ref().unwrap().timers.action_deadline_ms,
+        Some(619_000)
+    );
+    assert_eq!(state.hand.as_ref().unwrap().timers.grace_deadline_ms, None);
+
+    // Expire action clock at t=619_000 while still offline -> transitions to disconnect grace (619_000 + 30_000 = 649_000).
+    apply(&mut state, EngineCommand::Tick { now_ms: 619_000 }).unwrap();
+    assert_eq!(
         state.hand.as_ref().unwrap().timers.grace_deadline_ms,
-        Some(635_000)
+        Some(649_000)
     );
 
-    // Tick at t=606_000 must NOT auto-fold the player (still 29s of grace left).
-    apply(&mut state, EngineCommand::Tick { now_ms: 606_000 }).unwrap();
+    // Pause while inside grace at t=625_000 (24_000ms grace left) -> preserves saved_grace_remaining_ms until resume.
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Second break".into(),
+            now_ms: 625_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().timers.grace_deadline_ms, None);
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.saved_grace_remaining_ms,
+        Some(24_000)
+    );
+    apply(
+        &mut state,
+        EngineCommand::ResumeTable { now_ms: 700_000 },
+    )
+    .unwrap();
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.grace_deadline_ms,
+        Some(724_000)
+    );
+
+    // Tick at t=701_000 must NOT auto-fold the player (still 23s of grace left).
+    apply(&mut state, EngineCommand::Tick { now_ms: 701_000 }).unwrap();
     assert!(state.hand.is_some());
     assert!(!state.seats[acting_seat as usize].as_ref().unwrap().folded);
 }
@@ -2172,6 +2245,14 @@ fn inactivity_sit_out_then_sit_back_clears_stale_hand_and_show_cards() {
         },
     )
     .unwrap();
+    let action_dl = state
+        .hand
+        .as_ref()
+        .unwrap()
+        .timers
+        .action_deadline_ms
+        .unwrap();
+    apply(&mut state, EngineCommand::Tick { now_ms: action_dl }).unwrap();
     let deadline_ms = state
         .hand
         .as_ref()
@@ -2467,19 +2548,34 @@ fn disconnect_sets_sitting_out_and_reconnect_preserves_until_sit_back_in() {
     assert!(!state.seats[1].as_ref().unwrap().sitting_out);
     assert_eq!(state.seats[1].as_ref().unwrap().offline_hands_missed, 0);
 
-    // 3. Disconnecting while acting and letting disconnect_grace_ms expire auto-acts and sets sitting_out immediately,
-    // which persists across reconnect until SetSitOut(false).
+    // 3. Disconnecting while acting lets action clock run first, then enters disconnect_grace_ms;
+    // when grace expires it auto-acts and sets sitting_out immediately, persisting across reconnect.
     let (acting_id, _tok, acting_seat) = acting_info(&state);
+    let action_dl = state
+        .hand
+        .as_ref()
+        .unwrap()
+        .timers
+        .action_deadline_ms
+        .unwrap();
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
             player_id: acting_id,
             connected: false,
-            now_ms: 14_000,
+            now_ms: action_dl.saturating_sub(1_000),
         },
     )
     .unwrap();
-    let evs = apply(&mut state, EngineCommand::Tick { now_ms: 19_000 }).unwrap();
+    apply(&mut state, EngineCommand::Tick { now_ms: action_dl }).unwrap();
+    let grace_dl = state
+        .hand
+        .as_ref()
+        .unwrap()
+        .timers
+        .grace_deadline_ms
+        .unwrap();
+    let evs = apply(&mut state, EngineCommand::Tick { now_ms: grace_dl }).unwrap();
     assert!(evs.iter().any(|e| matches!(
         e,
         EngineEvent::SitOutChanged {
@@ -2925,7 +3021,7 @@ fn manual_timebank_activation_and_clock_preservation() {
     assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_chips, 1);
     assert_eq!(state.seats[seat as usize].as_ref().unwrap().timebank_ms, 30_000);
 
-    // Reconnect at t=120_000 -> action_deadline_ms = 176_000.
+    // Reconnect at t=120_000 -> action_deadline_ms stays 170_000 (clock does not pause on disconnect).
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -2935,7 +3031,7 @@ fn manual_timebank_activation_and_clock_preservation() {
         },
     )
     .unwrap();
-    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(176_000));
+    assert_eq!(state.hand.as_ref().unwrap().timers.action_deadline_ms, Some(170_000));
 
     // Act (fold) at t=125_000 -> no fractional deduction (remains 1 chip / 30_000 ms), resets is_timebank_active.
     apply(
@@ -4210,7 +4306,7 @@ fn next_tick_deadline_tracks_earliest_armed_timer_and_pause_state() {
     .unwrap();
     assert_eq!(state.next_tick_deadline_ms(), Some(16_000));
 
-    // Acting player disconnect arms shorter grace deadline (1_200 + 5_000 = 6_200).
+    // Acting player disconnect on a clocked table keeps action_deadline_ms = 16_000 running first.
     let (acting_id, _, _) = acting_info(&state);
     apply(
         &mut state,
@@ -4221,7 +4317,11 @@ fn next_tick_deadline_tracks_earliest_armed_timer_and_pause_state() {
         },
     )
     .unwrap();
-    assert_eq!(state.next_tick_deadline_ms(), Some(6_200));
+    assert_eq!(state.next_tick_deadline_ms(), Some(16_000));
+
+    // Once action clock expires at 16_000 while disconnected, shorter grace deadline arms (16_000 + 5_000 = 21_000).
+    apply(&mut state, EngineCommand::Tick { now_ms: 16_000 }).unwrap();
+    assert_eq!(state.next_tick_deadline_ms(), Some(21_000));
 
     // Pausing ignores Betting deadlines and falls back to the waitlist claim deadline.
     apply(
@@ -5013,5 +5113,307 @@ fn plo5_nine_max_full_hand_rit_and_bomb_pot_invariants() {
     assert!(bp_rec.is_double_board);
     assert_eq!(bp_rec.variant, Variant::Plo5);
     assert!(bp_rec.participants.iter().all(|p| p.dealt_hole_cards.len() == 4));
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn offline_auto_sitout_after_two_minutes_respects_pause_and_reconnect() {
+    use poker_core::OFFLINE_AUTO_SITOUT_MS;
+
+    let cfg = base_config(Variant::Nlh);
+    let mut state = TableState::new(TableId(950), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    // Player 2 disconnects between hands at t=10_000.
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: false,
+            now_ms: 10_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        state.next_tick_deadline_ms(),
+        Some(10_000 + OFFLINE_AUTO_SITOUT_MS)
+    );
+
+    // Before 2m: stays active.
+    apply(
+        &mut state,
+        EngineCommand::Tick {
+            now_ms: 10_000 + OFFLINE_AUTO_SITOUT_MS - 1,
+        },
+    )
+    .unwrap();
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+
+    // Pause for 5m at t=50_000 -> paused time must NOT count toward 2m offline sit-out!
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Floor pause".into(),
+            now_ms: 50_000,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut state,
+        EngineCommand::Tick {
+            now_ms: 350_000,
+        },
+    )
+    .unwrap();
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+
+    // Resume at t=350_000 -> remaining 80_000ms -> deadline is 430_000.
+    apply(&mut state, EngineCommand::ResumeTable { now_ms: 350_000 }).unwrap();
+    assert_eq!(state.next_tick_deadline_ms(), Some(430_000));
+
+    // Reconnect before deadline cancels auto-sit-out.
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: true,
+            now_ms: 420_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.next_tick_deadline_ms(), None);
+    apply(&mut state, EngineCommand::Tick { now_ms: 500_000 }).unwrap();
+    assert!(!state.seats[1].as_ref().unwrap().sitting_out);
+
+    // Disconnect again at t=500_000 and let full 2m elapse -> auto-sits-out!
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: UserId(2),
+            connected: false,
+            now_ms: 500_000,
+        },
+    )
+    .unwrap();
+    let evs = apply(
+        &mut state,
+        EngineCommand::Tick {
+            now_ms: 500_000 + OFFLINE_AUTO_SITOUT_MS,
+        },
+    )
+    .unwrap();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::SitOutChanged {
+            player_id: UserId(2),
+            seat: 1,
+            sitting_out: true,
+        }
+    )));
+    assert!(state.seats[1].as_ref().unwrap().sitting_out);
+    assert_eq!(
+        state.seats[1].as_ref().unwrap().sitting_out_since_ms,
+        Some(500_000 + OFFLINE_AUTO_SITOUT_MS)
+    );
+}
+
+#[test]
+fn tournament_sitting_out_fast_auto_checks_or_folds_and_never_auto_stands_up() {
+    use poker_core::CASH_SITOUT_AUTO_STANDUP_MS;
+
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.tournament_mode = true;
+    cfg.action_clock_ms = Some(15_000);
+    let mut state = TableState::new(TableId(951), None, cfg).unwrap();
+    seat_players(&mut state, 2, 1_000);
+
+    // Player 2 sits out at t=1_000.
+    apply(
+        &mut state,
+        EngineCommand::SetSitOut {
+            player_id: UserId(2),
+            sitting_out: true,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Even after 20 minutes (> 15m cash auto-stand-up), tournament player stays seated.
+    let later = 1_000 + CASH_SITOUT_AUTO_STANDUP_MS + 300_000;
+    apply(&mut state, EngineCommand::Tick { now_ms: later }).unwrap();
+    assert!(state.seats[1].is_some());
+    assert!(state.seats[1].as_ref().unwrap().sitting_out);
+
+    // Start hand: in HU, dealer/SB acts first preflop.
+    // Case A: p1 raises -> sitting-out p2 MUST immediately auto-fold without stalling.
+    let evs = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(951),
+            force_bomb_pot: false,
+            now_ms: later + 1_000,
+        },
+    )
+    .unwrap();
+    if let Some((pid, tok, _)) = state.hand.as_ref().and_then(|h| {
+        let s = h.acting_seat?;
+        Some((state.seats[s as usize].as_ref()?.player_id, h.turn_token, s))
+    }) {
+        assert_eq!(pid, UserId(1));
+        let act_evs = apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::RaiseTo(60),
+                now_ms: later + 2_000,
+            },
+        )
+        .unwrap();
+        assert!(act_evs.iter().any(|e| matches!(
+            e,
+            EngineEvent::ActionApplied {
+                player_id: UserId(2),
+                action: BetAction::Fold,
+                is_auto: true,
+                ..
+            }
+        )));
+    } else {
+        // p2 acted first (SB) and auto-folded immediately during StartHand!
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            EngineEvent::ActionApplied {
+                player_id: UserId(2),
+                action: BetAction::Fold,
+                is_auto: true,
+                ..
+            }
+        )));
+    }
+    assert!(state.hand.is_none());
+    assert!(state.seats[1].as_ref().unwrap().stack < 1_000); // still posted blind!
+    assert!(state.is_chip_conserved());
+
+    // Case B: p1 limps/calls -> sitting-out p2 (BB) immediately auto-checks when free!
+    let evs2 = apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(952),
+            force_bomb_pot: false,
+            now_ms: later + 5_000,
+        },
+    )
+    .unwrap();
+    if state.hand.is_some() {
+        let (pid, tok, _) = acting_info(&state);
+        assert_eq!(pid, UserId(1));
+        let call_evs = apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Call,
+                now_ms: later + 6_000,
+            },
+        )
+        .unwrap();
+        assert!(call_evs.iter().any(|e| matches!(
+            e,
+            EngineEvent::ActionApplied {
+                player_id: UserId(2),
+                action: BetAction::Check,
+                is_auto: true,
+                ..
+            }
+        )));
+    } else {
+        assert!(evs2.iter().any(|e| matches!(
+            e,
+            EngineEvent::ActionApplied {
+                player_id: UserId(2),
+                action: BetAction::Fold,
+                is_auto: true,
+                ..
+            }
+        )));
+    }
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn cash_sitting_out_auto_stands_up_after_15_minutes_and_offers_waitlist() {
+    use poker_core::CASH_SITOUT_AUTO_STANDUP_MS;
+
+    let mut cfg = base_config(Variant::Nlh);
+    cfg.max_seats = 3;
+    let mut state = TableState::new(TableId(952), None, cfg).unwrap();
+    seat_players(&mut state, 3, 1_000);
+
+    // Queue a waitlisted player.
+    apply(
+        &mut state,
+        EngineCommand::JoinWaitlist {
+            player_id: UserId(9),
+            display_name: "Waiter".into(),
+            now_ms: 500,
+        },
+    )
+    .unwrap();
+
+    // Seat 1 (UserId(2)) sits out at t=1_000 and stays out for 15 minutes.
+    apply(
+        &mut state,
+        EngineCommand::SetSitOut {
+            player_id: UserId(2),
+            sitting_out: true,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+
+    // Pause for 5 minutes -> paused time must NOT count toward 15m auto-stand-up.
+    apply(
+        &mut state,
+        EngineCommand::PauseTable {
+            reason: "Break".into(),
+            now_ms: 100_000,
+        },
+    )
+    .unwrap();
+    apply(&mut state, EngineCommand::ResumeTable { now_ms: 400_000 }).unwrap();
+
+    // Before adjusted 15m deadline: still seated.
+    let expected_dl = 1_000 + CASH_SITOUT_AUTO_STANDUP_MS + 300_000;
+    assert_eq!(state.next_tick_deadline_ms(), Some(expected_dl));
+    apply(
+        &mut state,
+        EngineCommand::Tick {
+            now_ms: expected_dl - 1,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[1].is_some());
+
+    // At adjusted 15m deadline: auto-stands-up cleanly, saves timebank, and offers seat to waitlist.
+    let evs = apply(
+        &mut state,
+        EngineCommand::Tick {
+            now_ms: expected_dl,
+        },
+    )
+    .unwrap();
+    assert!(state.seats[1].is_none());
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        EngineEvent::PlayerStoodUp {
+            player_id: UserId(2),
+            seat: 1,
+            cashout: 1_000,
+            ..
+        }
+    )));
+    assert!(state.saved_timebanks.contains_key(&UserId(2)));
+    assert!(state.waitlist.front().is_some_and(|w| w.offered_at_ms.is_some()));
     assert!(state.is_chip_conserved());
 }

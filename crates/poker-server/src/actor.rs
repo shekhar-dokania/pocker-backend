@@ -1770,8 +1770,8 @@ impl TableActor {
         }
 
         // On full server boot, no WebSocket clients are attached yet; transition previously
-        // connected seats into `connected = false` so active turns enter `disconnect_grace_ms`
-        // instead of timing out before mobile clients reconnect.
+        // connected seats into `connected = false` so shifted `action_deadline_ms` timers
+        // fall through to `disconnect_grace_ms` on expiry if mobile clients have not reconnected.
         if mark_seats_disconnected {
             let connected_uids: Vec<UserId> = self
                 .wal

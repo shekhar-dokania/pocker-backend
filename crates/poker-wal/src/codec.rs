@@ -18,6 +18,7 @@ const SNAPSHOT_MAGIC_V4: [u8; 4] = *b"PWS4";
 const SNAPSHOT_MAGIC_V5: [u8; 4] = *b"PWS5";
 const SNAPSHOT_MAGIC_V6: [u8; 4] = *b"PWS6";
 const SNAPSHOT_MAGIC_V7: [u8; 4] = *b"PWS7";
+const SNAPSHOT_MAGIC_V8: [u8; 4] = *b"PWS8";
 const WAL_FRAME_MAGIC_V1: [u8; 4] = *b"PWF1";
 const WAL_FRAME_MAGIC_V2: [u8; 4] = *b"PWF2";
 const WAL_FRAME_MAGIC_V3: [u8; 4] = *b"PWF3";
@@ -63,7 +64,7 @@ pub fn encode_snapshot(data: &WalSnapshotData) -> Result<Vec<u8>, WalError> {
         ));
     }
     let mut raw = Vec::new();
-    raw.extend_from_slice(&SNAPSHOT_MAGIC_V7);
+    raw.extend_from_slice(&SNAPSHOT_MAGIC_V8);
     write_u64(&mut raw, data.wal_seq);
     write_u64(&mut raw, data.timestamp_ms);
     write_table_state_base(&mut raw, &data.base_state);
@@ -104,7 +105,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<WalSnapshotData, WalError> {
     let raw = decompress_bytes(body)?;
     let mut cur = Cursor::new(&raw);
     let magic = cur.read_fixed::<4>()?;
-    let version = if magic == SNAPSHOT_MAGIC_V7 {
+    let version = if magic == SNAPSHOT_MAGIC_V8 {
+        8
+    } else if magic == SNAPSHOT_MAGIC_V7 {
         7
     } else if magic == SNAPSHOT_MAGIC_V6 {
         6
@@ -1369,6 +1372,15 @@ fn write_table_state_base(buf: &mut Vec<u8>, state: &TableState) {
         write_u8(buf, chips);
         write_u64(buf, ms);
     }
+    write_u32(buf, state.disconnect_grace_history.len() as u32);
+    for (&uid, timestamps) in &state.disconnect_grace_history {
+        write_u64(buf, uid.0);
+        write_u32(buf, timestamps.len() as u32);
+        for &ts in timestamps {
+            write_u64(buf, ts);
+        }
+    }
+    write_opt(buf, state.paused_at_ms.as_ref(), |b, v| write_u64(b, *v));
 }
 
 fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState, WalError> {
@@ -1491,6 +1503,24 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         std::collections::BTreeMap::new()
     };
 
+    let (disconnect_grace_history, paused_at_ms) = if version >= 8 {
+        let len = cur.read_len()?;
+        let mut map = std::collections::BTreeMap::new();
+        for _ in 0..len {
+            let uid = UserId(cur.read_u64()?);
+            let ts_len = cur.read_len()?;
+            let mut timestamps = Vec::with_capacity(ts_len);
+            for _ in 0..ts_len {
+                timestamps.push(cur.read_u64()?);
+            }
+            map.insert(uid, timestamps);
+        }
+        let paused_at = read_opt(cur, Cursor::read_u64)?;
+        (map, paused_at)
+    } else {
+        (std::collections::BTreeMap::new(), None)
+    };
+
     Ok(TableState {
         table_id,
         club_id,
@@ -1522,6 +1552,8 @@ fn read_table_state_base(cur: &mut Cursor<'_>, version: u8) -> Result<TableState
         table_player_net,
         club_pool_collected,
         saved_timebanks,
+        paused_at_ms,
+        disconnect_grace_history,
     })
 }
 
@@ -1552,6 +1584,8 @@ fn write_seat_state(buf: &mut Vec<u8>, s: &SeatState) {
     write_u8(buf, s.timebank_chips);
     write_u8(buf, s.consecutive_timeouts);
     write_u8(buf, s.offline_hands_missed);
+    write_opt(buf, s.disconnected_since_ms.as_ref(), |b, v| write_u64(b, *v));
+    write_opt(buf, s.sitting_out_since_ms.as_ref(), |b, v| write_u64(b, *v));
     write_u64(buf, s.session_chips_in);
     write_u64(buf, s.session_chips_out_offset);
     write_u32(buf, s.session_hands_played);
@@ -1603,6 +1637,14 @@ fn read_seat_state(
     } else {
         (0, 0)
     };
+    let (disconnected_since_ms, sitting_out_since_ms) = if version >= 8 {
+        (
+            read_opt(cur, Cursor::read_u64)?,
+            read_opt(cur, Cursor::read_u64)?,
+        )
+    } else {
+        (None, None)
+    };
     let (session_chips_in, session_chips_out_offset, session_hands_played) = if version >= 4 {
         (cur.read_u64()?, cur.read_u64()?, cur.read_u32()?)
     } else {
@@ -1633,6 +1675,8 @@ fn read_seat_state(
         pre_action,
         consecutive_timeouts,
         offline_hands_missed,
+        disconnected_since_ms,
+        sitting_out_since_ms,
         session_chips_in,
         session_chips_out_offset,
         session_hands_played,

@@ -10,7 +10,10 @@ use poker_auth::{
 };
 use poker_billing::{BillingPort, InMemoryBillingService, TableTier};
 use poker_clubs::{ClubLimitsConfig, InMemoryClubService};
-use poker_core::types::{DISCONNECT_GRACE_COOLDOWN_MS, MAX_CHIPS};
+use poker_core::types::{
+    DISCONNECT_GRACE_WINDOW_MS, MAX_CHIPS, MAX_DISCONNECT_GRACES_PER_WINDOW,
+    RECONNECT_ACTION_WINDOW_MS,
+};
 use poker_core::{
     apply, BombPotRule, EngineCommand, EngineError, TableConfig, TableId, TableState, UserId,
     Variant,
@@ -292,7 +295,10 @@ fn sec13_disconnect_grace_budget_cooldown_and_timebank_caps() {
         2
     );
 
-    // 3. Disconnect grace deducts elapsed budget and enforces reconnect cooldown.
+    // 3. Normal clock runs first on disconnect; grace activates ONLY on action-clock expiry while still offline,
+    // is capped at MAX_DISCONNECT_GRACES_PER_WINDOW (2) per rolling DISCONNECT_GRACE_WINDOW_MS (15m),
+    // cannot re-trigger on the same turn, and reconnect restores a bounded decision window (<= 10s).
+    let turn_dl = state.hand.as_ref().unwrap().timers.action_deadline_ms.unwrap();
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
@@ -302,64 +308,309 @@ fn sec13_disconnect_grace_budget_cooldown_and_timebank_caps() {
         },
     )
     .unwrap();
+    assert!(state.hand.as_ref().unwrap().timers.grace_deadline_ms.is_none());
     assert_eq!(
-        state.hand.as_ref().unwrap().timers.grace_deadline_ms,
-        Some(23_000)
+        state.hand.as_ref().unwrap().timers.action_deadline_ms,
+        Some(turn_dl)
     );
-    // Reconnect after 12s -> only 8s grace budget remains.
+    // Returning before action clock expires consumes 0 graces.
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
             player_id: acting_uid,
             connected: true,
-            now_ms: 15_000,
+            now_ms: 4_000,
         },
     )
     .unwrap();
-    assert_eq!(
-        state
-            .hand
-            .as_ref()
-            .unwrap()
-            .grace_remaining_by_seat
-            .get(&acting_seat)
-            .copied(),
-        Some(8_000)
-    );
-    // Immediate disconnect inside cooldown does NOT grant a grace pause.
+    assert!(state
+        .disconnect_grace_history
+        .get(&acting_uid)
+        .map_or(true, Vec::is_empty));
+
+    // Disconnect and let action clock expire -> Grace #1 starts (20_000ms).
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
             player_id: acting_uid,
             connected: false,
-            now_ms: 16_000,
+            now_ms: 5_000,
+        },
+    )
+    .unwrap();
+    apply(&mut state, EngineCommand::Tick { now_ms: turn_dl }).unwrap();
+    assert_eq!(
+        state.hand.as_ref().unwrap().timers.grace_deadline_ms,
+        Some(turn_dl + 20_000)
+    );
+    assert_eq!(
+        state
+            .disconnect_grace_history
+            .get(&acting_uid)
+            .map(Vec::len),
+        Some(1)
+    );
+    // Reconnect after 2s -> bounded decision window (<= RECONNECT_ACTION_WINDOW_MS = 10s).
+    let reconn_t = turn_dl + 2_000;
+    apply(
+        &mut state,
+        EngineCommand::SetConnectionState {
+            player_id: acting_uid,
+            connected: true,
+            now_ms: reconn_t,
         },
     )
     .unwrap();
     assert!(state.hand.as_ref().unwrap().timers.grace_deadline_ms.is_none());
-    // Reconnect then disconnect after cooldown -> only remaining 8s granted.
-    apply(
-        &mut state,
-        EngineCommand::SetConnectionState {
-            player_id: acting_uid,
-            connected: true,
-            now_ms: 17_000,
-        },
-    )
-    .unwrap();
+    let resumed_dl = state.hand.as_ref().unwrap().timers.action_deadline_ms.unwrap();
+    assert_eq!(resumed_dl, reconn_t + RECONNECT_ACTION_WINDOW_MS);
+
+    // Re-disconnect on the SAME turn and expire resumed clock -> NO second grace; auto-acts & sits out!
     apply(
         &mut state,
         EngineCommand::SetConnectionState {
             player_id: acting_uid,
             connected: false,
-            now_ms: 15_000 + DISCONNECT_GRACE_COOLDOWN_MS + 1,
+            now_ms: reconn_t + 1_000,
         },
     )
     .unwrap();
+    apply(&mut state, EngineCommand::Tick { now_ms: resumed_dl }).unwrap();
+    assert!(state.hand.is_none()); // Heads-up fold ends hand
+    assert!(state.seats[acting_seat as usize].as_ref().unwrap().sitting_out);
     assert_eq!(
-        state.hand.as_ref().unwrap().timers.grace_deadline_ms,
-        Some(15_000 + DISCONNECT_GRACE_COOLDOWN_MS + 1 + 8_000)
+        state
+            .disconnect_grace_history
+            .get(&acting_uid)
+            .map(Vec::len),
+        Some(1)
     );
+
+    // Re-sit after standing up does NOT reset rolling grace history.
+    let mut cap_state = TableState::new(TableId(3), None, base_cash_config()).unwrap();
+    for i in 0..MAX_DISCONNECT_GRACES_PER_WINDOW {
+        let t_start = 1_000 + (i as u64) * 60_000;
+        if i == 0 {
+            apply(
+                &mut cap_state,
+                EngineCommand::SeatPlayer {
+                    player_id: p1,
+                    display_name: "Alice".into(),
+                    seat: 0,
+                    buyin: 1_000,
+                    now_ms: 0,
+                },
+            )
+            .unwrap();
+            apply(
+                &mut cap_state,
+                EngineCommand::SeatPlayer {
+                    player_id: p2,
+                    display_name: "Bob".into(),
+                    seat: 1,
+                    buyin: 1_000,
+                    now_ms: 0,
+                },
+            )
+            .unwrap();
+        }
+        apply(
+            &mut cap_state,
+            EngineCommand::StartHand {
+                rng_seed: [(i as u8) + 10; 32],
+                force_bomb_pot: false,
+                now_ms: t_start,
+            },
+        )
+        .unwrap();
+        let a_seat = cap_state.hand.as_ref().unwrap().acting_seat.unwrap();
+        let a_uid = cap_state.seats[a_seat as usize].as_ref().unwrap().player_id;
+        // Force p1 to act if needed by having p2 call/fold; in HU SB acts first preflop.
+        if a_uid != p1 {
+            let tok = cap_state.hand.as_ref().unwrap().turn_token;
+            apply(
+                &mut cap_state,
+                EngineCommand::PlayerAction {
+                    player_id: a_uid,
+                    turn_token: tok,
+                    action: poker_core::BetAction::Call,
+                    now_ms: t_start + 500,
+                },
+            )
+            .unwrap();
+        }
+        let dl = cap_state
+            .hand
+            .as_ref()
+            .unwrap()
+            .timers
+            .action_deadline_ms
+            .unwrap();
+        apply(
+            &mut cap_state,
+            EngineCommand::SetConnectionState {
+                player_id: p1,
+                connected: false,
+                now_ms: t_start + 1_000,
+            },
+        )
+        .unwrap();
+        apply(&mut cap_state, EngineCommand::Tick { now_ms: dl }).unwrap();
+        assert!(cap_state.hand.as_ref().unwrap().timers.grace_deadline_ms.is_some());
+        let gdl = cap_state
+            .hand
+            .as_ref()
+            .unwrap()
+            .timers
+            .grace_deadline_ms
+            .unwrap();
+        apply(&mut cap_state, EngineCommand::Tick { now_ms: gdl }).unwrap();
+        // If auto-check kept the hand alive (e.g. BB facing limp), end the hand cleanly.
+        if cap_state.hand.is_some() {
+            let rem_seat = cap_state.hand.as_ref().unwrap().acting_seat.unwrap();
+            let rem_uid = cap_state.seats[rem_seat as usize].as_ref().unwrap().player_id;
+            let rem_tok = cap_state.hand.as_ref().unwrap().turn_token;
+            apply(
+                &mut cap_state,
+                EngineCommand::PlayerAction {
+                    player_id: rem_uid,
+                    turn_token: rem_tok,
+                    action: poker_core::BetAction::Fold,
+                    now_ms: gdl + 500,
+                },
+            )
+            .unwrap();
+        }
+        apply(
+            &mut cap_state,
+            EngineCommand::SetSitOut {
+                player_id: p1,
+                sitting_out: false,
+                now_ms: gdl + 1_000,
+            },
+        )
+        .unwrap();
+        apply(
+            &mut cap_state,
+            EngineCommand::SetConnectionState {
+                player_id: p1,
+                connected: true,
+                now_ms: gdl + 1_000,
+            },
+        )
+        .unwrap();
+    }
+    // 3rd disconnect within 15m -> NO grace granted, immediate auto-fold & sit out!
+    let t3 = 1_000 + 2 * 60_000;
+    apply(
+        &mut cap_state,
+        EngineCommand::StartHand {
+            rng_seed: [99u8; 32],
+            force_bomb_pot: false,
+            now_ms: t3,
+        },
+    )
+    .unwrap();
+    let a_seat3 = cap_state.hand.as_ref().unwrap().acting_seat.unwrap();
+    if cap_state.seats[a_seat3 as usize].as_ref().unwrap().player_id != p1 {
+        let tok = cap_state.hand.as_ref().unwrap().turn_token;
+        apply(
+            &mut cap_state,
+            EngineCommand::PlayerAction {
+                player_id: p2,
+                turn_token: tok,
+                action: poker_core::BetAction::Call,
+                now_ms: t3 + 500,
+            },
+        )
+        .unwrap();
+    }
+    let dl3 = cap_state
+        .hand
+        .as_ref()
+        .unwrap()
+        .timers
+        .action_deadline_ms
+        .unwrap();
+    apply(
+        &mut cap_state,
+        EngineCommand::SetConnectionState {
+            player_id: p1,
+            connected: false,
+            now_ms: t3 + 1_000,
+        },
+    )
+    .unwrap();
+    apply(&mut cap_state, EngineCommand::Tick { now_ms: dl3 }).unwrap();
+    assert!(cap_state.hand.is_none()); // Exhausted 2/2 graces in 15m window -> immediate fold!
+
+    // After rolling 15m window expires, grace protection resets cleanly.
+    let t_after = 1_000 + DISCONNECT_GRACE_WINDOW_MS + 10_000;
+    let p1_seat = cap_state
+        .seats
+        .iter()
+        .position(|s| s.as_ref().is_some_and(|x| x.player_id == p1))
+        .unwrap();
+    apply(
+        &mut cap_state,
+        EngineCommand::SetConnectionState {
+            player_id: p1,
+            connected: true,
+            now_ms: t_after,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut cap_state,
+        EngineCommand::SetSitOut {
+            player_id: p1,
+            sitting_out: false,
+            now_ms: t_after,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut cap_state,
+        EngineCommand::StartHand {
+            rng_seed: [100u8; 32],
+            force_bomb_pot: false,
+            now_ms: t_after,
+        },
+    )
+    .unwrap();
+    apply(
+        &mut cap_state,
+        EngineCommand::SetConnectionState {
+            player_id: p1,
+            connected: false,
+            now_ms: t_after + 100,
+        },
+    )
+    .unwrap();
+    let a_seat4 = cap_state.hand.as_ref().unwrap().acting_seat.unwrap();
+    if cap_state.seats[a_seat4 as usize].as_ref().unwrap().player_id != p1 {
+        let tok = cap_state.hand.as_ref().unwrap().turn_token;
+        apply(
+            &mut cap_state,
+            EngineCommand::PlayerAction {
+                player_id: p2,
+                turn_token: tok,
+                action: poker_core::BetAction::Call,
+                now_ms: t_after + 500,
+            },
+        )
+        .unwrap();
+    }
+    let dl4 = cap_state
+        .hand
+        .as_ref()
+        .unwrap()
+        .timers
+        .action_deadline_ms
+        .unwrap();
+    apply(&mut cap_state, EngineCommand::Tick { now_ms: dl4 }).unwrap();
+    assert!(cap_state.hand.as_ref().unwrap().timers.grace_deadline_ms.is_some());
+    assert!(!cap_state.seats[p1_seat].as_ref().unwrap().sitting_out);
 
     // 4. Timebank persists across stand-up and re-sit.
     let mut tb_state = TableState::new(TableId(2), None, base_cash_config()).unwrap();

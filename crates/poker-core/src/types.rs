@@ -22,11 +22,26 @@ pub const MAX_TIMEBANK_CHIPS_PER_TURN: u8 = 2;
 /// Cooldown after a disconnect grace timer ends before a new disconnect can pause the action clock.
 pub const DISCONNECT_GRACE_COOLDOWN_MS: u64 = 10_000;
 
+/// Rolling window (15 minutes) over which disconnect grace activations are capped per player per table.
+pub const DISCONNECT_GRACE_WINDOW_MS: u64 = 15 * 60 * 1_000;
+
+/// Maximum disconnect grace activations granted per player within [`DISCONNECT_GRACE_WINDOW_MS`].
+pub const MAX_DISCONNECT_GRACES_PER_WINDOW: usize = 2;
+
+/// Maximum decision window (ms) restored when a player reconnects during active disconnect grace on a clocked table.
+pub const RECONNECT_ACTION_WINDOW_MS: u64 = 10_000;
+
 /// Number of consecutive regular action-clock timeouts before auto-sit-out triggers.
 pub const CONSECUTIVE_TIMEOUTS_FOR_SITOUT: u8 = 3;
 
 /// Number of consecutive dealt hands missed while offline before auto-sit-out triggers.
 pub const OFFLINE_HANDS_FOR_SITOUT: u8 = 2;
+
+/// Wall-clock duration (`2 minutes`) continuously offline before auto-sit-out triggers.
+pub const OFFLINE_AUTO_SITOUT_MS: u64 = 2 * 60 * 1_000;
+
+/// Wall-clock duration (`15 minutes`) sitting out on a cash table before auto-stand-up triggers.
+pub const CASH_SITOUT_AUTO_STANDUP_MS: u64 = 15 * 60 * 1_000;
 
 /// Unique player identifier.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]

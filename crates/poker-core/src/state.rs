@@ -60,6 +60,10 @@ pub struct SeatState {
     pub consecutive_timeouts: u8,
     /// Consecutive dealt hands skipped because the player was disconnected.
     pub offline_hands_missed: u8,
+    /// Timestamp (`ms`) when this seat transitioned to `connected = false` (unpaused elapsed time).
+    pub disconnected_since_ms: Option<u64>,
+    /// Timestamp (`ms`) when this seat transitioned to `sitting_out = true` (unpaused elapsed time).
+    pub sitting_out_since_ms: Option<u64>,
     /// Total chips brought into this sit-down session (initial buy-in + top-ups + positive floor adjustments).
     pub session_chips_in: u64,
     /// Cumulative chips removed mid-session via negative floor adjustments (already counted in `TableState::total_out`).
@@ -126,6 +130,8 @@ pub struct TurnTimerState {
     pub grace_started_at_ms: Option<u64>,
     /// Discrete timebank chips activated during the current turn (capped per turn).
     pub timebank_chips_used_this_turn: u8,
+    /// Whether disconnect grace has already been triggered during the current turn.
+    pub grace_used_this_turn: bool,
 }
 
 /// Active hand state (present during `Betting` and `AwaitingRitConsent`).
@@ -295,6 +301,10 @@ pub struct TableState {
     pub club_pool_collected: u64,
     /// Persisted `(timebank_chips, timebank_ms)` for players who stood up, preventing stand-up/re-sit refills.
     pub saved_timebanks: BTreeMap<UserId, (u8, u64)>,
+    /// Timestamp (`ms`) when the table was paused (used to exclude paused duration from offline/sit-out timers).
+    pub paused_at_ms: Option<u64>,
+    /// Timestamps (`ms`) when each player consumed disconnect grace within the rolling window.
+    pub disconnect_grace_history: BTreeMap<UserId, Vec<u64>>,
 }
 
 impl TableState {
@@ -342,6 +352,8 @@ impl TableState {
             table_player_net: BTreeMap::new(),
             club_pool_collected: 0,
             saved_timebanks: BTreeMap::new(),
+            paused_at_ms: None,
+            disconnect_grace_history: BTreeMap::new(),
         })
     }
 
@@ -376,6 +388,11 @@ impl TableState {
             .min();
 
         if !self.paused {
+            let acting_seat = if self.phase == TablePhase::Betting {
+                self.hand.as_ref().and_then(|h| h.acting_seat)
+            } else {
+                None
+            };
             let hand_dl = match self.phase {
                 TablePhase::AwaitingRitConsent => self
                     .hand
@@ -390,6 +407,26 @@ impl TableState {
             };
             if let Some(dl) = hand_dl {
                 earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+            }
+
+            let has_active_hand = self.hand.is_some();
+            for (idx, seat_opt) in self.seats.iter().enumerate() {
+                let Some(s) = seat_opt.as_ref() else {
+                    continue;
+                };
+                if !s.connected && !s.sitting_out && acting_seat != Some(idx as u8) {
+                    if let Some(since) = s.disconnected_since_ms {
+                        let dl = since.saturating_add(crate::types::OFFLINE_AUTO_SITOUT_MS);
+                        earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+                    }
+                }
+                if !self.config.tournament_mode && s.sitting_out && !(has_active_hand && s.in_hand)
+                {
+                    if let Some(since) = s.sitting_out_since_ms {
+                        let dl = since.saturating_add(crate::types::CASH_SITOUT_AUTO_STANDUP_MS);
+                        earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
+                    }
+                }
             }
         }
         earliest
@@ -441,6 +478,17 @@ impl TableState {
         }
         for entry in &mut self.waitlist {
             if let Some(d) = entry.claim_deadline_ms.as_mut() {
+                *d = d.saturating_add(downtime_ms);
+            }
+        }
+        if let Some(p) = self.paused_at_ms.as_mut() {
+            *p = p.saturating_add(downtime_ms);
+        }
+        for s in self.seats.iter_mut().flatten() {
+            if let Some(d) = s.disconnected_since_ms.as_mut() {
+                *d = d.saturating_add(downtime_ms);
+            }
+            if let Some(d) = s.sitting_out_since_ms.as_mut() {
                 *d = d.saturating_add(downtime_ms);
             }
         }

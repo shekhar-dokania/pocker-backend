@@ -923,7 +923,14 @@ fn ws_floor_chat_moderation_disconnect_grace_and_session_exports() {
     std::thread::sleep(Duration::from_millis(80));
     let view_after_drop = handle.project_table_view(table_id, None).unwrap();
     assert!(!view_after_drop.seats[0].as_ref().unwrap().connected);
-    assert!(view_after_drop.grace_deadline_ms.is_some());
+    // Normal action clock always runs first before disconnect grace triggers.
+    assert!(view_after_drop.grace_deadline_ms.is_none());
+    let action_dl = view_after_drop.action_deadline_ms.unwrap();
+    handle
+        .apply_table_command(table_id, EngineCommand::Tick { now_ms: action_dl })
+        .unwrap();
+    let view_after_action_expiry = handle.project_table_view(table_id, None).unwrap();
+    assert!(view_after_action_expiry.grace_deadline_ms.is_some());
 
     handle.shutdown();
 }

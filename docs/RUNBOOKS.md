@@ -83,7 +83,7 @@ Note: Because Postgres migrations follow expand-and-contract rules, rolling back
   - `POKER_GOOGLE_PUBSUB_SERVICE_ACCOUNT_EMAIL`: expected Pub/Sub OIDC sender email claim (warns loudly in non-dev mode if unset).
   - Security headers (`Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy` on HTML pages) are emitted globally.
   - Remote config `PUT /v1/admin/config` enforces `https://` allowlisted hosts (`acekicker.app`, `apps.apple.com`, `play.google.com`) on `urls.*` and numeric bounds on `stats.*` prices/thresholds and `tournaments.*` caps.
-  - WAL snapshots write magic `PWS7` (adding bounded `saved_timebanks` persistence) while remaining backward-compatible reading `PWS1`–`PWS6`.
+  - WAL snapshots write magic `PWS8` (adding bounded `disconnect_grace_history` alongside `saved_timebanks` persistence) while remaining backward-compatible reading `PWS1`–`PWS7`.
 - **Promo Codes:** `POST /v1/billing/redeem` enforces `remote_config.billing.promo_redemption_enabled` server-side (`403 promo_redemption_disabled` when off). Legacy seeded codes are deactivated by migration `0032`; dev/sandbox must explicitly enable remote config and activate/seed sandbox codes.
 - **Read-only Grafana role:** [infra/grafana/create_readonly_role.sql](../infra/grafana/create_readonly_role.sql).
   - Rotate password anytime in Neon SQL Editor:

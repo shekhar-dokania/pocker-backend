@@ -342,7 +342,7 @@ mod tests {
         ))
         .unwrap();
 
-        // Acting player disconnects -> DisconnectGraceTimer starts
+        // Acting player disconnects -> normal action clock finishes first, then DisconnectGraceTimer starts.
         let actor = session.state().hand.as_ref().unwrap().acting_seat.unwrap();
         let actor_id = session.state().seats[actor as usize]
             .as_ref()
@@ -357,6 +357,16 @@ mod tests {
             11_000,
         ))
         .unwrap();
+        let action_dl = session
+            .state()
+            .hand
+            .as_ref()
+            .unwrap()
+            .timers
+            .action_deadline_ms
+            .expect("action clock should still run on disconnect");
+        block_on(session.apply_command(EngineCommand::Tick { now_ms: action_dl }, action_dl))
+            .unwrap();
 
         let grace_state = session.state().clone();
         let orig_grace = grace_state
@@ -367,7 +377,7 @@ mod tests {
             .grace_deadline_ms
             .expect("grace timer should be active");
         let rec_grace =
-            assert_crash_recovery_equals(&grace_state, &store, TableId(42), 8_000, 11_000, None);
+            assert_crash_recovery_equals(&grace_state, &store, TableId(42), 8_000, action_dl, None);
         assert_eq!(
             rec_grace
                 .state
@@ -380,13 +390,14 @@ mod tests {
         );
 
         // Reconnect and go all-in preflop to trigger RIT Offer
+        let reconn_ms = action_dl + 1_000;
         block_on(session.apply_command(
             EngineCommand::SetConnectionState {
                 player_id: actor_id,
                 connected: true,
-                now_ms: 12_000,
+                now_ms: reconn_ms,
             },
-            12_000,
+            reconn_ms,
         ))
         .unwrap();
         let tok1 = session.state().hand.as_ref().unwrap().turn_token;
@@ -395,9 +406,9 @@ mod tests {
                 player_id: actor_id,
                 turn_token: tok1,
                 action: BetAction::RaiseTo(5_000),
-                now_ms: 12_100,
+                now_ms: reconn_ms + 100,
             },
-            12_100,
+            reconn_ms + 100,
         ))
         .unwrap();
 
@@ -412,9 +423,9 @@ mod tests {
                 player_id: other_id,
                 turn_token: tok2,
                 action: BetAction::Call,
-                now_ms: 12_200,
+                now_ms: reconn_ms + 200,
             },
-            12_200,
+            reconn_ms + 200,
         ))
         .unwrap();
 
@@ -429,8 +440,14 @@ mod tests {
             .unwrap()
             .deadline_ms;
 
-        let rec_rit =
-            assert_crash_recovery_equals(&rit_state, &store, TableId(42), 3_500, 12_200, None);
+        let rec_rit = assert_crash_recovery_equals(
+            &rit_state,
+            &store,
+            TableId(42),
+            3_500,
+            reconn_ms + 200,
+            None,
+        );
         assert_eq!(
             rec_rit
                 .state
@@ -1455,11 +1472,18 @@ mod tests {
         );
         assert!(session.state().pause_after_hand);
 
-        // Snapshot directly verifies V7 magic ("PWS7") and full state roundtrip (incl. saved_timebanks).
+        // Snapshot directly verifies V8 magic ("PWS8") and full state roundtrip (incl. saved_timebanks, disconnect_grace_history, & offline/sitout timestamps).
         let mut base = session.state().clone();
         base.hand = None;
         base.last_hand = None;
+        base.paused_at_ms = Some(999);
         base.saved_timebanks.insert(UserId(42), (1, 15_000));
+        base.disconnect_grace_history
+            .insert(UserId(42), vec![1_000, 5_000]);
+        if let Some(s) = base.seats[0].as_mut() {
+            s.disconnected_since_ms = Some(12_000);
+            s.sitting_out_since_ms = Some(15_000);
+        }
         let direct = WalSnapshotData {
             wal_seq: 1,
             timestamp_ms: 1_050,
@@ -1471,10 +1495,23 @@ mod tests {
         };
         let encoded = encode_snapshot(&direct).unwrap();
         let raw = decompress_bytes(&encoded[..encoded.len() - 4]).unwrap();
-        assert_eq!(&raw[..4], b"PWS7");
+        assert_eq!(&raw[..4], b"PWS8");
         let decoded = decode_snapshot(&encoded).unwrap();
         assert!(decoded.base_state.config.tournament_mode);
+        assert_eq!(decoded.base_state.paused_at_ms, Some(999));
         assert_eq!(decoded.base_state.saved_timebanks.get(&UserId(42)), Some(&(1, 15_000)));
+        assert_eq!(
+            decoded.base_state.disconnect_grace_history.get(&UserId(42)),
+            Some(&vec![1_000, 5_000])
+        );
+        assert_eq!(
+            decoded.base_state.seats[0].as_ref().unwrap().disconnected_since_ms,
+            Some(12_000)
+        );
+        assert_eq!(
+            decoded.base_state.seats[0].as_ref().unwrap().sitting_out_since_ms,
+            Some(15_000)
+        );
         assert_eq!(
             decoded.base_state.pending_blinds,
             Some(poker_core::PendingBlinds {

@@ -6703,7 +6703,7 @@ const fn default_replenish() -> u32 {
     10
 }
 const fn default_grace() -> u64 {
-    60_000
+    30_000
 }
 
 async fn launch_club_table_handler(
