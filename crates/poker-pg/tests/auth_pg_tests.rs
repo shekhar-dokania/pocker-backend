@@ -691,3 +691,392 @@ async fn cross_table_name_uniqueness_and_club_nickname_editing() {
     assert_eq!(ov.nickname, owner_override);
     assert!(ov.nickname_locked);
 }
+
+fn unique_nanpa_phone() -> String {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        % 10_000;
+    // Valid +1 NANPA: +1 (415) <2..=9>XX XXXX
+    let tail = (nanos as u64 * 1000 + (seq % 1000)) % 10_000_000;
+    let first = 2 + ((seq % 8) as u64);
+    format!("+1415{first}{:06}", tail % 1_000_000)
+}
+
+fn unique_ip_prefix() -> String {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("10.{}.{}.{}", (seq >> 16) & 0xff, (seq >> 8) & 0xff, seq & 0xff)
+}
+
+#[tokio::test]
+async fn phone_otp_lifecycle_pii_isolation_and_concurrent_single_use() {
+    let Some((pool, repo)) = setup_auth_repo().await else {
+        return;
+    };
+    let t0 = now_secs();
+    let phone = unique_nanpa_phone();
+    let ip = unique_ip_prefix();
+
+    let issued = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0)
+        .await
+        .expect("issue otp");
+    assert_eq!(issued.code.len(), 6);
+    assert!(issued.code.bytes().all(|b| b.is_ascii_digit()));
+
+    // Verify zero raw phone PII or plaintext OTP is stored in phone_otp_challenges / rate_limits.
+    let raw_challenge_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM phone_otp_challenges WHERE phone_hmac = $1 OR challenge_id = $2",
+    )
+    .bind(&phone)
+    .bind(&issued.code)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(raw_challenge_count, 0);
+
+    let raw_limit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM phone_otp_rate_limits WHERE scope_key LIKE '%' || $1 || '%' OR scope_key LIKE '%' || $2 || '%'",
+    )
+    .bind(&phone)
+    .bind(&ip)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(raw_limit_count, 0);
+
+    // Concurrent verify race: 8 tasks race with the valid code; exactly 1 consumes it.
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let r = Arc::clone(&repo);
+        let b = Arc::clone(&barrier);
+        let p = phone.clone();
+        let ip_c = ip.clone();
+        let code = issued.code.clone();
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            r.verify_and_consume_phone_otp(&p, &ip_c, &code, t0.saturating_add_secs(5))
+                .await
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut expired_count = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(()) => ok_count += 1,
+            Err(AuthError::OtpChallengeExpired) => expired_count += 1,
+            Err(other) => panic!("unexpected concurrent verify error: {other:?}"),
+        }
+    }
+    assert_eq!(ok_count, 1, "exactly one verify may consume the OTP");
+    assert_eq!(expired_count, 7);
+
+    // Single-active-challenge upsert replaces old code; expired challenge returns OtpChallengeExpired.
+    let ch2 = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(65))
+        .await
+        .expect("re-issue after cooldown");
+    let ch3 = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(130))
+        .await
+        .expect("upsert replaces ch2");
+    if ch2.code != ch3.code {
+        assert_eq!(
+            repo.verify_and_consume_phone_otp(&phone, &ip, &ch2.code, t0.saturating_add_secs(135))
+                .await
+                .unwrap_err(),
+            AuthError::InvalidOtpCode
+        );
+    }
+    assert_eq!(
+        repo.verify_and_consume_phone_otp(&phone, &ip, &ch3.code, t0.saturating_add_secs(430))
+            .await
+            .unwrap_err(),
+        AuthError::OtpChallengeExpired
+    );
+}
+
+#[tokio::test]
+async fn phone_otp_rate_limits_lockout_and_ip_policies() {
+    let Some((_pool, repo)) = setup_auth_repo().await else {
+        return;
+    };
+    let t0 = now_secs();
+    let phone = unique_nanpa_phone();
+    let ip = unique_ip_prefix();
+
+    // 1. 60s phone cooldown enforced; 3/600s phone cap enforced.
+    let _c1 = repo.issue_phone_otp_challenge(&phone, &ip, t0).await.unwrap();
+    let cooldown_err = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(30))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        cooldown_err,
+        AuthError::OtpRateLimited {
+            retry_after_secs: 30
+        }
+    );
+
+    let _c2 = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(60))
+        .await
+        .unwrap();
+    let c3 = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(120))
+        .await
+        .unwrap();
+
+    // 4th send within 600s fails even after 60s cooldown and from a different IP.
+    let cap_err = repo
+        .issue_phone_otp_challenge(&phone, &unique_ip_prefix(), t0.saturating_add_secs(180))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        cap_err,
+        AuthError::OtpRateLimited {
+            retry_after_secs: 420
+        }
+    );
+
+    // 2. 5 failed verifies trigger 900s phone lockout; blocks valid code and new sends.
+    for _ in 0..4 {
+        assert_eq!(
+            repo.verify_and_consume_phone_otp(&phone, &ip, "999999", t0.saturating_add_secs(185))
+                .await
+                .unwrap_err(),
+            AuthError::InvalidOtpCode
+        );
+    }
+    assert_eq!(
+        repo.verify_and_consume_phone_otp(&phone, &ip, "999999", t0.saturating_add_secs(190))
+            .await
+            .unwrap_err(),
+        AuthError::OtpLockedOut {
+            retry_after_secs: 900
+        }
+    );
+    assert!(matches!(
+        repo.verify_and_consume_phone_otp(&phone, &ip, &c3.code, t0.saturating_add_secs(200))
+            .await,
+        Err(AuthError::OtpLockedOut { .. })
+    ));
+    assert!(matches!(
+        repo.issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(700))
+            .await,
+        Err(AuthError::OtpLockedOut { .. })
+    ));
+
+    // After 900s lockout expires, issuing and verifying succeed again.
+    let c4 = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(1091))
+        .await
+        .expect("unlocked after 900s");
+    repo.verify_and_consume_phone_otp(&phone, &ip, &c4.code, t0.saturating_add_secs(1095))
+        .await
+        .expect("verify succeeds after lockout");
+
+    // 3. Per-IP has NO 60s cooldown and allows 20 sends/600s across distinct phones; 21st blocked.
+    let shared_ip = unique_ip_prefix();
+    let mut ip_phones = Vec::new();
+    for _ in 0..20 {
+        let p = unique_nanpa_phone();
+        repo.issue_phone_otp_challenge(&p, &shared_ip, t0)
+            .await
+            .expect("within 20/600s IP send cap without 60s IP cooldown");
+        ip_phones.push(p);
+    }
+    let ip_cap_err = repo
+        .issue_phone_otp_challenge(&unique_nanpa_phone(), &shared_ip, t0.saturating_add_secs(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(ip_cap_err, AuthError::OtpRateLimited { .. }));
+
+    // 4. Per-IP has NO 5-fail lockout; 30 failures across 10 phones hits 30/900s IP abuse cap.
+    let abuse_ip = unique_ip_prefix();
+    for i in 0..10 {
+        let p = unique_nanpa_phone();
+        let _ = repo
+            .issue_phone_otp_challenge(&p, &abuse_ip, t0)
+            .await
+            .unwrap();
+        for j in 0..3 {
+            let res = repo
+                .verify_and_consume_phone_otp(
+                    &p,
+                    &abuse_ip,
+                    "000000",
+                    t0.saturating_add_secs(1 + (i as u64) * 3 + (j as u64)),
+                )
+                .await
+                .unwrap_err();
+            if i == 9 && j == 2 {
+                assert!(
+                    matches!(res, AuthError::OtpLockedOut { .. }),
+                    "30th failure on IP must trigger IP abuse lockout, got {res:?}"
+                );
+            } else {
+                assert_eq!(res, AuthError::InvalidOtpCode);
+            }
+        }
+    }
+    assert!(matches!(
+        repo.issue_phone_otp_challenge(&unique_nanpa_phone(), &abuse_ip, t0.saturating_add_secs(50))
+            .await,
+        Err(AuthError::OtpLockedOut { .. })
+    ));
+}
+
+#[tokio::test]
+async fn phone_otp_conditional_rollback_preserves_newer_challenges() {
+    let Some((_pool, repo)) = setup_auth_repo().await else {
+        return;
+    };
+    let t0 = now_secs();
+    let phone = unique_nanpa_phone();
+    let ip = unique_ip_prefix();
+
+    // Issue and immediately roll back: last_send_at_secs reverts to NULL, allowing immediate resend.
+    let c1 = repo.issue_phone_otp_challenge(&phone, &ip, t0).await.unwrap();
+    repo.rollback_phone_otp_challenge(&phone, &ip, &c1.challenge_id, c1.created_at, t0)
+        .await
+        .unwrap();
+
+    // Old rolled-back challenge is gone.
+    assert_eq!(
+        repo.verify_and_consume_phone_otp(&phone, &ip, &c1.code, t0.saturating_add_secs(1))
+            .await
+            .unwrap_err(),
+        AuthError::OtpChallengeExpired
+    );
+
+    // Immediate resend succeeds because c1 was rolled back.
+    let c2 = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(2))
+        .await
+        .expect("immediate resend after rollback");
+    let c3 = repo
+        .issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(62))
+        .await
+        .expect("c3 replaces c2");
+
+    // Conditional rollback of stale c2 must NOT delete c3 or clear c3's cooldown.
+    repo.rollback_phone_otp_challenge(&phone, &ip, &c2.challenge_id, c2.created_at, t0.saturating_add_secs(63))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        repo.issue_phone_otp_challenge(&phone, &ip, t0.saturating_add_secs(70))
+            .await,
+        Err(AuthError::OtpRateLimited { .. })
+    ));
+    repo.verify_and_consume_phone_otp(&phone, &ip, &c3.code, t0.saturating_add_secs(75))
+        .await
+        .expect("c3 remains valid after stale c2 rollback");
+}
+
+#[tokio::test]
+async fn phone_linking_conflicts_and_delete_erasure_with_tombstone_and_rate_limit_preservation() {
+    let Some((pool, repo)) = setup_auth_repo().await else {
+        return;
+    };
+    let t0 = now_secs();
+    let phone1 = unique_nanpa_phone();
+    let phone2 = unique_nanpa_phone();
+    let ip = unique_ip_prefix();
+
+    // Create two social users.
+    let (u1, _) = repo
+        .upsert_social_binding("google", &unique_sub("ph-link-1"), "LinkOne", None, false, false, t0)
+        .await
+        .unwrap();
+    let (u2, _) = repo
+        .upsert_social_binding("apple", &unique_sub("ph-link-2"), "LinkTwo", None, false, false, t0)
+        .await
+        .unwrap();
+
+    assert_eq!(repo.get_linked_phone_masked(u1).await.unwrap(), None);
+
+    // Link phone1 to u1; idempotent on repeat; 409 for u2 or a second phone on u1.
+    repo.link_phone_binding(u1, &phone1, None, None, t0)
+        .await
+        .expect("link phone1 to u1");
+    repo.link_phone_binding(u1, &phone1, None, None, t0)
+        .await
+        .expect("idempotent re-link");
+    let masked = repo.get_linked_phone_masked(u1).await.unwrap().expect("masked");
+    assert!(masked.starts_with("+1••••••"));
+    assert!(masked.ends_with(&phone1[phone1.len() - 4..]));
+
+    assert_eq!(
+        repo.link_phone_binding(u2, &phone1, None, None, t0)
+            .await
+            .unwrap_err(),
+        AuthError::ProviderAlreadyBound
+    );
+    assert_eq!(
+        repo.link_phone_binding(u1, &phone2, None, None, t0)
+            .await
+            .unwrap_err(),
+        AuthError::ProviderAlreadyBound
+    );
+
+    // Issue an OTP challenge for phone1 (which creates both challenge and cooldown rate-limit rows),
+    // then delete u1's account.
+    let ch = repo
+        .issue_phone_otp_challenge(&phone1, &ip, t0)
+        .await
+        .unwrap();
+    repo.delete_user_account(u1, None, t0.saturating_add_secs(5))
+        .await
+        .unwrap();
+
+    // Challenge row is erased on account deletion, while rate limit row is preserved!
+    let challenges_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM phone_otp_challenges WHERE challenge_id = $1",
+    )
+    .bind(&ch.challenge_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(challenges_left, 0);
+
+    let cooldown_still_active = repo
+        .issue_phone_otp_challenge(&phone1, &ip, t0.saturating_add_secs(10))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cooldown_still_active, AuthError::OtpRateLimited { .. }),
+        "delete_user_account must preserve phone_otp_rate_limits, got {cooldown_still_active:?}"
+    );
+
+    // Linking previously deleted phone1 to u2 propagates identity_tombstoned = TRUE (SEC-08).
+    repo.link_phone_binding(u2, &phone1, None, None, t0.saturating_add_secs(70))
+        .await
+        .expect("re-link deleted phone to u2");
+    assert!(
+        repo.is_identity_tombstoned(u2).await.unwrap(),
+        "linking a deleted phone must mark target user identity_tombstoned"
+    );
+
+    // Deleting u2 and re-registering with phone1 via upsert_user_binding also sets identity_tombstoned.
+    repo.delete_user_account(u2, None, t0.saturating_add_secs(75))
+        .await
+        .unwrap();
+    let (u3, is_new) = repo
+        .upsert_user_binding(
+            "phone_e164",
+            &phone1,
+            "FreshAlias",
+            None,
+            None,
+            t0.saturating_add_secs(80),
+        )
+        .await
+        .unwrap();
+    assert!(is_new);
+    assert!(repo.is_identity_tombstoned(u3).await.unwrap());
+}

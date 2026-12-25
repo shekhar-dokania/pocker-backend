@@ -222,6 +222,7 @@ fn production_http_gateway_health_metrics_age_gate_and_rate_limit() {
         redis_leases: None,
         receipt_verifier: None,
         social_verifier: None,
+        sms_provider: None,
         notification_hub: None,
     };
 

@@ -4,8 +4,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use poker_auth::JwtConfig;
-use poker_infra::{OidcVerifierConfig, ReceiptVerifierConfig};
+use poker_auth::{validate_e164_phone, DltConfig, JwtConfig};
+use poker_infra::{OidcVerifierConfig, ReceiptVerifierConfig, TwilioSmsConfig};
 
 /// Errors returned when loading or validating [`ServerConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +201,30 @@ pub struct ServerConfig {
     pub facebook_jwks_url: String,
     /// Facebook Graph API base URL (`POKER_FACEBOOK_GRAPH_URL`).
     pub facebook_graph_url: String,
+    /// Twilio Account SID for Programmable Messaging SMS OTP (`POKER_TWILIO_ACCOUNT_SID`).
+    pub twilio_account_sid: Option<String>,
+    /// Twilio Auth Token (`POKER_TWILIO_AUTH_TOKEN`, redacted in `Debug`).
+    pub twilio_auth_token: Option<String>,
+    /// Twilio E.164 sender phone number (`POKER_TWILIO_FROM_NUMBER`).
+    pub twilio_from_number: Option<String>,
+    /// Twilio Messaging Service SID (`POKER_TWILIO_MESSAGING_SERVICE_SID`).
+    pub twilio_messaging_service_sid: Option<String>,
+    /// Twilio REST API base URL (`POKER_TWILIO_API_BASE_URL`, default `"https://api.twilio.com"`).
+    pub twilio_api_base_url: String,
+    /// Optional dedicated HMAC key for phone OTP challenges & rate limits (`POKER_OTP_HMAC_KEY`, redacted in `Debug`).
+    pub otp_hmac_key: Option<String>,
+    /// Allowed numeric calling codes for phone OTP (`POKER_PHONE_ALLOWED_COUNTRY_CODES`, empty = all valid E.164).
+    pub phone_allowed_country_codes: Vec<String>,
+    /// Indian Telecom DLT Principal Entity ID (`POKER_INDIA_DLT_ENTITY_ID`).
+    pub india_dlt_entity_id: Option<String>,
+    /// Indian Telecom DLT 6-char Sender ID (`POKER_INDIA_DLT_SENDER_ID`).
+    pub india_dlt_sender_id: Option<String>,
+    /// Indian Telecom DLT Content Template ID (`POKER_INDIA_DLT_TEMPLATE_ID`).
+    pub india_dlt_template_id: Option<String>,
+    /// Indian Telecom DLT message template containing `{#var#}` (`POKER_INDIA_DLT_TEMPLATE_TEXT`).
+    pub india_dlt_template_text: String,
+    /// Local-dev-only escape hatch allowing `StubIndiaDltSmsProvider` when `POKER_ALLOW_DEV_LOGIN=true` and Twilio is unset (`POKER_ALLOW_DEV_SMS_STUB`).
+    pub allow_dev_sms_stub: bool,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -332,7 +356,37 @@ impl fmt::Debug for ServerConfig {
             .field("facebook_redirect_uri", &self.facebook_redirect_uri)
             .field("facebook_jwks_url", &self.facebook_jwks_url)
             .field("facebook_graph_url", &self.facebook_graph_url)
+            .field("twilio_account_sid", &self.twilio_account_sid)
+            .field(
+                "twilio_auth_token",
+                &self.twilio_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("twilio_from_number", &self.twilio_from_number)
+            .field(
+                "twilio_messaging_service_sid",
+                &self.twilio_messaging_service_sid,
+            )
+            .field("twilio_api_base_url", &self.twilio_api_base_url)
+            .field(
+                "otp_hmac_key",
+                &self.otp_hmac_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "phone_allowed_country_codes",
+                &self.phone_allowed_country_codes,
+            )
+            .field("india_dlt_entity_id", &self.india_dlt_entity_id)
+            .field("india_dlt_sender_id", &self.india_dlt_sender_id)
+            .field("india_dlt_template_id", &self.india_dlt_template_id)
+            .field("india_dlt_template_text", &self.india_dlt_template_text)
+            .field("allow_dev_sms_stub", &self.allow_dev_sms_stub)
             .finish()
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self::local_dev("0.0.0.0:8443")
     }
 }
 
@@ -410,6 +464,18 @@ impl ServerConfig {
             facebook_redirect_uri: None,
             facebook_jwks_url: "https://www.facebook.com/.well-known/oauth/openid/jwks/".to_owned(),
             facebook_graph_url: "https://graph.facebook.com/v20.0".to_owned(),
+            twilio_account_sid: None,
+            twilio_auth_token: None,
+            twilio_from_number: None,
+            twilio_messaging_service_sid: None,
+            twilio_api_base_url: "https://api.twilio.com".to_owned(),
+            otp_hmac_key: None,
+            phone_allowed_country_codes: Vec::new(),
+            india_dlt_entity_id: None,
+            india_dlt_sender_id: None,
+            india_dlt_template_id: None,
+            india_dlt_template_text: DEFAULT_INDIA_DLT_TEMPLATE_TEXT.to_owned(),
+            allow_dev_sms_stub: false,
         }
     }
 
@@ -617,6 +683,29 @@ impl ServerConfig {
         });
         let facebook_graph_url = non_empty("POKER_FACEBOOK_GRAPH_URL")
             .unwrap_or_else(|| "https://graph.facebook.com/v20.0".to_owned());
+        let twilio_account_sid = non_empty("POKER_TWILIO_ACCOUNT_SID");
+        let twilio_auth_token = non_empty("POKER_TWILIO_AUTH_TOKEN");
+        let twilio_from_number = non_empty("POKER_TWILIO_FROM_NUMBER");
+        let twilio_messaging_service_sid = non_empty("POKER_TWILIO_MESSAGING_SERVICE_SID");
+        let twilio_api_base_url = non_empty("POKER_TWILIO_API_BASE_URL")
+            .unwrap_or_else(|| "https://api.twilio.com".to_owned());
+        let otp_hmac_key = non_empty("POKER_OTP_HMAC_KEY");
+        let phone_allowed_country_codes =
+            parse_csv_env(non_empty("POKER_PHONE_ALLOWED_COUNTRY_CODES"))
+                .into_iter()
+                .map(|code| code.trim_start_matches('+').to_owned())
+                .filter(|code| !code.is_empty())
+                .collect();
+        let india_dlt_entity_id = non_empty("POKER_INDIA_DLT_ENTITY_ID");
+        let india_dlt_sender_id = non_empty("POKER_INDIA_DLT_SENDER_ID");
+        let india_dlt_template_id = non_empty("POKER_INDIA_DLT_TEMPLATE_ID");
+        let india_dlt_template_text = non_empty("POKER_INDIA_DLT_TEMPLATE_TEXT")
+            .unwrap_or_else(|| DEFAULT_INDIA_DLT_TEMPLATE_TEXT.to_owned());
+        let allow_dev_sms_stub = parse_bool_env(
+            non_empty("POKER_ALLOW_DEV_SMS_STUB"),
+            "POKER_ALLOW_DEV_SMS_STUB",
+            false,
+        )?;
 
         let cfg = Self {
             bind_addr,
@@ -688,6 +777,18 @@ impl ServerConfig {
             facebook_redirect_uri,
             facebook_jwks_url,
             facebook_graph_url,
+            twilio_account_sid,
+            twilio_auth_token,
+            twilio_from_number,
+            twilio_messaging_service_sid,
+            twilio_api_base_url,
+            otp_hmac_key,
+            phone_allowed_country_codes,
+            india_dlt_entity_id,
+            india_dlt_sender_id,
+            india_dlt_template_id,
+            india_dlt_template_text,
+            allow_dev_sms_stub,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -778,6 +879,95 @@ impl ServerConfig {
                 return Err(ConfigError::InvalidValue {
                     key: "POKER_WAL_KEYRING_HEX",
                     reason: "must contain at least one key entry".to_owned(),
+                });
+            }
+        }
+
+        let any_twilio = self.twilio_account_sid.is_some()
+            || self.twilio_auth_token.is_some()
+            || self.twilio_from_number.is_some()
+            || self.twilio_messaging_service_sid.is_some();
+        if any_twilio {
+            if self
+                .twilio_account_sid
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(ConfigError::MissingRequired("POKER_TWILIO_ACCOUNT_SID"));
+            }
+            if self
+                .twilio_auth_token
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(ConfigError::MissingRequired("POKER_TWILIO_AUTH_TOKEN"));
+            }
+            let has_from = self
+                .twilio_from_number
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_ms = self
+                .twilio_messaging_service_sid
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_from && !has_ms {
+                return Err(ConfigError::MissingRequired("POKER_TWILIO_FROM_NUMBER"));
+            }
+            if let Some(ref from_num) = self.twilio_from_number {
+                validate_e164_phone(from_num).map_err(|e| ConfigError::InvalidValue {
+                    key: "POKER_TWILIO_FROM_NUMBER",
+                    reason: e.to_string(),
+                })?;
+            }
+            let base = self.twilio_api_base_url.trim();
+            if !(base.starts_with("https://") || base.starts_with("http://")) {
+                return Err(ConfigError::InvalidValue {
+                    key: "POKER_TWILIO_API_BASE_URL",
+                    reason: "must start with https:// or http://".to_owned(),
+                });
+            }
+        }
+
+        let any_dlt = self.india_dlt_entity_id.is_some()
+            || self.india_dlt_sender_id.is_some()
+            || self.india_dlt_template_id.is_some();
+        if any_dlt {
+            let entity_id = self
+                .india_dlt_entity_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(ConfigError::MissingRequired("POKER_INDIA_DLT_ENTITY_ID"))?;
+            let sender_id = self
+                .india_dlt_sender_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(ConfigError::MissingRequired("POKER_INDIA_DLT_SENDER_ID"))?;
+            let template_id = self
+                .india_dlt_template_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(ConfigError::MissingRequired("POKER_INDIA_DLT_TEMPLATE_ID"))?;
+            let dlt = DltConfig {
+                entity_id: entity_id.to_owned(),
+                sender_id: sender_id.to_owned(),
+                otp_template_id: template_id.to_owned(),
+                template_text: self.india_dlt_template_text.clone(),
+            };
+            dlt.validate().map_err(|e| ConfigError::InvalidValue {
+                key: "POKER_INDIA_DLT_SENDER_ID",
+                reason: e.to_string(),
+            })?;
+        }
+
+        for code in &self.phone_allowed_country_codes {
+            if code.is_empty()
+                || code.len() > 3
+                || code.starts_with('0')
+                || !code.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(ConfigError::InvalidValue {
+                    key: "POKER_PHONE_ALLOWED_COUNTRY_CODES",
+                    reason: format!("invalid calling code '{code}'"),
                 });
             }
         }
@@ -972,7 +1162,104 @@ impl ServerConfig {
             ..OidcVerifierConfig::default()
         }
     }
+
+    /// Build [`TwilioSmsConfig`] when complete Twilio credentials and sender are configured.
+    #[must_use]
+    pub fn twilio_sms_config(&self) -> Option<TwilioSmsConfig> {
+        let account_sid = self
+            .twilio_account_sid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let auth_token = self
+            .twilio_auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let from_number = self
+            .twilio_from_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let messaging_service_sid = self
+            .twilio_messaging_service_sid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if from_number.is_none() && messaging_service_sid.is_none() {
+            return None;
+        }
+        Some(TwilioSmsConfig {
+            account_sid,
+            auth_token,
+            from_number,
+            messaging_service_sid,
+            api_base_url: self.twilio_api_base_url.clone(),
+        })
+    }
+
+    /// Build validated [`DltConfig`] when all required Indian DLT parameters are configured.
+    #[must_use]
+    pub fn india_dlt_config(&self) -> Option<DltConfig> {
+        let entity_id = self
+            .india_dlt_entity_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let sender_id = self
+            .india_dlt_sender_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let otp_template_id = self
+            .india_dlt_template_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let dlt = DltConfig {
+            entity_id,
+            sender_id,
+            otp_template_id,
+            template_text: self.india_dlt_template_text.clone(),
+        };
+        if dlt.validate().is_ok() {
+            Some(dlt)
+        } else {
+            None
+        }
+    }
+
+    /// Whether phone OTP authentication is configured on this server node.
+    #[must_use]
+    pub fn phone_auth_enabled(&self) -> bool {
+        self.twilio_sms_config().is_some() || (self.allow_dev_login && self.allow_dev_sms_stub)
+    }
+
+    /// Default numeric country calling code advertised to clients (`"1"` when unrestricted or allowed).
+    #[must_use]
+    pub fn default_phone_country_code(&self) -> String {
+        if self.phone_allowed_country_codes.is_empty()
+            || self
+                .phone_allowed_country_codes
+                .iter()
+                .any(|c| c == "1")
+        {
+            "1".to_owned()
+        } else {
+            self.phone_allowed_country_codes[0].clone()
+        }
+    }
 }
+
+const DEFAULT_INDIA_DLT_TEMPLATE_TEXT: &str =
+    "Your Ace Kicker verification code is {#var#}. Valid for 5 minutes.";
 
 fn parse_csv_env(val: Option<String>) -> Vec<String> {
     val.map(|raw| {
@@ -1124,5 +1411,96 @@ mod tests {
         ]);
         assert!(strict_cfg.strict_iap_account_binding);
         assert!(strict_cfg.receipt_verifier_config().strict_iap_account_binding);
+    }
+
+    #[test]
+    fn twilio_and_dlt_partial_configs_fail_closed_and_secrets_redacted() {
+        let missing_token = ServerConfig::from_lookup(|k| match k {
+            "POKER_TLS_MODE" => Some("proxy".to_owned()),
+            "POKER_JWT_SECRET" => Some("prod-jwt-secret".to_owned()),
+            "POKER_TWILIO_ACCOUNT_SID" => Some("AC123".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            missing_token,
+            Err(ConfigError::MissingRequired("POKER_TWILIO_AUTH_TOKEN"))
+        ));
+
+        let missing_sender = ServerConfig::from_lookup(|k| match k {
+            "POKER_TLS_MODE" => Some("proxy".to_owned()),
+            "POKER_JWT_SECRET" => Some("prod-jwt-secret".to_owned()),
+            "POKER_TWILIO_ACCOUNT_SID" => Some("AC123".to_owned()),
+            "POKER_TWILIO_AUTH_TOKEN" => Some("tok123".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            missing_sender,
+            Err(ConfigError::MissingRequired("POKER_TWILIO_FROM_NUMBER"))
+        ));
+
+        let partial_dlt = ServerConfig::from_lookup(|k| match k {
+            "POKER_TLS_MODE" => Some("proxy".to_owned()),
+            "POKER_JWT_SECRET" => Some("prod-jwt-secret".to_owned()),
+            "POKER_INDIA_DLT_ENTITY_ID" => Some("1101000000000000001".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            partial_dlt,
+            Err(ConfigError::MissingRequired("POKER_INDIA_DLT_SENDER_ID"))
+        ));
+
+        let invalid_dlt_sender = ServerConfig::from_lookup(|k| match k {
+            "POKER_TLS_MODE" => Some("proxy".to_owned()),
+            "POKER_JWT_SECRET" => Some("prod-jwt-secret".to_owned()),
+            "POKER_INDIA_DLT_ENTITY_ID" => Some("1101000000000000001".to_owned()),
+            "POKER_INDIA_DLT_SENDER_ID" => Some("BAD".to_owned()),
+            "POKER_INDIA_DLT_TEMPLATE_ID" => Some("1107160000000000001".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            invalid_dlt_sender,
+            Err(ConfigError::InvalidValue {
+                key: "POKER_INDIA_DLT_SENDER_ID",
+                ..
+            })
+        ));
+
+        let invalid_cc = ServerConfig::from_lookup(|k| match k {
+            "POKER_TLS_MODE" => Some("proxy".to_owned()),
+            "POKER_JWT_SECRET" => Some("prod-jwt-secret".to_owned()),
+            "POKER_PHONE_ALLOWED_COUNTRY_CODES" => Some("1,abc".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            invalid_cc,
+            Err(ConfigError::InvalidValue {
+                key: "POKER_PHONE_ALLOWED_COUNTRY_CODES",
+                ..
+            })
+        ));
+
+        let full_cfg = load_from_map(&[
+            ("POKER_TLS_MODE", "proxy"),
+            ("POKER_JWT_SECRET", "prod-jwt-secret"),
+            ("POKER_TWILIO_ACCOUNT_SID", "AC123456"),
+            ("POKER_TWILIO_AUTH_TOKEN", "super-secret-twilio-token"),
+            ("POKER_TWILIO_MESSAGING_SERVICE_SID", "MG999"),
+            ("POKER_OTP_HMAC_KEY", "super-secret-otp-hmac-key"),
+            ("POKER_PHONE_ALLOWED_COUNTRY_CODES", "+1, 91, 44"),
+            ("POKER_INDIA_DLT_ENTITY_ID", "1101000000000000001"),
+            ("POKER_INDIA_DLT_SENDER_ID", "ACEKCK"),
+            ("POKER_INDIA_DLT_TEMPLATE_ID", "1107160000000000001"),
+        ]);
+        assert!(full_cfg.phone_auth_enabled());
+        assert!(full_cfg.twilio_sms_config().is_some());
+        assert!(full_cfg.india_dlt_config().is_some());
+        assert_eq!(
+            full_cfg.phone_allowed_country_codes,
+            vec!["1".to_owned(), "91".to_owned(), "44".to_owned()]
+        );
+        assert_eq!(full_cfg.default_phone_country_code(), "1");
+        let dbg = format!("{full_cfg:?}");
+        assert!(!dbg.contains("super-secret-twilio-token"));
+        assert!(!dbg.contains("super-secret-otp-hmac-key"));
     }
 }

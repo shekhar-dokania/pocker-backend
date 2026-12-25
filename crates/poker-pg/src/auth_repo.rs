@@ -3,13 +3,16 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use poker_auth::crypto::{generate_opaque_token, hex_encode, hmac_sha256, sha256};
+use poker_auth::crypto::{
+    generate_numeric_otp, generate_opaque_token, hex_encode, hmac_sha256, sha256,
+};
 use poker_auth::{
-    candidate_name_suggestions, canonical_player_name_key, is_reserved_player_name,
-    normalize_player_name, sanitize_signup_display_name, sign_jwt, verify_jwt,
-    AppleRevocationEvent, AppleRevocationEventType, AuthClaims, AuthError, AuthPort, BoxFuture,
-    Clock, ConnId, DisplayNameCheckResult, JwtConfig, ModerationFilter, SystemClock, TableId,
-    Timestamp, TokenPair, UserId, UserProfileMeta, MAX_PLAYER_NAME_LEN, MIN_PLAYER_NAME_LEN,
+    candidate_name_suggestions, canonical_player_name_key, constant_time_eq,
+    is_reserved_player_name, mask_phone_e164, normalize_player_name, sanitize_signup_display_name,
+    sign_jwt, verify_jwt, AppleRevocationEvent, AppleRevocationEventType, AuthClaims, AuthError,
+    AuthPort, BoxFuture, Clock, ConnId, DisplayNameCheckResult, JwtConfig, ModerationFilter,
+    SystemClock, TableId, Timestamp, TokenPair, UserId, UserProfileMeta, MAX_PLAYER_NAME_LEN,
+    MIN_PLAYER_NAME_LEN,
 };
 use sqlx::{PgPool, Row};
 
@@ -45,12 +48,50 @@ pub struct PgSocialUserProfile {
     pub identity_tombstoned: bool,
 }
 
+/// Newly issued PostgreSQL-backed phone OTP challenge (plaintext `code` is returned once in
+/// memory for SMS dispatch and is never stored unhashed in PostgreSQL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgOtpChallengeIssued {
+    /// Unique challenge identifier used for conditional rollback on SMS failure.
+    pub challenge_id: String,
+    /// Plaintext numeric OTP code to pass to `SmsProviderPort`.
+    pub code: String,
+    /// Creation timestamp recorded in `send_timestamps_secs`.
+    pub created_at: Timestamp,
+    /// Expiration timestamp of this challenge.
+    pub expires_at: Timestamp,
+}
+
+struct PhoneOtpRateLimitRow {
+    send_timestamps_secs: Vec<i64>,
+    last_send_at_secs: Option<i64>,
+    failed_timestamps_secs: Vec<i64>,
+    locked_until_secs: Option<i64>,
+}
+
+const PHONE_OTP_TTL_SECS: u64 = 300;
+const PHONE_OTP_DIGITS: usize = 6;
+const PHONE_RESEND_COOLDOWN_SECS: i64 = 60;
+const PHONE_SEND_WINDOW_SECS: i64 = 600;
+const PHONE_MAX_SENDS_PER_WINDOW: usize = 3;
+const IP_SEND_WINDOW_SECS: i64 = 600;
+const IP_MAX_SENDS_PER_WINDOW: usize = 20;
+const FAILURE_WINDOW_SECS: i64 = 900;
+const PHONE_MAX_FAILED_VERIFIES: usize = 5;
+const PHONE_LOCKOUT_SECS: i64 = 900;
+const IP_MAX_FAILED_VERIFIES: usize = 30;
+const OTP_PRUNE_BATCH_LIMIT: i64 = 64;
+const OTP_CHALLENGE_PRUNE_GRACE_SECS: i64 = 3600;
+const OTP_RATE_LIMIT_STALE_SECS: i64 = 86_400;
+
 /// PostgreSQL-backed authentication & 18+ gameplay eligibility repository.
 pub struct PgAuthRepo {
     pool: PgPool,
     jwt: JwtConfig,
     /// Dedicated HMAC-SHA256 key for irreversible deleted-identity tombstones (SEC-08).
     tombstone_hmac_key: [u8; 32],
+    /// Dedicated HMAC-SHA256 key for phone OTP challenges and rate-limit digests.
+    otp_hmac_key: [u8; 32],
     /// Optional local fallback cache for active table devices when Redis is not mounted.
     local_devices: Mutex<HashMap<(UserId, TableId), ConnId>>,
 }
@@ -58,15 +99,17 @@ pub struct PgAuthRepo {
 impl PgAuthRepo {
     /// Construct a new [`PgAuthRepo`] backed by `pool` and `jwt`.
     ///
-    /// By default derives a domain-separated tombstone HMAC subkey from `jwt.secret`.
-    /// Production deployments may override it with `POKER_TOMBSTONE_HMAC_KEY` via
-    /// [`Self::with_tombstone_hmac_key`].
+    /// By default derives domain-separated tombstone and OTP HMAC subkeys from `jwt.secret`.
+    /// Production deployments may override them via [`Self::with_tombstone_hmac_key`] and
+    /// [`Self::with_otp_hmac_key`].
     pub fn new(pool: PgPool, jwt: JwtConfig) -> Self {
         let tombstone_hmac_key = hmac_sha256(&jwt.secret, b"poker-tombstone-hmac-v1");
+        let otp_hmac_key = hmac_sha256(&jwt.secret, b"poker-otp-hmac-v1");
         Self {
             pool,
             jwt,
             tombstone_hmac_key,
+            otp_hmac_key,
             local_devices: Mutex::new(HashMap::new()),
         }
     }
@@ -77,9 +120,25 @@ impl PgAuthRepo {
         self
     }
 
+    /// Override the HMAC-SHA256 key used for phone OTP challenges and rate-limit scope keys.
+    pub fn with_otp_hmac_key(mut self, key: [u8; 32]) -> Self {
+        self.otp_hmac_key = key;
+        self
+    }
+
     /// Derive a 256-bit tombstone HMAC key from an env-supplied secret string (64-char hex
     /// decoded directly; otherwise domain-separated HMAC-SHA256).
     pub fn derive_tombstone_key(secret: &str) -> [u8; 32] {
+        Self::derive_hmac_key(secret, b"poker-tombstone-hmac-v1")
+    }
+
+    /// Derive a 256-bit OTP HMAC key from an env-supplied secret string (64-char hex
+    /// decoded directly; otherwise domain-separated HMAC-SHA256).
+    pub fn derive_otp_key(secret: &str) -> [u8; 32] {
+        Self::derive_hmac_key(secret, b"poker-otp-hmac-v1")
+    }
+
+    fn derive_hmac_key(secret: &str, domain: &[u8]) -> [u8; 32] {
         let trimmed = secret.trim();
         if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             let mut out = [0u8; 32];
@@ -97,7 +156,22 @@ impl PgAuthRepo {
                 return out;
             }
         }
-        hmac_sha256(b"poker-tombstone-hmac-v1", trimmed.as_bytes())
+        hmac_sha256(domain, trimmed.as_bytes())
+    }
+
+    fn phone_hmac_hex(&self, e164: &str) -> String {
+        let canonical = format!("phone:{}", e164.trim());
+        hex_encode(&hmac_sha256(&self.otp_hmac_key, canonical.as_bytes()))
+    }
+
+    fn ip_hmac_hex(&self, ip_prefix: &str) -> String {
+        let canonical = format!("ip:{}", ip_prefix.trim());
+        hex_encode(&hmac_sha256(&self.otp_hmac_key, canonical.as_bytes()))
+    }
+
+    fn otp_code_hmac(&self, e164: &str, code: &str) -> [u8; 32] {
+        let canonical = format!("{}:{}", e164.trim(), code.trim());
+        hmac_sha256(&self.otp_hmac_key, canonical.as_bytes())
     }
 
     fn identity_hmac_hex(&self, provider: &str, subject: &str) -> String {
@@ -1568,6 +1642,19 @@ impl PgAuthRepo {
             .map_err(|e| {
                 AuthError::InvalidComplianceInput(format!("pg insert identity tombstone: {e}"))
             })?;
+
+            if prov == "phone_e164" {
+                let phone_hmac = self.phone_hmac_hex(&subj);
+                sqlx::query("DELETE FROM phone_otp_challenges WHERE phone_hmac = $1")
+                    .bind(phone_hmac)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        AuthError::InvalidComplianceInput(format!(
+                            "pg delete phone otp challenge: {e}"
+                        ))
+                    })?;
+            }
         }
 
         sqlx::query("DELETE FROM auth_bindings WHERE user_id = $1")
@@ -1729,6 +1816,616 @@ impl PgAuthRepo {
             AuthError::InvalidComplianceInput(format!("pg commit delete user: {e}"))
         })?;
         Ok(revoked_count)
+    }
+
+    async fn lock_rate_limit_row_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        scope_key: &str,
+        now_i64: i64,
+    ) -> Result<PhoneOtpRateLimitRow, AuthError> {
+        sqlx::query(
+            "INSERT INTO phone_otp_rate_limits (scope_key, updated_at_secs)
+             VALUES ($1, $2)
+             ON CONFLICT (scope_key) DO NOTHING",
+        )
+        .bind(scope_key)
+        .bind(now_i64)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg upsert otp limit row: {e}")))?;
+
+        let row = sqlx::query(
+            "SELECT send_timestamps_secs, last_send_at_secs, failed_timestamps_secs, locked_until_secs
+             FROM phone_otp_rate_limits
+             WHERE scope_key = $1
+             FOR UPDATE",
+        )
+        .bind(scope_key)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg lock otp limit row: {e}")))?;
+
+        Ok(PhoneOtpRateLimitRow {
+            send_timestamps_secs: row.try_get("send_timestamps_secs").map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg otp send_timestamps: {e}"))
+            })?,
+            last_send_at_secs: row.try_get("last_send_at_secs").map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg otp last_send: {e}"))
+            })?,
+            failed_timestamps_secs: row.try_get("failed_timestamps_secs").map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg otp failed_timestamps: {e}"))
+            })?,
+            locked_until_secs: row.try_get("locked_until_secs").map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg otp locked_until: {e}"))
+            })?,
+        })
+    }
+
+    async fn lock_rate_limit_pair_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        phone_key: &str,
+        ip_key: &str,
+        now_i64: i64,
+    ) -> Result<(PhoneOtpRateLimitRow, PhoneOtpRateLimitRow), AuthError> {
+        if phone_key <= ip_key {
+            let phone_row = Self::lock_rate_limit_row_tx(tx, phone_key, now_i64).await?;
+            let ip_row = Self::lock_rate_limit_row_tx(tx, ip_key, now_i64).await?;
+            Ok((phone_row, ip_row))
+        } else {
+            let ip_row = Self::lock_rate_limit_row_tx(tx, ip_key, now_i64).await?;
+            let phone_row = Self::lock_rate_limit_row_tx(tx, phone_key, now_i64).await?;
+            Ok((phone_row, ip_row))
+        }
+    }
+
+    async fn save_rate_limit_row_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        scope_key: &str,
+        row: &PhoneOtpRateLimitRow,
+        now_i64: i64,
+    ) -> Result<(), AuthError> {
+        sqlx::query(
+            "UPDATE phone_otp_rate_limits
+             SET send_timestamps_secs = $2,
+                 last_send_at_secs = $3,
+                 failed_timestamps_secs = $4,
+                 locked_until_secs = $5,
+                 updated_at_secs = $6
+             WHERE scope_key = $1",
+        )
+        .bind(scope_key)
+        .bind(&row.send_timestamps_secs)
+        .bind(row.last_send_at_secs)
+        .bind(&row.failed_timestamps_secs)
+        .bind(row.locked_until_secs)
+        .bind(now_i64)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg update otp limit row: {e}")))?;
+        Ok(())
+    }
+
+    /// Checks phone/IP OTP rate limits & lockouts and atomically upserts a single active
+    /// hashed OTP challenge in PostgreSQL (`phone_otp_challenges` & `phone_otp_rate_limits`).
+    ///
+    /// Enforces:
+    /// - Per-phone (`p:<phone_hmac>`): `60s` resend cooldown, max `3` sends per `600s`, `5`-failure
+    ///   `900s` lockout.
+    /// - Per-`/64`-IP (`ip:<ip_hmac>`): max `20` sends per `600s` and max `30` failed verifies
+    ///   per `900s` (no per-IP `60s` cooldown or `5`-fail lockout).
+    pub async fn issue_phone_otp_challenge(
+        &self,
+        e164: &str,
+        ip_prefix: &str,
+        now_secs: Timestamp,
+    ) -> Result<PgOtpChallengeIssued, AuthError> {
+        let now_i64 = now_secs.as_secs() as i64;
+        let phone_hmac = self.phone_hmac_hex(e164);
+        let ip_hmac = self.ip_hmac_hex(ip_prefix);
+        let phone_key = format!("p:{phone_hmac}");
+        let ip_key = format!("ip:{ip_hmac}");
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin issue otp: {e}")))?;
+
+        let (mut phone_row, mut ip_row) =
+            Self::lock_rate_limit_pair_tx(&mut tx, &phone_key, &ip_key, now_i64).await?;
+
+        if let Some(until) = phone_row.locked_until_secs {
+            if now_i64 < until {
+                return Err(AuthError::OtpLockedOut {
+                    retry_after_secs: until.saturating_sub(now_i64).max(1) as u64,
+                });
+            }
+            phone_row.locked_until_secs = None;
+        }
+
+        if let Some(last) = phone_row.last_send_at_secs {
+            let cooldown_until = last.saturating_add(PHONE_RESEND_COOLDOWN_SECS);
+            if now_i64 < cooldown_until {
+                return Err(AuthError::OtpRateLimited {
+                    retry_after_secs: cooldown_until.saturating_sub(now_i64).max(1) as u64,
+                });
+            }
+        }
+
+        phone_row
+            .send_timestamps_secs
+            .retain(|&ts| now_i64.saturating_sub(ts) < PHONE_SEND_WINDOW_SECS);
+        if phone_row.send_timestamps_secs.len() >= PHONE_MAX_SENDS_PER_WINDOW {
+            let oldest = phone_row
+                .send_timestamps_secs
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(now_i64);
+            let retry_after_secs = oldest
+                .saturating_add(PHONE_SEND_WINDOW_SECS)
+                .saturating_sub(now_i64)
+                .max(1) as u64;
+            return Err(AuthError::OtpRateLimited { retry_after_secs });
+        }
+
+        ip_row
+            .failed_timestamps_secs
+            .retain(|&ts| now_i64.saturating_sub(ts) < FAILURE_WINDOW_SECS);
+        if ip_row.failed_timestamps_secs.len() >= IP_MAX_FAILED_VERIFIES {
+            let oldest = ip_row
+                .failed_timestamps_secs
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(now_i64);
+            let retry_after_secs = oldest
+                .saturating_add(FAILURE_WINDOW_SECS)
+                .saturating_sub(now_i64)
+                .max(1) as u64;
+            return Err(AuthError::OtpLockedOut { retry_after_secs });
+        }
+
+        ip_row
+            .send_timestamps_secs
+            .retain(|&ts| now_i64.saturating_sub(ts) < IP_SEND_WINDOW_SECS);
+        if ip_row.send_timestamps_secs.len() >= IP_MAX_SENDS_PER_WINDOW {
+            let oldest = ip_row
+                .send_timestamps_secs
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(now_i64);
+            let retry_after_secs = oldest
+                .saturating_add(IP_SEND_WINDOW_SECS)
+                .saturating_sub(now_i64)
+                .max(1) as u64;
+            return Err(AuthError::OtpRateLimited { retry_after_secs });
+        }
+
+        phone_row.send_timestamps_secs.push(now_i64);
+        phone_row.last_send_at_secs = Some(now_i64);
+        ip_row.send_timestamps_secs.push(now_i64);
+        ip_row.last_send_at_secs = Some(now_i64);
+
+        Self::save_rate_limit_row_tx(&mut tx, &phone_key, &phone_row, now_i64).await?;
+        Self::save_rate_limit_row_tx(&mut tx, &ip_key, &ip_row, now_i64).await?;
+
+        let challenge_id = format!("otp_{}", generate_opaque_token(16));
+        let code = generate_numeric_otp(PHONE_OTP_DIGITS);
+        let code_hmac = self.otp_code_hmac(e164, &code);
+        let expires_at = now_secs.saturating_add_secs(PHONE_OTP_TTL_SECS);
+
+        sqlx::query(
+            "INSERT INTO phone_otp_challenges
+                 (phone_hmac, challenge_id, code_hmac, created_at_secs, expires_at_secs, consumed_at_secs)
+             VALUES ($1, $2, $3, $4, $5, NULL)
+             ON CONFLICT (phone_hmac) DO UPDATE
+             SET challenge_id = EXCLUDED.challenge_id,
+                 code_hmac = EXCLUDED.code_hmac,
+                 created_at_secs = EXCLUDED.created_at_secs,
+                 expires_at_secs = EXCLUDED.expires_at_secs,
+                 consumed_at_secs = NULL",
+        )
+        .bind(&phone_hmac)
+        .bind(&challenge_id)
+        .bind(code_hmac.as_slice())
+        .bind(now_i64)
+        .bind(expires_at.as_secs() as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg upsert otp challenge: {e}")))?;
+
+        // Opportunistic bounded pruning of stale challenges and rate-limit buckets.
+        sqlx::query(
+            "DELETE FROM phone_otp_challenges
+             WHERE phone_hmac IN (
+                 SELECT phone_hmac FROM phone_otp_challenges
+                 WHERE expires_at_secs < $1
+                 LIMIT $2
+             )",
+        )
+        .bind(now_i64.saturating_sub(OTP_CHALLENGE_PRUNE_GRACE_SECS))
+        .bind(OTP_PRUNE_BATCH_LIMIT)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg prune otp challenges: {e}")))?;
+
+        sqlx::query(
+            "DELETE FROM phone_otp_rate_limits
+             WHERE scope_key IN (
+                 SELECT scope_key FROM phone_otp_rate_limits
+                 WHERE updated_at_secs < $1
+                 LIMIT $2
+             )",
+        )
+        .bind(now_i64.saturating_sub(OTP_RATE_LIMIT_STALE_SECS))
+        .bind(OTP_PRUNE_BATCH_LIMIT)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg prune otp limits: {e}")))?;
+
+        tx.commit().await.map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg commit issue otp: {e}"))
+        })?;
+
+        Ok(PgOtpChallengeIssued {
+            challenge_id,
+            code,
+            created_at: now_secs,
+            expires_at,
+        })
+    }
+
+    /// Conditionally rolls back an issued OTP challenge when upstream SMS delivery fails.
+    ///
+    /// Deletes the active challenge only `WHERE phone_hmac = $1 AND challenge_id = $2` so a slow
+    /// SMS error never deletes a newer challenge, and removes only the matching `created_at_secs`
+    /// timestamp (updating `last_send_at_secs` to the previous send timestamp or `NULL`).
+    pub async fn rollback_phone_otp_challenge(
+        &self,
+        e164: &str,
+        ip_prefix: &str,
+        challenge_id: &str,
+        created_at_secs: Timestamp,
+        now_secs: Timestamp,
+    ) -> Result<(), AuthError> {
+        let now_i64 = now_secs.as_secs() as i64;
+        let created_i64 = created_at_secs.as_secs() as i64;
+        let phone_hmac = self.phone_hmac_hex(e164);
+        let ip_hmac = self.ip_hmac_hex(ip_prefix);
+        let phone_key = format!("p:{phone_hmac}");
+        let ip_key = format!("ip:{ip_hmac}");
+
+        let mut tx = self.pool.begin().await.map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg begin rollback otp: {e}"))
+        })?;
+
+        let (mut phone_row, mut ip_row) =
+            Self::lock_rate_limit_pair_tx(&mut tx, &phone_key, &ip_key, now_i64).await?;
+
+        sqlx::query(
+            "DELETE FROM phone_otp_challenges
+             WHERE phone_hmac = $1 AND challenge_id = $2",
+        )
+        .bind(&phone_hmac)
+        .bind(challenge_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg delete rollback otp challenge: {e}"))
+        })?;
+
+        if let Some(pos) = phone_row
+            .send_timestamps_secs
+            .iter()
+            .rposition(|&ts| ts == created_i64)
+        {
+            phone_row.send_timestamps_secs.remove(pos);
+        }
+        phone_row.last_send_at_secs = phone_row.send_timestamps_secs.last().copied();
+
+        if let Some(pos) = ip_row
+            .send_timestamps_secs
+            .iter()
+            .rposition(|&ts| ts == created_i64)
+        {
+            ip_row.send_timestamps_secs.remove(pos);
+        }
+        ip_row.last_send_at_secs = ip_row.send_timestamps_secs.last().copied();
+
+        Self::save_rate_limit_row_tx(&mut tx, &phone_key, &phone_row, now_i64).await?;
+        Self::save_rate_limit_row_tx(&mut tx, &ip_key, &ip_row, now_i64).await?;
+
+        tx.commit().await.map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg commit rollback otp: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Atomically verifies and consumes an active phone OTP challenge in PostgreSQL.
+    ///
+    /// Uses constant-time HMAC comparison, enforces `consumed_at_secs IS NULL` single-use
+    /// semantics under row lock, triggers a `900s` per-phone lockout after `5` failed verifies,
+    /// and enforces a `30/900s` per-`/64`-IP abuse cap.
+    pub async fn verify_and_consume_phone_otp(
+        &self,
+        e164: &str,
+        ip_prefix: &str,
+        code: &str,
+        now_secs: Timestamp,
+    ) -> Result<(), AuthError> {
+        let now_i64 = now_secs.as_secs() as i64;
+        let phone_hmac = self.phone_hmac_hex(e164);
+        let ip_hmac = self.ip_hmac_hex(ip_prefix);
+        let phone_key = format!("p:{phone_hmac}");
+        let ip_key = format!("ip:{ip_hmac}");
+
+        let mut tx = self.pool.begin().await.map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg begin verify otp: {e}"))
+        })?;
+
+        let (mut phone_row, mut ip_row) =
+            Self::lock_rate_limit_pair_tx(&mut tx, &phone_key, &ip_key, now_i64).await?;
+
+        if let Some(until) = phone_row.locked_until_secs {
+            if now_i64 < until {
+                return Err(AuthError::OtpLockedOut {
+                    retry_after_secs: until.saturating_sub(now_i64).max(1) as u64,
+                });
+            }
+            phone_row.locked_until_secs = None;
+        }
+
+        ip_row
+            .failed_timestamps_secs
+            .retain(|&ts| now_i64.saturating_sub(ts) < FAILURE_WINDOW_SECS);
+        if ip_row.failed_timestamps_secs.len() >= IP_MAX_FAILED_VERIFIES {
+            let oldest = ip_row
+                .failed_timestamps_secs
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(now_i64);
+            let retry_after_secs = oldest
+                .saturating_add(FAILURE_WINDOW_SECS)
+                .saturating_sub(now_i64)
+                .max(1) as u64;
+            return Err(AuthError::OtpLockedOut { retry_after_secs });
+        }
+
+        let challenge_row = sqlx::query(
+            "SELECT challenge_id, code_hmac, expires_at_secs, consumed_at_secs
+             FROM phone_otp_challenges
+             WHERE phone_hmac = $1
+             FOR UPDATE",
+        )
+        .bind(&phone_hmac)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg select otp challenge: {e}"))
+        })?;
+
+        let Some(challenge_row) = challenge_row else {
+            return Err(AuthError::OtpChallengeExpired);
+        };
+        let challenge_id: String = challenge_row.try_get("challenge_id").map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg otp challenge_id: {e}"))
+        })?;
+        let stored_hmac: Vec<u8> = challenge_row
+            .try_get("code_hmac")
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg otp code_hmac: {e}")))?;
+        let expires_at_secs: i64 = challenge_row.try_get("expires_at_secs").map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg otp expires_at: {e}"))
+        })?;
+        let consumed_at_secs: Option<i64> =
+            challenge_row.try_get("consumed_at_secs").map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg otp consumed_at: {e}"))
+            })?;
+
+        if consumed_at_secs.is_some() || now_i64 >= expires_at_secs {
+            return Err(AuthError::OtpChallengeExpired);
+        }
+
+        let expected_hmac = self.otp_code_hmac(e164, code);
+        if constant_time_eq(&stored_hmac, &expected_hmac) {
+            let updated = sqlx::query(
+                "UPDATE phone_otp_challenges
+                 SET consumed_at_secs = $2
+                 WHERE phone_hmac = $1 AND challenge_id = $3 AND consumed_at_secs IS NULL",
+            )
+            .bind(&phone_hmac)
+            .bind(now_i64)
+            .bind(&challenge_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg consume otp challenge: {e}"))
+            })?
+            .rows_affected();
+
+            if updated != 1 {
+                return Err(AuthError::OtpChallengeExpired);
+            }
+
+            phone_row.failed_timestamps_secs.clear();
+            phone_row.locked_until_secs = None;
+            Self::save_rate_limit_row_tx(&mut tx, &phone_key, &phone_row, now_i64).await?;
+
+            tx.commit().await.map_err(|e| {
+                AuthError::InvalidComplianceInput(format!("pg commit verify otp: {e}"))
+            })?;
+            return Ok(());
+        }
+
+        phone_row
+            .failed_timestamps_secs
+            .retain(|&ts| now_i64.saturating_sub(ts) < FAILURE_WINDOW_SECS);
+        phone_row.failed_timestamps_secs.push(now_i64);
+        ip_row.failed_timestamps_secs.push(now_i64);
+
+        let err = if phone_row.failed_timestamps_secs.len() >= PHONE_MAX_FAILED_VERIFIES {
+            phone_row.failed_timestamps_secs.clear();
+            phone_row.locked_until_secs = Some(now_i64.saturating_add(PHONE_LOCKOUT_SECS));
+            AuthError::OtpLockedOut {
+                retry_after_secs: PHONE_LOCKOUT_SECS as u64,
+            }
+        } else if ip_row.failed_timestamps_secs.len() >= IP_MAX_FAILED_VERIFIES {
+            let oldest = ip_row
+                .failed_timestamps_secs
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(now_i64);
+            let retry_after_secs = oldest
+                .saturating_add(FAILURE_WINDOW_SECS)
+                .saturating_sub(now_i64)
+                .max(1) as u64;
+            AuthError::OtpLockedOut { retry_after_secs }
+        } else {
+            AuthError::InvalidOtpCode
+        };
+
+        Self::save_rate_limit_row_tx(&mut tx, &phone_key, &phone_row, now_i64).await?;
+        Self::save_rate_limit_row_tx(&mut tx, &ip_key, &ip_row, now_i64).await?;
+        tx.commit().await.map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg commit failed otp attempt: {e}"))
+        })?;
+        Err(err)
+    }
+
+    /// Links a verified `e164` phone number to an existing `user_id` inside a transaction.
+    ///
+    /// Enforces single-phone-per-user (`AuthError::ProviderAlreadyBound` when `user_id` already
+    /// has a different `phone_e164` binding or `e164` belongs to another user), is idempotent for
+    /// the same `(user_id, e164)`, and propagates `deleted_identity_tombstones` (`SEC-08`).
+    pub async fn link_phone_binding(
+        &self,
+        user_id: UserId,
+        e164: &str,
+        dlt_entity_id: Option<&str>,
+        dlt_template_id: Option<&str>,
+        now_secs: Timestamp,
+    ) -> Result<(), AuthError> {
+        let uid_i64 = user_id.0 as i64;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg begin link phone: {e}")))?;
+
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT user_id FROM users WHERE user_id = $1 FOR UPDATE")
+                .bind(uid_i64)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg lock user for phone link: {e}"))
+                })?;
+        if exists.is_none() {
+            return Err(AuthError::UserNotFound(user_id));
+        }
+
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('poker_auth_user_alloc'))")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::InvalidComplianceInput(format!("pg advisory lock: {e}")))?;
+
+        let bound_uid: Option<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM auth_bindings
+             WHERE provider = 'phone_e164' AND provider_subject = $1",
+        )
+        .bind(e164)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AuthError::InvalidComplianceInput(format!("pg check phone binding: {e}")))?;
+
+        if let Some(existing_uid) = bound_uid {
+            if existing_uid == uid_i64 {
+                tx.commit().await.map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!("pg commit idempotent link: {e}"))
+                })?;
+                return Ok(());
+            }
+            return Err(AuthError::ProviderAlreadyBound);
+        }
+
+        let user_existing_phone: Option<String> = sqlx::query_scalar(
+            "SELECT provider_subject FROM auth_bindings
+             WHERE user_id = $1 AND provider = 'phone_e164'
+             LIMIT 1",
+        )
+        .bind(uid_i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg check user phone binding: {e}"))
+        })?;
+        if user_existing_phone.is_some() {
+            return Err(AuthError::ProviderAlreadyBound);
+        }
+
+        let identity_hmac = self.identity_hmac_hex("phone_e164", e164);
+        let is_tombstoned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM deleted_identity_tombstones WHERE identity_hmac = $1)",
+        )
+        .bind(&identity_hmac)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg check phone tombstone: {e}"))
+        })?;
+
+        if is_tombstoned {
+            sqlx::query("UPDATE users SET identity_tombstoned = TRUE WHERE user_id = $1")
+                .bind(uid_i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AuthError::InvalidComplianceInput(format!(
+                        "pg propagate phone tombstone: {e}"
+                    ))
+                })?;
+        }
+
+        sqlx::query(
+            "INSERT INTO auth_bindings
+                 (user_id, provider, provider_subject, dlt_entity_id, dlt_template_id, email, email_verified, is_private_relay, created_at_secs)
+             VALUES ($1, 'phone_e164', $2, $3, $4, NULL, FALSE, FALSE, $5)",
+        )
+        .bind(uid_i64)
+        .bind(e164)
+        .bind(dlt_entity_id)
+        .bind(dlt_template_id)
+        .bind(now_secs.as_secs() as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg insert phone binding: {e}"))
+        })?;
+
+        tx.commit().await.map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg commit link phone: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Returns the masked E.164 phone number linked to `user_id`, if any.
+    pub async fn get_linked_phone_masked(&self, user_id: UserId) -> Result<Option<String>, AuthError> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT provider_subject FROM auth_bindings
+             WHERE user_id = $1 AND provider = 'phone_e164'
+             ORDER BY id ASC
+             LIMIT 1",
+        )
+        .bind(user_id.0 as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            AuthError::InvalidComplianceInput(format!("pg get linked phone: {e}"))
+        })?;
+        Ok(raw.map(|p| mask_phone_e164(&p)))
     }
 
     /// Persist a user block (`blocker_user_id` blocks `blocked_user_id`).

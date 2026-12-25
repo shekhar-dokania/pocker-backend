@@ -22,7 +22,8 @@ use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use metrics_exporter_prometheus::PrometheusHandle;
 use poker_auth::{
-    AuthError, ClubId as AuthClubId, OAuthCodeExchangeRequest, OidcProvider,
+    extract_calling_code, is_india_phone, mask_phone_e164, validate_e164_phone, AuthError,
+    ClubId as AuthClubId, OAuthCodeExchangeRequest, OidcProvider, SmsProviderPort,
     SocialAuthVerifierPort, Timestamp, UserId as AuthUserId,
 };
 use poker_billing::{
@@ -112,6 +113,8 @@ pub struct ProductionExtras {
     pub receipt_verifier: Option<Arc<ProductionReceiptVerifier>>,
     /// Shared social auth (Google, Apple, Facebook JWKS/OAuth2/Graph) verifier.
     pub social_verifier: Option<Arc<dyn SocialAuthVerifierPort>>,
+    /// SMS OTP delivery adapter (e.g., [`poker_infra::TwilioSmsProvider`]) for phone login.
+    pub sms_provider: Option<Arc<dyn SmsProviderPort>>,
     /// In-app notifications and push dispatch hub (defaults to in-memory no-op if `None`).
     pub notification_hub: Option<Arc<NotificationHub>>,
 }
@@ -130,6 +133,7 @@ struct ApiState {
     redis_leases: Option<Arc<RedisLeaseCoordinator>>,
     receipt_verifier: Arc<ProductionReceiptVerifier>,
     social_verifier: Arc<dyn SocialAuthVerifierPort>,
+    sms_provider: Option<Arc<dyn SmsProviderPort>>,
     notification_hub: Arc<NotificationHub>,
     remote_config: Arc<crate::remote_config::RemoteConfigService>,
     tournaments: Arc<crate::tournament::TournamentManager>,
@@ -425,12 +429,15 @@ impl RedeemRateLimiter {
 struct ApiErrorBody {
     error: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_secs: Option<u64>,
 }
 
 struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -439,20 +446,43 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    fn with_retry_after(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+        retry_after_secs: u64,
+    ) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            retry_after_secs: Some(retry_after_secs),
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
+        let retry_after_secs = self.retry_after_secs;
+        let mut resp = (
             self.status,
             Json(ApiErrorBody {
                 error: self.code,
                 message: self.message,
+                retry_after_secs,
             }),
         )
-            .into_response()
+            .into_response();
+        if let Some(secs) = retry_after_secs {
+            if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+        }
+        resp
     }
 }
 
@@ -506,17 +536,35 @@ impl From<AuthError> for ApiError {
                 };
                 Self::new(StatusCode::FORBIDDEN, "account_suspended", msg)
             }
-            AuthError::OtpRateLimited { retry_after_secs }
-            | AuthError::OtpLockedOut { retry_after_secs } => Self::new(
+            AuthError::OtpRateLimited { retry_after_secs } => Self::with_retry_after(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
                 format!("Too many attempts. Please try again in {retry_after_secs} seconds."),
+                retry_after_secs,
+            ),
+            AuthError::OtpLockedOut { retry_after_secs } => Self::with_retry_after(
+                StatusCode::TOO_MANY_REQUESTS,
+                "otp_locked_out",
+                format!("Too many failed verification attempts. Please try again in {retry_after_secs} seconds."),
+                retry_after_secs,
             ),
             AuthError::InvalidPhoneNumber(_) => Self::new(
                 StatusCode::BAD_REQUEST,
-                "auth_error",
-                "Please enter a valid phone number.",
+                "invalid_phone_number",
+                "Please enter a valid phone number in international format.",
             ),
+            AuthError::PhoneRegionUnsupported(msg) => {
+                let clean = msg.trim();
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "phone_region_unsupported",
+                    if clean.is_empty() {
+                        "SMS verification is not currently available for this region."
+                    } else {
+                        clean
+                    },
+                )
+            }
             AuthError::InvalidDisplayName(msg) => Self::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_display_name",
@@ -544,18 +592,18 @@ impl From<AuthError> for ApiError {
             }
             AuthError::InvalidOtpCode => Self::new(
                 StatusCode::BAD_REQUEST,
-                "auth_error",
+                "invalid_otp_code",
                 "Invalid verification code. Please check and try again.",
             ),
             AuthError::OtpChallengeExpired => Self::new(
                 StatusCode::BAD_REQUEST,
-                "auth_error",
+                "otp_expired",
                 "Your verification code has expired. Please request a new one.",
             ),
             AuthError::ProviderAlreadyBound => Self::new(
-                StatusCode::BAD_REQUEST,
-                "auth_error",
-                "This sign-in account is already linked to another profile.",
+                StatusCode::CONFLICT,
+                "provider_already_bound",
+                "This phone number or sign-in account is already linked.",
             ),
             AuthError::UserNotFound(_) => {
                 Self::new(StatusCode::BAD_REQUEST, "auth_error", "Account not found.")
@@ -577,11 +625,19 @@ impl From<AuthError> for ApiError {
                     },
                 )
             }
-            AuthError::DltConfigurationMissing(_) | AuthError::SmsDeliveryFailed(_) => {
-                tracing::error!(error = ?err, "sms verification delivery failed");
+            AuthError::DltConfigurationMissing(_) => {
+                tracing::warn!(error = ?err, "india DLT configuration missing for +91 SMS");
                 Self::new(
                     StatusCode::BAD_REQUEST,
-                    "auth_error",
+                    "phone_region_unsupported",
+                    "SMS verification is not currently available for +91 numbers.",
+                )
+            }
+            AuthError::SmsDeliveryFailed(_) => {
+                tracing::error!(error = ?err, "sms verification delivery failed");
+                Self::new(
+                    StatusCode::BAD_GATEWAY,
+                    "sms_delivery_failed",
                     "Unable to send verification code right now. Please try again.",
                 )
             }
@@ -954,6 +1010,7 @@ pub fn build_router(
         redis_leases: extras.redis_leases,
         receipt_verifier,
         social_verifier,
+        sms_provider: extras.sms_provider,
         notification_hub,
         remote_config,
         tournaments,
@@ -1114,10 +1171,10 @@ pub fn build_router(
         )
         .route("/v1/auth/apple/revocation", post(apple_revocation_handler))
         .route("/v1/auth/facebook", post(facebook_auth_handler))
-        .route(
-            "/v1/auth/facebook/callback",
-            get(facebook_callback_get_handler),
-        )
+        .route("/v1/auth/facebook/callback", get(facebook_callback_get_handler))
+        .route("/v1/auth/phone/request", post(phone_auth_request_handler))
+        .route("/v1/auth/phone/verify", post(phone_auth_verify_handler))
+        .route("/v1/auth/phone/link", post(phone_auth_link_handler))
         .route("/v1/auth/dev", post(dev_auth_handler))
         .route("/v1/auth/refresh", post(refresh_auth_handler))
         .route("/v1/auth/logout", post(logout_auth_handler))
@@ -1674,13 +1731,13 @@ async fn public_privacy_policy_handler() -> Html<&'static str> {
     <h1>Ace Kicker Privacy Policy</h1>
     <p><strong>Effective Date:</strong> December 2026</p>
     <h2>1. Information We Collect</h2>
-    <p>When you sign in to Ace Kicker using Google, Apple, or Facebook, we receive your basic account identifier, display name, and email address (when granted) solely to create and link your Ace Kicker player account.</p>
+    <p>When you sign in to Ace Kicker using your phone number, Google, Apple, or Facebook, we receive your verified phone number or basic account identifier, display name, and email address (when granted) solely to create and link your Ace Kicker player account.</p>
     <h2>2. How We Use Information</h2>
-    <p>We use this information strictly to authenticate your sessions, identify you at private club tables, maintain private club ledgers and hand histories, and support account recovery.</p>
+    <p>We use this information strictly to authenticate your sessions, deliver one-time SMS verification codes when you sign in by phone, identify you at private club tables, maintain private club ledgers and hand histories, and support account recovery.</p>
     <h2>3. Data Sharing</h2>
-    <p>We do not sell your personal information or share it with third-party advertisers. Your display name and selected preset avatar are visible only to members of private clubs or tables you join.</p>
+    <p>We do not sell your personal information or share it with third-party advertisers. Your phone number is never shown to other players. Your display name and selected preset avatar are visible only to members of private clubs or tables you join.</p>
     <h2>4. Data Retention &amp; Deletion</h2>
-    <p>You may permanently delete your Ace Kicker account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. When you delete your account, your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are permanently deleted and your account is deactivated. Only your display name may remain visible on historical private club ledgers and hand histories for club record integrity.</p>
+    <p>You may permanently delete your Ace Kicker account at any time in-app (<strong>Lobby &rarr; Profile Avatar &rarr; Delete Account</strong>) or by following our <a href="/data-deletion">Data Deletion page</a>. When you delete your account, your sign-in links (phone number, Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are permanently deleted and your account is deactivated. Only your display name may remain visible on historical private club ledgers and hand histories for club record integrity.</p>
     <p><a href="/terms">Terms of Service</a> &middot; <a href="/">Back to Ace Kicker</a></p>
   </main>
 </body>
@@ -1708,12 +1765,12 @@ async fn public_data_deletion_handler() -> Html<String> {
   <main>
     <h1>Ace Kicker User Data Deletion</h1>
     <h2>Option 1: Delete Immediately In-App</h2>
-    <p>Open the Ace Kicker app on iOS or Android, tap your profile avatar in the Lobby header, scroll to the bottom, and tap <strong>Delete Account</strong>. Your sign-in links (Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are deleted immediately and your account is permanently deactivated. Only your display name may remain on historical private club ledgers and hand histories for club record integrity.</p>
+    <p>Open the Ace Kicker app on iOS or Android, tap your profile avatar in the Lobby header, scroll to the bottom, and tap <strong>Delete Account</strong>. Your sign-in links (phone number, Google, Apple, Facebook), email address, avatar, push notification tokens, and active sessions are deleted immediately and your account is permanently deactivated. Only your display name may remain on historical private club ledgers and hand histories for club record integrity.</p>
     <h2>Option 2: Request Deletion by Email</h2>
-    <p>To request permanent deletion of your Ace Kicker account and all linked Google, Apple, or Facebook authentication bindings via email:</p>
+    <p>To request permanent deletion of your Ace Kicker account and all linked phone number, Google, Apple, or Facebook authentication bindings via email:</p>
     <ol>
-      <li>Send an email to <a href="mailto:{email}">{email}</a> with the subject <strong>"Delete Ace Kicker Account"</strong> from the email address linked to your account.</li>
-      <li>Include your Ace Kicker display name and the sign-in provider(s) used (Google, Facebook, or Apple).</li>
+      <li>Send an email to <a href="mailto:{email}">{email}</a> with the subject <strong>"Delete Ace Kicker Account"</strong> from the email address linked to your account (or include your masked phone number if you signed in by phone).</li>
+      <li>Include your Ace Kicker display name and the sign-in provider(s) used (Phone, Google, Facebook, or Apple).</li>
       <li>Your account, authentication tokens, and personal profile data will be deleted within 7 days, and you will receive email confirmation.</li>
     </ol>
     <p><a href="/terms">Terms of Service</a> &middot; <a href="/privacy">Privacy Policy</a> &middot; <a href="/">Back to Ace Kicker</a></p>
@@ -3619,11 +3676,22 @@ struct FacebookProviderCapabilities {
 }
 
 #[derive(Serialize)]
+struct PhoneProviderCapabilities {
+    enabled: bool,
+    otp_length: u8,
+    resend_cooldown_secs: u64,
+    allowed_country_codes: Vec<String>,
+    india_dlt_enabled: bool,
+    default_country_code: String,
+}
+
+#[derive(Serialize)]
 struct AuthProvidersResponse {
     dev_login_enabled: bool,
     google: GoogleProviderCapabilities,
     apple: AppleProviderCapabilities,
     facebook: FacebookProviderCapabilities,
+    phone: PhoneProviderCapabilities,
 }
 
 async fn auth_providers_handler(State(state): State<ApiState>) -> impl IntoResponse {
@@ -3634,6 +3702,10 @@ async fn auth_providers_handler(State(state): State<ApiState>) -> impl IntoRespo
         .facebook_app_id
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
+    let phone_enabled = state
+        .remote_config
+        .is_phone_auth_enabled(cfg, state.sms_provider.is_some())
+        .await;
 
     Json(AuthProvidersResponse {
         dev_login_enabled: cfg.allow_dev_login,
@@ -3659,6 +3731,14 @@ async fn auth_providers_handler(State(state): State<ApiState>) -> impl IntoRespo
             oauth_supported: cfg.facebook_oauth_supported(),
             limited_login_supported: fb_enabled,
             scopes: ["public_profile", "email"],
+        },
+        phone: PhoneProviderCapabilities {
+            enabled: phone_enabled,
+            otp_length: 6,
+            resend_cooldown_secs: 60,
+            allowed_country_codes: cfg.phone_allowed_country_codes.clone(),
+            india_dlt_enabled: cfg.india_dlt_config().is_some(),
+            default_country_code: cfg.default_phone_country_code(),
         },
     })
 }
@@ -3704,6 +3784,30 @@ async fn complete_login_session(
         )
         .await?;
 
+    finalize_login_session(
+        state,
+        pg_auth,
+        user_id,
+        is_new_user,
+        provider,
+        auto_confirm_18_plus,
+        platform,
+        now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_login_session(
+    state: &ApiState,
+    pg_auth: &PgAuthRepo,
+    user_id: AuthUserId,
+    is_new_user: bool,
+    provider: &str,
+    auto_confirm_18_plus: bool,
+    platform: &'static str,
+    now: u64,
+) -> Result<Json<AuthResponse>, ApiError> {
     let mut profile = pg_auth.get_user_auth_profile(user_id).await?;
     if profile.globally_suspended {
         return Err(ApiError::new(
@@ -4315,6 +4419,322 @@ async fn facebook_callback_get_handler(
 }
 
 #[derive(Deserialize)]
+struct PhoneOtpRequestBody {
+    phone: String,
+}
+
+#[derive(Serialize)]
+struct PhoneOtpDispatchResponse {
+    sent: bool,
+    phone_masked: String,
+    expires_in_secs: u64,
+    resend_cooldown_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct PhoneOtpVerifyBody {
+    phone: String,
+    code: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PhoneOtpLinkBody {
+    phone: String,
+    code: String,
+}
+
+#[derive(Serialize)]
+struct PhoneLinkResponse {
+    linked: bool,
+    user_id: u64,
+    phone_masked: String,
+}
+
+async fn require_phone_sms_provider(
+    state: &ApiState,
+) -> Result<&Arc<dyn SmsProviderPort>, ApiError> {
+    let enabled = state
+        .remote_config
+        .is_phone_auth_enabled(&state.config, state.sms_provider.is_some())
+        .await;
+    if !enabled {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "phone_auth_not_configured",
+            "Phone number sign-in is not currently available.",
+        ));
+    }
+    state.sms_provider.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "phone_auth_not_configured",
+            "Phone number sign-in is not currently available.",
+        )
+    })
+}
+
+fn validate_phone_region_and_dlt(
+    config: &ServerConfig,
+    raw_phone: &str,
+) -> Result<(String, Option<poker_auth::DltConfig>), ApiError> {
+    let e164 = validate_e164_phone(raw_phone)?;
+    if !config.phone_allowed_country_codes.is_empty() {
+        let cc = extract_calling_code(&e164);
+        let allowed = cc.is_some_and(|code| {
+            config
+                .phone_allowed_country_codes
+                .iter()
+                .any(|allowed_cc| allowed_cc == code)
+        });
+        if !allowed {
+            return Err(ApiError::from(AuthError::PhoneRegionUnsupported(
+                "SMS verification is not currently available for this region.".to_owned(),
+            )));
+        }
+    }
+    let dlt = if is_india_phone(&e164) {
+        let cfg = config.india_dlt_config().ok_or_else(|| {
+            ApiError::from(AuthError::DltConfigurationMissing(
+                "Indian +91 SMS DLT credentials are not configured".to_owned(),
+            ))
+        })?;
+        Some(cfg)
+    } else {
+        None
+    };
+    Ok((e164, dlt))
+}
+
+async fn phone_auth_request_handler(
+    client_ip: Option<Extension<ClientIp>>,
+    State(state): State<ApiState>,
+    Json(body): Json<PhoneOtpRequestBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let sms_provider = require_phone_sms_provider(&state).await?;
+    let (e164, dlt_cfg) = match validate_phone_region_and_dlt(&state.config, &body.phone) {
+        Ok(pair) => pair,
+        Err(err) => {
+            telemetry::inc_phone_otp_request("invalid");
+            return Err(err);
+        }
+    };
+
+    let pg_auth = state.pg_auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL auth repository not configured",
+        )
+    })?;
+
+    let ip = client_ip
+        .map(|Extension(ClientIp(addr))| addr)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let ip_prefix = normalize_ip_prefix(ip).to_string();
+    let now = Timestamp::from_secs(now_secs());
+
+    let issued = match pg_auth
+        .issue_phone_otp_challenge(&e164, &ip_prefix, now)
+        .await
+    {
+        Ok(ch) => ch,
+        Err(err) => {
+            match &err {
+                AuthError::OtpRateLimited { .. } | AuthError::OtpLockedOut { .. } => {
+                    telemetry::inc_phone_otp_request("rate_limited");
+                }
+                AuthError::InvalidPhoneNumber(_)
+                | AuthError::PhoneRegionUnsupported(_)
+                | AuthError::DltConfigurationMissing(_) => {
+                    telemetry::inc_phone_otp_request("invalid");
+                }
+                _ => {
+                    telemetry::inc_phone_otp_request("failed");
+                }
+            }
+            return Err(err.into());
+        }
+    };
+
+    if let Err(sms_err) = sms_provider
+        .send_otp(&e164, &issued.code, dlt_cfg.as_ref())
+        .await
+    {
+        if let Err(rb_err) = pg_auth
+            .rollback_phone_otp_challenge(
+                &e164,
+                &ip_prefix,
+                &issued.challenge_id,
+                issued.created_at,
+                Timestamp::from_secs(now_secs()),
+            )
+            .await
+        {
+            tracing::warn!(error = ?rb_err, "failed to rollback phone OTP challenge after SMS failure");
+        }
+        telemetry::inc_phone_otp_request("failed");
+        return Err(sms_err.into());
+    }
+
+    telemetry::inc_phone_otp_request("sent");
+    Ok(Json(PhoneOtpDispatchResponse {
+        sent: true,
+        phone_masked: mask_phone_e164(&e164),
+        expires_in_secs: issued.expires_at.as_secs().saturating_sub(issued.created_at.as_secs()),
+        resend_cooldown_secs: 60,
+    }))
+}
+
+async fn phone_auth_verify_handler(
+    headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
+    State(state): State<ApiState>,
+    Json(body): Json<PhoneOtpVerifyBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _sms_provider = require_phone_sms_provider(&state).await?;
+    let e164 = validate_e164_phone(&body.phone)?;
+    let pg_auth = state.pg_auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL auth repository not configured",
+        )
+    })?;
+
+    let code = body.code.trim();
+    if code.is_empty() {
+        telemetry::inc_phone_otp_verify("invalid_code");
+        return Err(AuthError::InvalidOtpCode.into());
+    }
+
+    let ip = client_ip
+        .map(|Extension(ClientIp(addr))| addr)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let ip_prefix = normalize_ip_prefix(ip).to_string();
+    let now = now_secs();
+
+    if let Err(err) = pg_auth
+        .verify_and_consume_phone_otp(&e164, &ip_prefix, code, Timestamp::from_secs(now))
+        .await
+    {
+        match &err {
+            AuthError::OtpChallengeExpired => telemetry::inc_phone_otp_verify("expired"),
+            AuthError::OtpLockedOut { .. } => telemetry::inc_phone_otp_verify("locked_out"),
+            _ => telemetry::inc_phone_otp_verify("invalid_code"),
+        }
+        return Err(err.into());
+    }
+    telemetry::inc_phone_otp_verify("success");
+
+    let chosen_name = body
+        .display_name
+        .as_deref()
+        .and_then(poker_auth::normalize_player_name)
+        .unwrap_or_else(|| {
+            let mut rand_bytes = [0u8; 8];
+            poker_auth::crypto::fill_random_bytes(&mut rand_bytes);
+            let alias_seed = u64::from_le_bytes(rand_bytes) ^ now;
+            poker_auth::random_poker_alias(alias_seed)
+        });
+
+    let dlt_cfg = if is_india_phone(&e164) {
+        state.config.india_dlt_config()
+    } else {
+        None
+    };
+
+    let (user_id, is_new_user) = pg_auth
+        .upsert_user_binding(
+            "phone_e164",
+            &e164,
+            &chosen_name,
+            dlt_cfg.as_ref().map(|d| d.entity_id.as_str()),
+            dlt_cfg.as_ref().map(|d| d.otp_template_id.as_str()),
+            Timestamp::from_secs(now),
+        )
+        .await?;
+
+    finalize_login_session(
+        &state,
+        pg_auth,
+        user_id,
+        is_new_user,
+        "phone_e164",
+        false,
+        platform_from_headers(&headers),
+        now,
+    )
+    .await
+}
+
+async fn phone_auth_link_handler(
+    headers: HeaderMap,
+    client_ip: Option<Extension<ClientIp>>,
+    State(state): State<ApiState>,
+    Json(body): Json<PhoneOtpLinkBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let claims = authenticate_bearer(&headers, &state).await?;
+    let _sms_provider = require_phone_sms_provider(&state).await?;
+    let e164 = validate_e164_phone(&body.phone)?;
+    let pg_auth = state.pg_auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_configured",
+            "PostgreSQL auth repository not configured",
+        )
+    })?;
+
+    let code = body.code.trim();
+    if code.is_empty() {
+        telemetry::inc_phone_otp_verify("invalid_code");
+        return Err(AuthError::InvalidOtpCode.into());
+    }
+
+    let ip = client_ip
+        .map(|Extension(ClientIp(addr))| addr)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let ip_prefix = normalize_ip_prefix(ip).to_string();
+    let now = now_secs();
+
+    if let Err(err) = pg_auth
+        .verify_and_consume_phone_otp(&e164, &ip_prefix, code, Timestamp::from_secs(now))
+        .await
+    {
+        match &err {
+            AuthError::OtpChallengeExpired => telemetry::inc_phone_otp_verify("expired"),
+            AuthError::OtpLockedOut { .. } => telemetry::inc_phone_otp_verify("locked_out"),
+            _ => telemetry::inc_phone_otp_verify("invalid_code"),
+        }
+        return Err(err.into());
+    }
+    telemetry::inc_phone_otp_verify("success");
+
+    let dlt_cfg = if is_india_phone(&e164) {
+        state.config.india_dlt_config()
+    } else {
+        None
+    };
+
+    pg_auth
+        .link_phone_binding(
+            claims.sub,
+            &e164,
+            dlt_cfg.as_ref().map(|d| d.entity_id.as_str()),
+            dlt_cfg.as_ref().map(|d| d.otp_template_id.as_str()),
+            Timestamp::from_secs(now),
+        )
+        .await?;
+
+    Ok(Json(PhoneLinkResponse {
+        linked: true,
+        user_id: claims.sub.0,
+        phone_masked: mask_phone_e164(&e164),
+    }))
+}
+
+#[derive(Deserialize)]
 struct DevAuthRequest {
     display_name: String,
 }
@@ -4417,6 +4837,7 @@ async fn get_my_profile_handler(
         .and_then(|map| map.get(&UserId(claims.sub.0)).cloned());
     if let Some(pg_auth) = state.pg_auth.as_ref() {
         let meta = pg_auth.get_user_profile_meta_pg(claims.sub).await?;
+        let phone_masked = pg_auth.get_linked_phone_masked(claims.sub).await?;
         Ok(Json(serde_json::json!({
             "user_id": claims.sub.0,
             "display_name": meta.display_name,
@@ -4425,6 +4846,7 @@ async fn get_my_profile_handler(
             "free_rename_available": meta.free_rename_available,
             "rename_cooldown_remaining_secs": meta.rename_cooldown_remaining_secs,
             "next_rename_available_at_secs": meta.next_rename_available_at_secs,
+            "phone_masked": phone_masked,
         })))
     } else if let Ok(meta) = state
         .handle
@@ -4441,6 +4863,7 @@ async fn get_my_profile_handler(
             "free_rename_available": meta.free_rename_available,
             "rename_cooldown_remaining_secs": meta.rename_cooldown_remaining_secs,
             "next_rename_available_at_secs": meta.next_rename_available_at_secs,
+            "phone_masked": serde_json::Value::Null,
         })))
     } else {
         Ok(Json(serde_json::json!({
@@ -4451,6 +4874,7 @@ async fn get_my_profile_handler(
             "free_rename_available": false,
             "rename_cooldown_remaining_secs": 0,
             "next_rename_available_at_secs": serde_json::Value::Null,
+            "phone_masked": serde_json::Value::Null,
         })))
     }
 }

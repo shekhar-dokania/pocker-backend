@@ -34,6 +34,11 @@ const SENSITIVE_KEY_EXACT: &[&str] = &[
     "proxy-authorization",
     "email",
     "phone",
+    "phone_number",
+    "e164",
+    "otp",
+    "otp_code",
+    "verification_code",
     "ip_address",
     "hole_cards",
     "server_seed",
@@ -80,8 +85,8 @@ pub fn is_sensitive_key(key: &str) -> bool {
         .any(|&suffix| lower.ends_with(suffix))
 }
 
-/// Scrubs JWTs, `Bearer <token>`, sensitive `key=value` / query parameters, and email addresses
-/// from arbitrary text in linear time without regex dependencies.
+/// Scrubs JWTs, `Bearer <token>`, sensitive `key=value` / query parameters, email addresses,
+/// and E.164 phone numbers from arbitrary text in linear time without regex dependencies.
 #[must_use]
 pub fn scrub_sentry_text(input: &str) -> String {
     if input.is_empty() {
@@ -90,7 +95,10 @@ pub fn scrub_sentry_text(input: &str) -> String {
     let step1 = redact_jwts(input);
     let step2 = redact_bearer_tokens(&step1);
     let step3 = redact_sensitive_kv(&step2);
-    redact_emails(&step3)
+    // Ordering invariant: redact emails BEFORE E.164 phones so subaddressed emails like
+    // `alice+12345678@example.com` are scrubbed cleanly as emails first.
+    let step4 = redact_emails(&step3);
+    redact_e164_phones(&step4)
 }
 
 /// Sentry `before_send` hook scrubbing PII, credentials, cookies, query strings, and auth headers.
@@ -394,6 +402,59 @@ fn redact_emails(input: &str) -> String {
     out
 }
 
+fn is_phone_prefix_disallowed(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-' | b'@')
+}
+
+fn redact_e164_phones(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copy = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'+' && (i == 0 || !is_phone_prefix_disallowed(bytes[i - 1])) {
+            let mut p = i + 1;
+            let mut digit_count = 0usize;
+            let mut first_digit = 0u8;
+            let mut second_digit = 0u8;
+            while p < bytes.len() {
+                let b = bytes[p];
+                if b.is_ascii_digit() {
+                    if digit_count == 0 {
+                        first_digit = b;
+                    } else if digit_count == 1 {
+                        second_digit = b;
+                    }
+                    digit_count += 1;
+                    p += 1;
+                } else if b == b'-' && p + 1 < bytes.len() && bytes[p + 1].is_ascii_digit() {
+                    p += 1;
+                } else {
+                    break;
+                }
+            }
+            let valid_trailing_boundary = p == bytes.len()
+                || !(bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'_' | b'@'));
+            let valid_nanpa_or_intl = if first_digit == b'1' {
+                digit_count == 11 && matches!(second_digit, b'2'..=b'9')
+            } else {
+                (8..=15).contains(&digit_count) && matches!(first_digit, b'2'..=b'9')
+            };
+            if valid_trailing_boundary && valid_nanpa_or_intl {
+                out.push_str(&input[last_copy..i]);
+                out.push_str(REDACTED);
+                i = p;
+                last_copy = p;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[last_copy..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +629,36 @@ mod tests {
             scrubbed.data.get("note"),
             Some(&Value::String("failed for [REDACTED]".to_owned()))
         );
+    }
+
+    #[test]
+    fn scrub_sentry_text_and_keys_redact_phone_and_otp_without_false_positives() {
+        for key in ["phone", "phone_number", "e164", "otp", "otp_code", "verification_code"] {
+            assert!(is_sensitive_key(key), "expected sensitive key: {key}");
+        }
+
+        let raw = "OTP failed for +14155552671 and +919876543210; \
+                   phone_number=+442079460958 otp_code=482910 verification_code=999111 \
+                   email=alice+12345678@example.com sub=alice+919876543210@example.com \
+                   chip_delta=+1000000 large_delta=+10000000";
+        let scrubbed = scrub_sentry_text(raw);
+
+        assert!(!scrubbed.contains("4155552671"), "US E.164 leaked: {scrubbed}");
+        assert!(!scrubbed.contains("9876543210"), "IN E.164 leaked: {scrubbed}");
+        assert!(!scrubbed.contains("442079460958"), "UK E.164 leaked: {scrubbed}");
+        assert!(!scrubbed.contains("482910"), "otp_code leaked: {scrubbed}");
+        assert!(!scrubbed.contains("999111"), "verification_code leaked: {scrubbed}");
+        assert!(!scrubbed.contains("alice+12345678"), "email leaked: {scrubbed}");
+        assert!(
+            scrubbed.contains("chip_delta=+1000000"),
+            "chip delta +1000000 must not be redacted: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("large_delta=+10000000"),
+            "chip delta +10000000 must not be redacted: {scrubbed}"
+        );
+
+        let subaddress = scrub_sentry_text("contact alice+12345678@example.com for support");
+        assert_eq!(subaddress, "contact [REDACTED] for support");
     }
 }

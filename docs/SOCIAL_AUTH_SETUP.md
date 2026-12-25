@@ -1,6 +1,6 @@
-# Social Login Setup Guide (Google, Apple, & Facebook)
+# Social & Phone Login Setup Guide (Phone OTP, Google, Apple, & Facebook)
 
-This guide documents the exact environment variables, OAuth client IDs, redirect URIs, and mobile client configurations required to run Club Poker with local dev login or live production credentials for **Google**, **Sign in with Apple**, and **Facebook**.
+This guide documents the exact environment variables, SMS/DLT parameters, OAuth client IDs, redirect URIs, and mobile client configurations required to run Club Poker with local dev login or live production credentials for **Phone Number (Twilio SMS OTP)**, **Google**, **Sign in with Apple**, and **Facebook**.
 
 ---
 
@@ -61,6 +61,25 @@ This guide documents the exact environment variables, OAuth client IDs, redirect
 | `POKER_FACEBOOK_GRAPH_URL` | No | `https://graph.facebook.com/v20.0` | Facebook Graph API base URL. |
 
 > **Security invariant (SEC-06):** Facebook identities (both Limited Login OIDC and Graph `/me`) always persist `email_verified = false` and never auto-link onto existing Google or Apple accounts by email match. Only Google and Apple cryptographically attested non-relay verified emails are eligible for automatic cross-provider account linking.
+
+### 1.5 Phone Number Login (Twilio SMS OTP & India `+91` DLT)
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `POKER_TWILIO_ACCOUNT_SID` | Prod phone auth | — | Twilio Account SID (`AC...`). |
+| `POKER_TWILIO_AUTH_TOKEN` | Prod phone auth | — | Twilio Auth Token (redacted in `Debug` logs). |
+| `POKER_TWILIO_FROM_NUMBER` | Unless MessagingServiceSid set | — | E.164 sender phone number (`From` parameter). |
+| `POKER_TWILIO_MESSAGING_SERVICE_SID` | Unless FromNumber set | — | Twilio Messaging Service SID (`MG...`). |
+| `POKER_TWILIO_API_BASE_URL` | No | `https://api.twilio.com` | Override for local HTTP mock testing. |
+| `POKER_OTP_HMAC_KEY` | No | Derived from `POKER_JWT_SECRET` | Optional dedicated key/64-char hex for `phone_otp_challenges` and `phone_otp_rate_limits` HMAC digests. |
+| `POKER_PHONE_ALLOWED_COUNTRY_CODES` | No | `""` (all valid E.164) | Comma-separated numeric calling codes (e.g. `1,91,44`). Empty allows all valid international E.164 numbers. |
+| `POKER_INDIA_DLT_ENTITY_ID` | For `+91` SMS | — | Registered Indian Telecom DLT Principal Entity ID. |
+| `POKER_INDIA_DLT_SENDER_ID` | For `+91` SMS | — | Registered 6-character alphanumeric DLT Sender ID. |
+| `POKER_INDIA_DLT_TEMPLATE_ID` | For `+91` SMS | — | Registered DLT Content Template ID. |
+| `POKER_INDIA_DLT_TEMPLATE_TEXT` | No | `Your Ace Kicker verification code is {#var#}. Valid for 5 minutes.` | Approved DLT template containing `{#var#}`. |
+| `POKER_ALLOW_DEV_SMS_STUB` | Local dev only | `false` | Enables `StubIndiaDltSmsProvider` **only** when `POKER_ALLOW_DEV_LOGIN=true` and Twilio is unset. |
+
+> **Fail-closed validation:** Partial Twilio or partial India DLT env configurations abort startup in `ServerConfig::validate()`. If Twilio is configured without India DLT variables, `+91` requests fail closed (`400 phone_region_unsupported`) and `GET /v1/auth/providers` sets `phone.india_dlt_enabled = false`. Unauthenticated phone verification never auto-links onto existing social accounts; signed-in account linking uses `POST /v1/auth/phone/link`.
 
 ---
 

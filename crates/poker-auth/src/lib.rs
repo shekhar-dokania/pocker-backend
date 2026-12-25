@@ -18,8 +18,9 @@ pub mod service;
 pub mod types;
 
 pub use account::{
-    is_india_phone, validate_e164_phone, AppleRevocationEvent, AppleRevocationEventType,
-    AuthBinding, DisplayNameCheckResult, DltConfig, UserAccount, UserProfileMeta,
+    extract_calling_code, is_india_phone, mask_phone_e164, validate_e164_phone,
+    AppleRevocationEvent, AppleRevocationEventType, AuthBinding, DisplayNameCheckResult, DltConfig,
+    UserAccount, UserProfileMeta,
 };
 pub use compliance::{
     GrievanceCategory, GrievanceOfficerContact, GrievanceRegistry, GrievanceSlaStatus,

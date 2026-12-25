@@ -222,6 +222,8 @@ pub enum AuthError {
     UserNotFound(UserId),
     /// Phone number is not valid E.164 (or invalid `+91` Indian mobile format).
     InvalidPhoneNumber(String),
+    /// Phone region or country calling code is not supported for OTP delivery.
+    PhoneRegionUnsupported(String),
     /// Display name is invalid (e.g., empty or out of bounds).
     InvalidDisplayName(String),
     /// Desired display name is already claimed by another player.
@@ -310,6 +312,7 @@ impl AuthError {
             Self::OtpRateLimited { .. } | Self::OtpLockedOut { .. } => 429,
             Self::SmsDeliveryFailed(_) => 502,
             Self::InvalidPhoneNumber(_)
+            | Self::PhoneRegionUnsupported(_)
             | Self::InvalidDisplayName(_)
             | Self::DltConfigurationMissing(_)
             | Self::InvalidOtpCode
@@ -334,6 +337,7 @@ impl AuthError {
             Self::AccountSuspended { .. } => "AccountSuspended",
             Self::UserNotFound(_) => "UserNotFound",
             Self::InvalidPhoneNumber(_) => "InvalidPhoneNumber",
+            Self::PhoneRegionUnsupported(_) => "PhoneRegionUnsupported",
             Self::InvalidDisplayName(_) => "InvalidDisplayName",
             Self::DisplayNameTaken { .. } => "DisplayNameTaken",
             Self::DisplayNameReserved { .. } => "DisplayNameReserved",
@@ -373,6 +377,7 @@ impl fmt::Display for AuthError {
             Self::AccountSuspended { reason } => write!(f, "account suspended: {reason}"),
             Self::UserNotFound(uid) => write!(f, "user not found: {uid}"),
             Self::InvalidPhoneNumber(msg) => write!(f, "invalid phone number: {msg}"),
+            Self::PhoneRegionUnsupported(msg) => write!(f, "phone region unsupported: {msg}"),
             Self::InvalidDisplayName(msg) => write!(f, "invalid display name: {msg}"),
             Self::DisplayNameTaken { .. } => {
                 write!(f, "that player name is already taken")

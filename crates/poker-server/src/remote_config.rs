@@ -39,7 +39,7 @@ pub struct FeatureFlagMeta {
     pub description: &'static str,
 }
 
-/// Authoritative registry of all 7 runtime Remote Config feature flags.
+/// Authoritative registry of all 8 runtime Remote Config feature flags.
 pub const REMOTE_CONFIG_FLAG_REGISTRY: &[FeatureFlagMeta] = &[
     FeatureFlagMeta {
         key: "maintenance.enabled",
@@ -54,6 +54,13 @@ pub const REMOTE_CONFIG_FLAG_REGISTRY: &[FeatureFlagMeta] = &[
         review_date: "2027-03-31",
         default_enabled: false,
         description: "Facebook Login toggle (kept false by default pending Meta Business Verification).",
+    },
+    FeatureFlagMeta {
+        key: "auth.providers.phone.enabled",
+        owner: "auth-owner",
+        review_date: "2027-06-30",
+        default_enabled: false,
+        description: "Controls phone number OTP sign-in availability.",
     },
     FeatureFlagMeta {
         key: "billing.promo_redemption_enabled",
@@ -167,6 +174,9 @@ pub struct CachedRemoteConfig {
     pub version: i64,
     /// Instant after which the snapshot should be rebuilt.
     pub expires_at: Instant,
+    /// Effective phone-auth toggle when an SMS provider adapter is wired (ignores `ServerConfig`
+    /// default `false` so `MockSmsProvider` on `local_dev` works unless explicitly patched `false`).
+    pub phone_enabled_with_provider: bool,
 }
 
 /// Service that materializes, caches, and updates remote configuration.
@@ -228,6 +238,19 @@ impl RemoteConfigService {
             return RemoteStatsConfig::default();
         };
         serde_json::from_value::<RemoteStatsConfig>(s_val.clone()).unwrap_or_default()
+    }
+
+    /// Returns whether phone number OTP sign-in is enabled given `has_sms_provider` and any
+    /// explicit `env`/`db` Remote Config patch for `auth.providers.phone.enabled`.
+    pub async fn is_phone_auth_enabled(
+        &self,
+        config: &ServerConfig,
+        has_sms_provider: bool,
+    ) -> bool {
+        if !has_sms_provider {
+            return false;
+        }
+        self.get_cached(config).await.phone_enabled_with_provider
     }
 
     /// Returns whether promo code redemption is enabled for `platform` (`"ios"`, `"android"`,
@@ -318,17 +341,27 @@ impl RemoteConfigService {
         ttl: Duration,
     ) -> CachedRemoteConfig {
         let mut doc = build_base_remote_config_json(config, version, now_secs());
+        let mut phone_override_doc = json!({
+            "auth": { "providers": { "phone": { "enabled": true } } }
+        });
 
         if let Some(env_patch) = load_env_override_patch() {
             merge_json_patch(&mut doc, &env_patch);
+            merge_json_patch(&mut phone_override_doc, &env_patch);
         }
         if db_patch.is_object() {
             merge_json_patch(&mut doc, db_patch);
+            merge_json_patch(&mut phone_override_doc, db_patch);
         }
 
         // Security invariant: never allow env/DB patches to bypass ServerConfig gates.
         enforce_security_boundaries(&mut doc, config);
         crate::telemetry::tag_sentry_remote_config(&doc);
+
+        let phone_enabled_with_provider = phone_override_doc
+            .pointer("/auth/providers/phone/enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         let serialized = serde_json::to_vec(&doc).unwrap_or_else(|_| b"{}".to_vec());
         let digest = sha256(&serialized);
@@ -339,6 +372,7 @@ impl RemoteConfigService {
             etag,
             version,
             expires_at: Instant::now() + ttl,
+            phone_enabled_with_provider,
         }
     }
 }
@@ -551,6 +585,7 @@ pub fn build_base_remote_config_json(
     // Keep Facebook Login disabled by default in release builds while Meta Business Verification
     // is pending; can be re-enabled anytime via Remote Config (`PUT /v1/admin/config`).
     let facebook_enabled = false;
+    let phone_enabled = config.phone_auth_enabled();
 
     json!({
         "schema_version": 1,
@@ -603,7 +638,8 @@ pub fn build_base_remote_config_json(
                 "facebook": {
                     "enabled": facebook_enabled,
                     "oauth_dialog_url": "https://www.facebook.com/v21.0/dialog/oauth"
-                }
+                },
+                "phone": { "enabled": phone_enabled }
             }
         },
         "billing": {
@@ -731,11 +767,12 @@ mod tests {
     }
 
     #[test]
-    fn flag_registry_covers_all_seven_runtime_flags_with_metadata() {
-        assert_eq!(REMOTE_CONFIG_FLAG_REGISTRY.len(), 7);
+    fn flag_registry_covers_all_eight_runtime_flags_with_metadata() {
+        assert_eq!(REMOTE_CONFIG_FLAG_REGISTRY.len(), 8);
         let expected_keys = [
             "maintenance.enabled",
             "auth.providers.facebook.enabled",
+            "auth.providers.phone.enabled",
             "billing.promo_redemption_enabled",
             "quick_seat.enabled",
             "tournaments.enabled",
@@ -756,6 +793,11 @@ mod tests {
             .find(|m| m.key == "auth.providers.facebook.enabled")
             .unwrap();
         assert!(!fb.default_enabled);
+        let phone = REMOTE_CONFIG_FLAG_REGISTRY
+            .iter()
+            .find(|m| m.key == "auth.providers.phone.enabled")
+            .unwrap();
+        assert!(!phone.default_enabled);
     }
 
     #[tokio::test]
@@ -788,11 +830,20 @@ mod tests {
             );
         }
 
-        // Exercise both true and false states for all 7 flags.
+        // With no explicit phone patch, is_phone_auth_enabled follows has_sms_provider.
+        assert!(!svc.is_phone_auth_enabled(&cfg, false).await);
+        assert!(svc.is_phone_auth_enabled(&cfg, true).await);
+
+        // Exercise both true and false states for all 8 flags.
         for enabled in [false, true] {
             let patch = json!({
                 "maintenance": { "enabled": enabled },
-                "auth": { "providers": { "facebook": { "enabled": enabled } } },
+                "auth": {
+                    "providers": {
+                        "facebook": { "enabled": enabled },
+                        "phone": { "enabled": enabled }
+                    }
+                },
                 "billing": { "promo_redemption_enabled": { "ios": enabled, "android": enabled } },
                 "quick_seat": { "enabled": enabled },
                 "tournaments": { "enabled": enabled },
@@ -812,6 +863,12 @@ mod tests {
                 roundtripped["auth"]["providers"]["facebook"]["enabled"],
                 enabled
             );
+            assert_eq!(
+                roundtripped["auth"]["providers"]["phone"]["enabled"],
+                enabled
+            );
+            assert_eq!(svc.is_phone_auth_enabled(&cfg, true).await, enabled);
+            assert!(!svc.is_phone_auth_enabled(&cfg, false).await);
             assert_eq!(
                 svc.promo_redemption_enabled(&cfg, Some("ios")).await,
                 enabled

@@ -12,6 +12,9 @@
       },
       "google": {
         "enabled": false
+      },
+      "phone": {
+        "enabled": false
       }
     }
   },

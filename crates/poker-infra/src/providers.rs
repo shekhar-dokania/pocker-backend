@@ -1317,6 +1317,203 @@ impl OidcVerifierPort for JwksOidcVerifier {
     }
 }
 
+/// Configuration for [`TwilioSmsProvider`] (Twilio Programmable Messaging REST API).
+#[derive(Clone)]
+pub struct TwilioSmsConfig {
+    /// Twilio Account SID (`AC...`).
+    pub account_sid: String,
+    /// Twilio Auth Token (redacted in `Debug` output).
+    pub auth_token: String,
+    /// Optional E.164 sender phone number (`From` parameter).
+    pub from_number: Option<String>,
+    /// Optional Twilio Messaging Service SID (`MG...`, `MessagingServiceSid` parameter).
+    pub messaging_service_sid: Option<String>,
+    /// Twilio REST API base URL (default: `"https://api.twilio.com"`).
+    pub api_base_url: String,
+}
+
+impl Default for TwilioSmsConfig {
+    fn default() -> Self {
+        Self {
+            account_sid: String::new(),
+            auth_token: String::new(),
+            from_number: None,
+            messaging_service_sid: None,
+            api_base_url: "https://api.twilio.com".to_owned(),
+        }
+    }
+}
+
+impl fmt::Debug for TwilioSmsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TwilioSmsConfig")
+            .field("account_sid", &self.account_sid)
+            .field(
+                "auth_token",
+                &if self.auth_token.trim().is_empty() {
+                    "[EMPTY]"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("from_number", &self.from_number)
+            .field("messaging_service_sid", &self.messaging_service_sid)
+            .field("api_base_url", &self.api_base_url)
+            .finish()
+    }
+}
+
+/// Production SMS OTP delivery adapter backed by Twilio Programmable Messaging REST API.
+pub struct TwilioSmsProvider {
+    http: Client,
+    cfg: TwilioSmsConfig,
+}
+
+impl TwilioSmsProvider {
+    /// Constructs a new [`TwilioSmsProvider`] with explicit 5s connect / 10s request timeouts.
+    #[must_use]
+    pub fn new(cfg: TwilioSmsConfig) -> Self {
+        Self {
+            http: build_http_client(),
+            cfg,
+        }
+    }
+}
+
+impl SmsProviderPort for TwilioSmsProvider {
+    fn send_otp<'a>(
+        &'a self,
+        phone_e164: &'a str,
+        code: &'a str,
+        dlt_config: Option<&'a DltConfig>,
+    ) -> AuthBoxFuture<'a, Result<SmsDeliveryReceipt, AuthError>> {
+        Box::pin(async move {
+            let rendered_body = if poker_auth::is_india_phone(phone_e164) {
+                let dlt = dlt_config.ok_or_else(|| {
+                    AuthError::DltConfigurationMissing(
+                        "Indian +91 SMS requires DltConfig".to_owned(),
+                    )
+                })?;
+                dlt.validate()?;
+                dlt.render_otp_message(code)
+            } else if let Some(dlt) = dlt_config {
+                dlt.validate()?;
+                dlt.render_otp_message(code)
+            } else {
+                format!("Your Ace Kicker verification code is {code}.")
+            };
+
+            let account_sid = non_empty_opt(Some(self.cfg.account_sid.as_str())).ok_or_else(|| {
+                AuthError::SmsDeliveryFailed("Twilio account_sid is not configured".to_owned())
+            })?;
+            let auth_token = non_empty_opt(Some(self.cfg.auth_token.as_str())).ok_or_else(|| {
+                AuthError::SmsDeliveryFailed("Twilio auth_token is not configured".to_owned())
+            })?;
+            let messaging_service_sid = non_empty_opt(self.cfg.messaging_service_sid.as_deref());
+            let from_number = non_empty_opt(self.cfg.from_number.as_deref());
+            if messaging_service_sid.is_none() && from_number.is_none() {
+                return Err(AuthError::SmsDeliveryFailed(
+                    "Twilio sender (from_number or messaging_service_sid) is not configured"
+                        .to_owned(),
+                ));
+            }
+
+            let mut form: Vec<(&str, &str)> = vec![
+                ("To", phone_e164),
+                ("Body", rendered_body.as_str()),
+            ];
+            if let Some(ms_sid) = messaging_service_sid {
+                form.push(("MessagingServiceSid", ms_sid));
+            } else if let Some(from) = from_number {
+                form.push(("From", from));
+            }
+
+            let base = self.cfg.api_base_url.trim_end_matches('/');
+            let url = format!(
+                "{base}/2010-04-01/Accounts/{}/Messages.json",
+                url_encode_segment(account_sid)
+            );
+            let masked_phone = poker_auth::mask_phone_e164(phone_e164);
+
+            let resp = self
+                .http
+                .post(&url)
+                .basic_auth(account_sid, Some(auth_token))
+                .form(&form)
+                .send()
+                .await
+                .map_err(|e| {
+                    let kind = if e.is_timeout() {
+                        "timeout"
+                    } else if e.is_connect() {
+                        "connect_error"
+                    } else {
+                        "request_error"
+                    };
+                    tracing::warn!(
+                        target: "poker_auth::sms",
+                        phone = %masked_phone,
+                        error_kind = kind,
+                        "Twilio SMS request failed"
+                    );
+                    AuthError::SmsDeliveryFailed(format!("Twilio SMS request failed ({kind})"))
+                })?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                let err_json: Option<serde_json::Value> = resp.json().await.ok();
+                let twilio_code = err_json.as_ref().and_then(|v| {
+                    v["code"]
+                        .as_i64()
+                        .or_else(|| v["code"].as_u64().and_then(|n| i64::try_from(n).ok()))
+                });
+                tracing::warn!(
+                    target: "poker_auth::sms",
+                    phone = %masked_phone,
+                    http_status = status.as_u16(),
+                    twilio_code = ?twilio_code,
+                    "Twilio SMS API rejected delivery"
+                );
+                let msg = match twilio_code {
+                    Some(c) => format!("Twilio SMS API returned HTTP {} (code {c})", status.as_u16()),
+                    None => format!("Twilio SMS API returned HTTP {}", status.as_u16()),
+                };
+                return Err(AuthError::SmsDeliveryFailed(msg));
+            }
+
+            let json: serde_json::Value = resp.json().await.map_err(|_| {
+                tracing::warn!(
+                    target: "poker_auth::sms",
+                    phone = %masked_phone,
+                    "Twilio SMS API returned invalid JSON"
+                );
+                AuthError::SmsDeliveryFailed("Twilio SMS API returned invalid JSON".to_owned())
+            })?;
+            let sid = json["sid"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AuthError::SmsDeliveryFailed("Twilio SMS API response missing sid".to_owned())
+                })?
+                .to_owned();
+
+            tracing::info!(
+                target: "poker_auth::sms",
+                phone = %masked_phone,
+                message_sid = %sid,
+                "Twilio SMS OTP dispatched"
+            );
+
+            Ok(SmsDeliveryReceipt {
+                provider_message_id: sid,
+                rendered_body,
+                accepted_at: Timestamp::now(),
+            })
+        })
+    }
+}
+
 /// Deferred India DLT SMS provider stub validating DLT entity/template rules without calling external telecom APIs yet.
 #[derive(Default)]
 pub struct StubIndiaDltSmsProvider;
@@ -1343,9 +1540,11 @@ impl SmsProviderPort for StubIndiaDltSmsProvider {
             } else {
                 format!("Your Ace Kicker verification code is {code}.")
             };
-            tracing::info!(target: "poker_auth::sms", phone = %phone_e164, "DLT SMS provider stub dispatched OTP");
+            let masked = poker_auth::mask_phone_e164(phone_e164);
+            let digest = hex_encode(&sha256(phone_e164.as_bytes()));
+            tracing::info!(target: "poker_auth::sms", phone = %masked, "DLT SMS provider stub dispatched OTP");
             Ok(SmsDeliveryReceipt {
-                provider_message_id: format!("stub-dlt-{}", phone_e164),
+                provider_message_id: format!("stub-dlt-{}", &digest[..12]),
                 rendered_body,
                 accepted_at: Timestamp::now(),
             })

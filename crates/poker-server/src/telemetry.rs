@@ -272,6 +272,18 @@ pub fn inc_anti_collusion_signal(signal: &'static str) {
     metrics::counter!("poker_anti_collusion_signals_total", "signal" => signal).increment(1);
 }
 
+/// Increment `poker_phone_otp_requests_total{outcome=...}` counter
+/// (`"sent"`, `"rate_limited"`, `"invalid"`, or `"failed"`).
+pub fn inc_phone_otp_request(outcome: &'static str) {
+    metrics::counter!("poker_phone_otp_requests_total", "outcome" => outcome).increment(1);
+}
+
+/// Increment `poker_phone_otp_verifies_total{outcome=...}` counter
+/// (`"success"`, `"invalid_code"`, `"expired"`, or `"locked_out"`).
+pub fn inc_phone_otp_verify(outcome: &'static str) {
+    metrics::counter!("poker_phone_otp_verifies_total", "outcome" => outcome).increment(1);
+}
+
 /// Bounded product funnel KPI events exported via `poker_funnel_events_total{event,platform}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FunnelEvent {
@@ -435,6 +447,8 @@ mod tests {
         record_funnel_event(FunnelEvent::AuthRegister, "iOS");
         record_funnel_event(FunnelEvent::ClubCreated, "desktop_untrusted");
         inc_anti_collusion_signal("same_subnet");
+        inc_phone_otp_request("sent");
+        inc_phone_otp_verify("success");
         let rendered = render_metrics(&handle);
         assert!(
             rendered.contains(
@@ -451,6 +465,14 @@ mod tests {
         assert!(
             rendered.contains(r#"poker_anti_collusion_signals_total{signal="same_subnet"}"#),
             "missing anti-collusion metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"poker_phone_otp_requests_total{outcome="sent"}"#),
+            "missing phone otp request metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(r#"poker_phone_otp_verifies_total{outcome="success"}"#),
+            "missing phone otp verify metric in:\n{rendered}"
         );
     }
 }

@@ -304,6 +304,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "club_guardrails_plo5",
                     include_str!("../../../migrations/0042_club_guardrails_plo5.sql"),
                 ),
+                (
+                    43,
+                    "phone_otp_auth",
+                    include_str!("../../../migrations/0043_phone_otp_auth.sql"),
+                ),
             ];
             Ok(files
                 .iter()

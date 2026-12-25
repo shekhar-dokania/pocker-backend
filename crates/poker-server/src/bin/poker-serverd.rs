@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use poker_auth::SocialAuthVerifierPort;
+use poker_auth::{SmsProviderPort, SocialAuthVerifierPort};
 use poker_billing::InMemoryBillingService;
 use poker_history::{InMemoryHistoryStore, RetentionPolicy};
 use poker_infra::{
     ApnsFcmPushDispatcher, EnvMasterKeyProvider, JwksOidcVerifier, NatsWalConfig, NatsWalStore,
-    ProductionReceiptVerifier, PushConfig, RedisLeaseCoordinator,
+    ProductionReceiptVerifier, PushConfig, RedisLeaseCoordinator, StubIndiaDltSmsProvider,
+    TwilioSmsProvider,
 };
 use poker_ledger::InMemoryClubLedger;
 use poker_pg::{
@@ -326,6 +327,23 @@ async fn build_production_services(
     ));
     let social_verifier: Arc<dyn SocialAuthVerifierPort> =
         Arc::new(JwksOidcVerifier::new(config.oidc_verifier_config()));
+    let sms_provider: Option<Arc<dyn SmsProviderPort>> =
+        if let Some(twilio_cfg) = config.twilio_sms_config() {
+            tracing::info!(
+                from_number = ?twilio_cfg.from_number,
+                messaging_service_sid = ?twilio_cfg.messaging_service_sid,
+                india_dlt_enabled = config.india_dlt_config().is_some(),
+                "Twilio SMS OTP provider enabled"
+            );
+            Some(Arc::new(TwilioSmsProvider::new(twilio_cfg)))
+        } else if config.allow_dev_login && config.allow_dev_sms_stub {
+            tracing::warn!(
+                "Dev SMS stub provider enabled (POKER_ALLOW_DEV_SMS_STUB=true); OTP delivery is stubbed"
+            );
+            Some(Arc::new(StubIndiaDltSmsProvider))
+        } else {
+            None
+        };
 
     if let Some(db_url) = &config.database_url {
         let pg_cfg = PgPoolConfig::from_env_with_url(db_url);
@@ -346,6 +364,11 @@ async fn build_production_services(
             let repo = PgAuthRepo::new(pool.clone(), jwt_cfg);
             let repo = if let Some(secret) = &config.tombstone_hmac_key {
                 repo.with_tombstone_hmac_key(PgAuthRepo::derive_tombstone_key(secret))
+            } else {
+                repo
+            };
+            let repo = if let Some(secret) = &config.otp_hmac_key {
+                repo.with_otp_hmac_key(PgAuthRepo::derive_otp_key(secret))
             } else {
                 repo
             };
@@ -569,6 +592,7 @@ async fn build_production_services(
             redis_leases,
             receipt_verifier: Some(verifier),
             social_verifier: Some(social_verifier),
+            sms_provider,
             notification_hub: Some(notification_hub),
         };
         Ok((services, extras))
@@ -651,6 +675,7 @@ async fn build_production_services(
             redis_leases,
             receipt_verifier: Some(verifier),
             social_verifier: Some(social_verifier),
+            sms_provider,
             notification_hub: Some(notification_hub),
             ..ProductionExtras::default()
         };
