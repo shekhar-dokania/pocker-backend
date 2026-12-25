@@ -2,8 +2,8 @@
 
 use core::str::FromStr;
 use poker_eval::{
-    eval_5, eval_nlh_7, eval_plo4, plo_max_street_bet, Card, ChaCha20Rng, Deck, EvalError,
-    HandCategory, HandRank,
+    compute_all_in_equity_bps, eval_5, eval_nlh_7, eval_plo4, eval_plo5, plo_max_street_bet, Card,
+    ChaCha20Rng, Deck, EquityVariant, EvalError, HandCategory, HandRank,
 };
 
 fn c(s: &str) -> Card {
@@ -210,6 +210,103 @@ fn plo4_rejects_duplicate_cards() {
 }
 
 #[test]
+fn plo5_enforces_strict_two_hole_three_board_rules() {
+    // 4 spades on board: As Ks Qs Js 2d
+    let board = [c("As"), c("Ks"), c("Qs"), c("Js"), c("2d")];
+
+    // Holding 1 spade (Ts) + 4 offsuit rags cannot use Ts alone for Royal Flush.
+    let one_spade = eval_plo5([c("Ts"), c("6c"), c("4d"), c("3h"), c("5c")], board).unwrap();
+    assert_eq!(one_spade.category, HandCategory::HighCard);
+
+    // Holding 2 spades (3s 4s) uses 3s 4s + As Ks Qs -> Ace-high Flush.
+    let two_spades = eval_plo5([c("3s"), c("4s"), c("7h"), c("8h"), c("9c")], board).unwrap();
+    assert_eq!(two_spades.category, HandCategory::Flush);
+    assert!(two_spades.rank > one_spade.rank);
+
+    // Holding 5th card enables a straight/flush via pairs (0,4)/(3,4) that PLO4 wouldn't see.
+    let fifth_card_matters =
+        eval_plo5([c("7h"), c("8h"), c("9c"), c("3s"), c("Ts")], board).unwrap();
+    assert_eq!(fifth_card_matters.category, HandCategory::Flush);
+
+    // Quads on board (7c 7d 7h 7s Ac):
+    // Holding 2s 2h 3d 4c 5c uses 2s 2h + 7c 7d 7h -> Full House, Sevens full of Twos.
+    // Holding Ad Kc Qh Jd Tc cannot play board quads -> Three of a Kind, Sevens.
+    let quad_board = [c("7c"), c("7d"), c("7h"), c("7s"), c("Ac")];
+    let pocket_twos =
+        eval_plo5([c("2s"), c("2h"), c("3d"), c("4c"), c("5c")], quad_board).unwrap();
+    let broadway_no_pair =
+        eval_plo5([c("Ad"), c("Kc"), c("Qh"), c("Jd"), c("Tc")], quad_board).unwrap();
+    assert_eq!(pocket_twos.category, HandCategory::FullHouse);
+    assert_eq!(broadway_no_pair.category, HandCategory::ThreeOfAKind);
+    assert!(pocket_twos.rank > broadway_no_pair.rank);
+}
+
+#[test]
+fn plo5_rejects_invalid_and_duplicate_cards_and_matches_oracle() {
+    let board = [c("As"), c("Ks"), c("Qs"), c("Js"), c("2d")];
+    assert_eq!(
+        eval_plo5([c("As"), c("9c"), c("8c"), c("7d"), c("6h")], board).unwrap_err(),
+        EvalError::DuplicateCard(c("As"))
+    );
+    assert_eq!(
+        eval_plo5([c("9s"), c("9s"), c("8c"), c("7d"), c("6h")], board).unwrap_err(),
+        EvalError::DuplicateCard(c("9s"))
+    );
+    assert_eq!(
+        eval_plo5([Card(52), c("9c"), c("8c"), c("7d"), c("6h")], board).unwrap_err(),
+        EvalError::InvalidCardByte(52)
+    );
+    assert_eq!(
+        eval_plo5(
+            [c("9c"), c("8c"), c("7d"), c("6h"), c("5s")],
+            [c("As"), c("Ks"), c("Qs"), c("Js"), Card(60)],
+        )
+        .unwrap_err(),
+        EvalError::InvalidCardByte(60)
+    );
+
+    // Randomized 100-combo oracle verification.
+    let mut rng = ChaCha20Rng::from_seed([0x5E; 32]);
+    for trial in 0..1_000u32 {
+        let mut seed = [0u8; 32];
+        for chunk in seed.as_chunks_mut::<4>().0 {
+            *chunk = rng.next_u32().to_le_bytes();
+        }
+        let mut deck = Deck::new_shuffled(seed);
+        let hole = deck.deal::<5>().unwrap();
+        let board = deck.deal::<5>().unwrap();
+        let fast = eval_plo5(hole, board).unwrap();
+        assert_eq!(eval_5(fast.best_five), fast.rank);
+
+        let mut oracle = HandRank(0);
+        for h0 in 0..5 {
+            for h1 in (h0 + 1)..5 {
+                for b0 in 0..5 {
+                    for b1 in (b0 + 1)..5 {
+                        for b2 in (b1 + 1)..5 {
+                            let r = eval_5([hole[h0], hole[h1], board[b0], board[b1], board[b2]]);
+                            if r > oracle {
+                                oracle = r;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(fast.rank, oracle, "PLO5 mismatch on trial {trial}");
+    }
+
+    // EquityVariant::Plo5 integration sanity check.
+    let h1 = [c("As"), c("Ah"), c("Ks"), c("Kh"), c("Qd")];
+    let h2 = [c("9c"), c("8c"), c("7d"), c("6d"), c("5h")];
+    let hands: [&[Card]; 2] = [&h1, &h2];
+    let mut out = [0u32; 2];
+    compute_all_in_equity_bps(EquityVariant::Plo5, &hands, &[], &[], 99, &mut out).unwrap();
+    assert_eq!(out[0] + out[1], 10_000);
+    assert!(out[0] > 5_000);
+}
+
+#[test]
 fn eval_5_unsorted_non_flush_regression() {
     // s0 == s1 == s4 (Spades), s2 == s3 (Clubs) -> High Card, NOT Flush!
     let rank = eval_5([c("As"), c("Ks"), c("Qc"), c("Jc"), c("9s")]);
@@ -232,4 +329,64 @@ fn plo_pot_limit_bet_math() {
 
     // Postflop: P2 already bet 40, P1 raised to 120 (pot before P2 = 260) -> call = 80, pot_after_call = 340 -> max = 460
     assert_eq!(plo_max_street_bet(120, 40, 260), 460);
+}
+
+#[test]
+fn equity_rejects_invalid_card_bytes_without_shift_overflow() {
+    let h1 = [c("As"), c("Ah"), c("Ks"), c("Kh"), c("Qd")];
+    let h2 = [c("9c"), c("8c"), c("7d"), c("6d"), c("5h")];
+    let mut out = [0u32; 2];
+
+    for bad in [52u8, 63, 64, 255] {
+        // Invalid card in player hand
+        let bad_hand = [Card(bad), c("Ah"), c("Ks"), c("Kh"), c("Qd")];
+        let hands_bad: [&[Card]; 2] = [&bad_hand, &h2];
+        assert_eq!(
+            compute_all_in_equity_bps(EquityVariant::Plo5, &hands_bad, &[], &[], 1, &mut out),
+            Err(EvalError::InvalidCardByte(bad))
+        );
+
+        // Invalid card on board
+        let valid_hands: [&[Card]; 2] = [&h1, &h2];
+        assert_eq!(
+            compute_all_in_equity_bps(
+                EquityVariant::Plo5,
+                &valid_hands,
+                &[c("2c"), c("3d"), Card(bad)],
+                &[],
+                1,
+                &mut out,
+            ),
+            Err(EvalError::InvalidCardByte(bad))
+        );
+
+        // Invalid card in dead_cards (must neither ignore 52..=63 nor panic on >= 64)
+        assert_eq!(
+            compute_all_in_equity_bps(
+                EquityVariant::Plo5,
+                &valid_hands,
+                &[],
+                &[Card(bad)],
+                1,
+                &mut out,
+            ),
+            Err(EvalError::InvalidCardByte(bad))
+        );
+    }
+
+    // Also verify NLH and PLO4 reject >= 52 in hands/board/dead_cards
+    let nlh1 = [c("As"), Card(64)];
+    let nlh2 = [c("Ks"), c("Kh")];
+    let nlh_hands: [&[Card]; 2] = [&nlh1, &nlh2];
+    assert_eq!(
+        compute_all_in_equity_bps(EquityVariant::Nlh, &nlh_hands, &[], &[], 1, &mut out),
+        Err(EvalError::InvalidCardByte(64))
+    );
+    let plo1 = [c("As"), c("Ah"), c("Ks"), c("Kh")];
+    let plo2 = [c("9c"), c("8c"), c("7d"), c("6d")];
+    let plo_hands: [&[Card]; 2] = [&plo1, &plo2];
+    assert_eq!(
+        compute_all_in_equity_bps(EquityVariant::Plo4, &plo_hands, &[], &[Card(55)], 1, &mut out),
+        Err(EvalError::InvalidCardByte(55))
+    );
 }

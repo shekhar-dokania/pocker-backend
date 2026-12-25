@@ -190,7 +190,7 @@ fn pick_action_command(
 
     let candidates: Vec<BetAction> = match mode {
         ScriptMode::ForceRit { .. } => {
-            let raise_to = if state.config.variant == Variant::Plo4 {
+            let raise_to = if state.config.variant.is_omaha() {
                 compute_pot_limit_max_raise_to(state, seat_idx)
             } else {
                 max_to
@@ -212,7 +212,7 @@ fn pick_action_command(
                     let amt = bb.saturating_mul(1 + rng.gen_range(3)).min(seat.stack);
                     vec![BetAction::Bet(amt), BetAction::Check]
                 } else {
-                    let amt = if state.config.variant == Variant::Plo4 {
+                    let amt = if state.config.variant.is_omaha() {
                         compute_pot_limit_max_raise_to(state, seat_idx)
                     } else {
                         seat.stack.min(bb.saturating_mul(6))
@@ -227,7 +227,7 @@ fn pick_action_command(
                 let min_raise_to = hand
                     .current_bet
                     .saturating_add(hand.min_raise_increment.max(bb));
-                let target = if state.config.variant == Variant::Plo4 {
+                let target = if state.config.variant.is_omaha() {
                     compute_pot_limit_max_raise_to(state, seat_idx)
                 } else {
                     min_raise_to.saturating_add(rng.gen_range(3) * bb).min(max_to)
@@ -1117,6 +1117,70 @@ fn wal_every_seq_crash_recovery_matrix_nlh_plo4() {
             buyin: 9_000,
             rng_seed: 0x2020_0015,
             mode: ScriptMode::SeededMix,
+        },
+        Scenario {
+            name: "plo5_2p_rit_accept_pool0",
+            table_id: TableId(16),
+            variant: Variant::Plo5,
+            num_seats: 2,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
+            allow_rit: true,
+            tournament_mode: false,
+            ante: 0,
+            big_blind_ante: false,
+            buyin: 1_500,
+            rng_seed: 0x3030_0016,
+            mode: ScriptMode::ForceRit { accept_all: true },
+        },
+        Scenario {
+            name: "plo5_4p_disconnect_pool500",
+            table_id: TableId(17),
+            variant: Variant::Plo5,
+            num_seats: 4,
+            club_pool_bps: 500,
+            club_pool_cap_chips: 100,
+            club_pool_no_flop_no_drop: true,
+            allow_rit: true,
+            tournament_mode: false,
+            ante: 0,
+            big_blind_ante: false,
+            buyin: 8_000,
+            rng_seed: 0x3030_0017,
+            mode: ScriptMode::DisconnectReconnect,
+        },
+        Scenario {
+            name: "plo5_9p_seeded_pool250",
+            table_id: TableId(18),
+            variant: Variant::Plo5,
+            num_seats: 9,
+            club_pool_bps: 250,
+            club_pool_cap_chips: 120,
+            club_pool_no_flop_no_drop: true,
+            allow_rit: true,
+            tournament_mode: false,
+            ante: 0,
+            big_blind_ante: false,
+            buyin: 10_000,
+            rng_seed: 0x3030_0018,
+            mode: ScriptMode::SeededMix,
+        },
+        Scenario {
+            name: "plo5_5p_tournament_bba",
+            table_id: TableId(19),
+            variant: Variant::Plo5,
+            num_seats: 5,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
+            allow_rit: false,
+            tournament_mode: true,
+            ante: 25,
+            big_blind_ante: true,
+            buyin: 7_000,
+            rng_seed: 0x3030_0019,
+            mode: ScriptMode::TournamentLifecycle,
         },
     ];
 

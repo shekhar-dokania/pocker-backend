@@ -279,7 +279,7 @@ pub struct ShowdownSampleRecord {
     pub club_id: Option<u64>,
     /// Player whose cards were revealed at showdown.
     pub user_id: u64,
-    /// Variant string (`"Nlh"`, `"Plo4"`, or `"Roe"`).
+    /// Variant string (`"Nlh"`, `"Plo4"`, `"Plo5"`, or `"Roe"`).
     pub variant: String,
     /// Revealed hole cards only (formatted like `"As"`, `"Kh"`).
     pub hole_cards: Vec<String>,
@@ -304,7 +304,7 @@ pub struct PlayerBucketDelta {
     pub scope_id: i64,
     /// Player user ID.
     pub user_id: u64,
-    /// Variant string (`"Nlh"`, `"Plo4"`, or `"Roe"`).
+    /// Variant string (`"Nlh"`, `"Plo4"`, `"Plo5"`, or `"Roe"`).
     pub variant: String,
     /// Game format (`"cash"` or `"tournament"`).
     pub format: String,
@@ -327,7 +327,7 @@ pub struct H2hPairDelta {
     pub hero_user_id: u64,
     /// Villain user ID.
     pub villain_user_id: u64,
-    /// Variant string (`"Nlh"`, `"Plo4"`, or `"Roe"`).
+    /// Variant string (`"Nlh"`, `"Plo4"`, `"Plo5"`, or `"Roe"`).
     pub variant: String,
     /// Incremental head-to-head counters for this hand.
     pub counters: H2hStatCounters,
@@ -342,7 +342,7 @@ pub struct HandStatsExtraction {
     pub table_id: u64,
     /// Optional club identifier.
     pub club_id: Option<u64>,
-    /// Variant string (`"Nlh"`, `"Plo4"`, or `"Roe"`).
+    /// Variant string (`"Nlh"`, `"Plo4"`, `"Plo5"`, or `"Roe"`).
     pub variant: String,
     /// Format string (`"cash"` or `"tournament"`).
     pub format: String,
@@ -1011,6 +1011,7 @@ pub fn extract_hand_stats(record: &CompletedHandRecord, format: &str) -> HandSta
     let variant_str = match record.variant {
         Variant::Nlh => "Nlh",
         Variant::Plo4 => "Plo4",
+        Variant::Plo5 => "Plo5",
         Variant::Roe => "Roe",
     };
     let format_str = if format.eq_ignore_ascii_case("tournament") {

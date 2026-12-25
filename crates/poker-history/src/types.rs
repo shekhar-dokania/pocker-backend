@@ -125,7 +125,7 @@ pub struct RedactedHandReplay {
     pub table_id: TableId,
     /// Optional club identifier (`None` for standalone tables).
     pub club_id: Option<ClubId>,
-    /// Game variant (`Nlh` or `Plo4`).
+    /// Game variant (`Nlh`, `Plo4`, `Plo5`, or `Roe`).
     pub variant: Variant,
     /// Small blind amount.
     pub small_blind: u64,

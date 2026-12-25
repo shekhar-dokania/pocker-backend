@@ -160,10 +160,15 @@ fn make_seed(base: u64, a: u64, b: u64) -> [u8; 32] {
 }
 
 fn build_table_config(idx: usize, seats: u8) -> TableConfig {
-    let is_plo = idx % 2 == 1;
+    let variant = match idx % 3 {
+        0 => Variant::Nlh,
+        1 => Variant::Plo4,
+        _ => Variant::Plo5,
+    };
+    let is_plo = variant.is_omaha();
     let max_seats = seats.clamp(2, 9);
     TableConfig {
-        variant: if is_plo { Variant::Plo4 } else { Variant::Nlh },
+        variant,
         max_seats,
         small_blind: 50,
         big_blind: 100,
@@ -383,7 +388,7 @@ pub fn run_bench_arena(config: BenchConfig) -> Result<BenchReport, String> {
                         },
                     );
                 } else {
-                    let mask = if state.active_variant() == Variant::Plo4 {
+                    let mask = if state.active_variant().is_omaha() {
                         ShowMask::Custom(0b0011)
                     } else {
                         ShowMask::First

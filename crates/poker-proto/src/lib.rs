@@ -1025,9 +1025,10 @@ mod tests {
         for i in 0..=2 {
             assert_eq!(SignalQuality::try_from(i).unwrap() as i32, i);
         }
-        for i in 0..=1 {
+        for i in 0..=2 {
             assert_eq!(GameVariant::try_from(i).unwrap() as i32, i);
         }
+        assert!(GameVariant::try_from(3).is_err());
         for i in 0..=6 {
             assert_eq!(Street::try_from(i).unwrap() as i32, i);
         }
@@ -1069,5 +1070,46 @@ mod tests {
             PreActionKind::PreActionNone
         );
         assert_eq!(TableSnapshot::decode(&[]).unwrap().viewer_pre_action_amount, 0);
+    }
+
+    #[test]
+    fn round_trip_plo5_snapshot_and_schema_contains_variant() {
+        assert!(POKER_PROTO_SCHEMA.contains("VARIANT_PLO5 = 2;"));
+        let snap = TableSnapshot {
+            table_id: "tbl_plo5".into(),
+            table_name: "PLO5 Ring".into(),
+            variant: GameVariant::Plo5,
+            max_seats: 9,
+            small_blind: 50,
+            big_blind: 100,
+            hand_id: 12,
+            street: Street::Flop,
+            board_a: vec![1, 14, 27],
+            seats: vec![
+                SeatView {
+                    seat: 0,
+                    user_id: 1,
+                    display_name: "Hero".into(),
+                    stack: 10_000,
+                    status: SeatStatus::Active,
+                    hole_cards: vec![51, 50, 49, 48, 47],
+                    hole_card_count: 5,
+                    ..Default::default()
+                },
+                SeatView {
+                    seat: 1,
+                    user_id: 2,
+                    display_name: "Villain".into(),
+                    stack: 10_000,
+                    status: SeatStatus::Active,
+                    hole_cards: vec![],
+                    hole_card_count: 5,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let env = ServerEnvelope::new(7, 1_780_000_000_000, ServerPayload::Snapshot(snap));
+        round_trip(&env);
     }
 }

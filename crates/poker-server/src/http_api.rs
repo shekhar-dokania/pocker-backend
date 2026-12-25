@@ -2459,6 +2459,7 @@ const fn format_variant_wire(variant: Variant) -> &'static str {
     match variant {
         Variant::Nlh => "NLH",
         Variant::Plo4 => "PLO4",
+        Variant::Plo5 => "PLO5",
         Variant::Roe => "ROE",
     }
 }
@@ -2485,6 +2486,7 @@ fn format_readable_session_name(variant: Variant, ts_secs: u64) -> String {
     let game = match variant {
         Variant::Nlh => "Hold'em",
         Variant::Plo4 => "Omaha",
+        Variant::Plo5 => "5-Card Omaha",
         Variant::Roe => "Mixed",
     };
     format!("{weekday} {time_of_day} {game}")
@@ -2617,7 +2619,7 @@ fn render_shared_hand_html(
                 })
                 .collect()
         } else {
-            r#"<span class="pc back mini"></span><span class="pc back mini"></span>"#.to_owned()
+            r#"<span class="pc back mini"></span>"#.repeat(p.hole_cards.len().max(2))
         };
         let (delta_str, delta_cls) = if p.net_delta > 0 {
             (format!("+{}", p.net_delta), "pos")
@@ -6217,6 +6219,7 @@ impl LaunchTableConfigFields {
             .unwrap_or(if self.timebank_initial_ms > 0 { 3 } else { 0 });
         let cfg = TableConfig {
             variant: match self.variant.as_deref() {
+                Some(v) if v.eq_ignore_ascii_case("plo5") => Variant::Plo5,
                 Some(v) if v.eq_ignore_ascii_case("plo4") => Variant::Plo4,
                 Some(v) if v.eq_ignore_ascii_case("roe") => Variant::Roe,
                 _ => Variant::Nlh,
@@ -6612,6 +6615,7 @@ async fn launch_quick_seat_table_handler(
         .map(|s| s.trim().to_ascii_uppercase())
         .as_deref()
     {
+        Some("PLO5") => poker_core::Variant::Plo5,
         Some("PLO4") | Some("PLO") => poker_core::Variant::Plo4,
         Some("ROE") => poker_core::Variant::Roe,
         _ => poker_core::Variant::Nlh,
@@ -7012,12 +7016,13 @@ async fn update_table_rules_handler(
         next_config.variant = match v.trim().to_ascii_lowercase().as_str() {
             "nlh" => poker_core::Variant::Nlh,
             "plo4" | "plo" => poker_core::Variant::Plo4,
+            "plo5" => poker_core::Variant::Plo5,
             "roe" => poker_core::Variant::Roe,
             _ => {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "invalid_variant",
-                    "variant must be nlh, plo4, or roe",
+                    "variant must be nlh, plo4, plo5, or roe",
                 ));
             }
         };
@@ -7066,6 +7071,32 @@ async fn update_table_rules_handler(
     next_config
         .validate()
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_config", e.to_string()))?;
+
+    if let Some(club_id) = meta.club_id {
+        let auth_actor = if is_club_owner_or_manager(&state, club_id.0, claims.sub).await {
+            claims.sub
+        } else {
+            poker_auth::UserId(meta.owner_id.0)
+        };
+        match state
+            .handle
+            .services()
+            .clubs
+            .authorize_table_launch(poker_auth::ClubId(club_id.0), auth_actor, &next_config)
+            .await
+        {
+            Ok(_) => {}
+            Err(poker_clubs::ClubError::ConcurrentTableLimitReached { .. }) => {}
+            Err(poker_clubs::ClubError::GuardrailViolation(msg)) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "guardrail_violation",
+                    msg,
+                ));
+            }
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
 
     let events = state
         .handle
@@ -10562,11 +10593,8 @@ fn build_hand_replay_json(
         }
         let visible_hole: Vec<poker_eval::Card> =
             winner.hole_cards.iter().flatten().copied().collect();
-        match replay.variant {
-            poker_core::Variant::Nlh | poker_core::Variant::Roe if visible_hole.len() == 2 => {
-                poker_eval::eval_nlh_7([visible_hole[0], visible_hole[1]], board).ok()
-            }
-            poker_core::Variant::Plo4 if visible_hole.len() == 4 && board.len() == 5 => {
+        if replay.is_bomb_pot {
+            if visible_hole.len() == 4 && board.len() == 5 {
                 poker_eval::eval_plo4(
                     [
                         visible_hole[0],
@@ -10577,8 +10605,41 @@ fn build_hand_replay_json(
                     [board[0], board[1], board[2], board[3], board[4]],
                 )
                 .ok()
+            } else {
+                None
             }
-            _ => None,
+        } else {
+            match replay.variant {
+                poker_core::Variant::Nlh | poker_core::Variant::Roe if visible_hole.len() == 2 => {
+                    poker_eval::eval_nlh_7([visible_hole[0], visible_hole[1]], board).ok()
+                }
+                poker_core::Variant::Plo4 if visible_hole.len() == 4 && board.len() == 5 => {
+                    poker_eval::eval_plo4(
+                        [
+                            visible_hole[0],
+                            visible_hole[1],
+                            visible_hole[2],
+                            visible_hole[3],
+                        ],
+                        [board[0], board[1], board[2], board[3], board[4]],
+                    )
+                    .ok()
+                }
+                poker_core::Variant::Plo5 if visible_hole.len() == 5 && board.len() == 5 => {
+                    poker_eval::eval_plo5(
+                        [
+                            visible_hole[0],
+                            visible_hole[1],
+                            visible_hole[2],
+                            visible_hole[3],
+                            visible_hole[4],
+                        ],
+                        [board[0], board[1], board[2], board[3], board[4]],
+                    )
+                    .ok()
+                }
+                _ => None,
+            }
         }
     };
 
@@ -14077,6 +14138,7 @@ async fn get_table_hud_handler(
     let variant = match view.config.variant {
         poker_core::Variant::Nlh => "Nlh",
         poker_core::Variant::Plo4 => "Plo4",
+        poker_core::Variant::Plo5 => "Plo5",
         poker_core::Variant::Roe => "Roe",
     };
     let format = if meta.as_ref().is_some_and(|m| m.tournament_id.is_some())

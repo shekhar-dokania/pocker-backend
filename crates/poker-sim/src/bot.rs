@@ -245,7 +245,7 @@ impl ClientTableMirror {
     }
 }
 
-/// Deterministic automated poker bot supporting NLH, PLO4, straddles, bomb pots, RIT, Show/Muck, and Rabbit Hunt.
+/// Deterministic automated poker bot supporting NLH, PLO4, PLO5, straddles, bomb pots, RIT, Show/Muck, and Rabbit Hunt.
 #[derive(Debug, Clone)]
 pub struct PokerBot {
     /// Bot's user ID.
@@ -277,17 +277,20 @@ impl PokerBot {
         }
 
         let to_call = snapshot.current_bet.saturating_sub(seat.street_bet);
+        let has_opponent_with_chips = snapshot.seats.iter().any(|s| {
+            s.seat != my_seat && s.status == SeatStatus::Active && s.stack > 0
+        });
         let roll = self.rng.next_u32() % 100;
         let pot_total: u64 = snapshot.pots.iter().map(|p| p.amount).sum::<u64>()
             + snapshot.seats.iter().map(|s| s.street_bet).sum::<u64>();
 
         let (action_kind, amount) = if to_call == 0 {
-            if seat.stack == 0 || roll < 70 {
+            if seat.stack == 0 || !has_opponent_with_chips || roll < 70 {
                 (ActionKind::Check, 0)
             } else if snapshot.current_bet == 0 {
                 let max_allowed = match snapshot.variant {
                     GameVariant::Nlh => seat.stack,
-                    GameVariant::Plo4 => {
+                    GameVariant::Plo4 | GameVariant::Plo5 => {
                         plo_max_street_bet(0, seat.street_bet, pot_total).min(seat.stack)
                     }
                 };
@@ -303,7 +306,7 @@ impl PokerBot {
                 let max_stack_target = seat.street_bet.saturating_add(seat.stack);
                 let max_allowed = match snapshot.variant {
                     GameVariant::Nlh => max_stack_target,
-                    GameVariant::Plo4 => plo_max_street_bet(
+                    GameVariant::Plo4 | GameVariant::Plo5 => plo_max_street_bet(
                         snapshot.current_bet,
                         seat.street_bet,
                         pot_total,
@@ -322,13 +325,13 @@ impl PokerBot {
             }
         } else if roll < 20 {
             (ActionKind::Fold, 0)
-        } else if roll < 85 || seat.stack <= to_call {
+        } else if roll < 85 || !has_opponent_with_chips || seat.stack <= to_call {
             (ActionKind::Call, to_call.min(seat.stack))
         } else {
             let max_stack_target = seat.street_bet.saturating_add(seat.stack);
             let max_allowed = match snapshot.variant {
                 GameVariant::Nlh => max_stack_target,
-                GameVariant::Plo4 => plo_max_street_bet(
+                GameVariant::Plo4 | GameVariant::Plo5 => plo_max_street_bet(
                     snapshot.current_bet,
                     seat.street_bet,
                     pot_total,
@@ -366,6 +369,12 @@ impl PokerBot {
         }
 
         let to_call = hand.current_bet.saturating_sub(seat.street_bet);
+        let has_opponent_with_chips = state.seats.iter().enumerate().any(|(idx, slot)| {
+            idx != seat_idx as usize
+                && slot
+                    .as_ref()
+                    .is_some_and(|s| s.in_hand && !s.folded && !s.all_in && s.stack > 0)
+        });
         let pot_total_with_street: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
             + hand.dead_pot
             + state
@@ -377,13 +386,13 @@ impl PokerBot {
 
         let roll = self.rng.next_u32() % 100;
         if to_call == 0 {
-            if seat.stack == 0 || roll < 65 {
+            if seat.stack == 0 || !has_opponent_with_chips || roll < 65 {
                 return Some(BetAction::Check);
             }
             if hand.current_bet == 0 {
                 let max_allowed = match state.active_variant() {
                     Variant::Nlh | Variant::Roe => seat.stack,
-                    Variant::Plo4 => {
+                    Variant::Plo4 | Variant::Plo5 => {
                         plo_max_street_bet(0, seat.street_bet, pot_total_with_street)
                             .min(seat.stack)
                     }
@@ -406,7 +415,7 @@ impl PokerBot {
                 let max_stack_target = seat.street_bet.saturating_add(seat.stack);
                 let max_allowed = match state.active_variant() {
                     Variant::Nlh | Variant::Roe => max_stack_target,
-                    Variant::Plo4 => plo_max_street_bet(
+                    Variant::Plo4 | Variant::Plo5 => plo_max_street_bet(
                         hand.current_bet,
                         seat.street_bet,
                         pot_total_with_street,
@@ -433,13 +442,17 @@ impl PokerBot {
             }
         } else if roll < 18 {
             Some(BetAction::Fold)
-        } else if roll < 82 || seat.acted_on_full_raise || seat.stack <= to_call {
+        } else if roll < 82
+            || !has_opponent_with_chips
+            || seat.acted_on_full_raise
+            || seat.stack <= to_call
+        {
             Some(BetAction::Call)
         } else {
             let max_stack_target = seat.street_bet.saturating_add(seat.stack);
             let max_allowed = match state.active_variant() {
                 Variant::Nlh | Variant::Roe => max_stack_target,
-                Variant::Plo4 => plo_max_street_bet(
+                Variant::Plo4 | Variant::Plo5 => plo_max_street_bet(
                     hand.current_bet,
                     seat.street_bet,
                     pot_total_with_street,
@@ -478,7 +491,7 @@ impl PokerBot {
             1 => CoreShowMask::First,
             2 => match variant {
                 GameVariant::Nlh => CoreShowMask::Second,
-                GameVariant::Plo4 => CoreShowMask::Custom(0b0011),
+                GameVariant::Plo4 | GameVariant::Plo5 => CoreShowMask::Custom(0b0011),
             },
             _ => CoreShowMask::Both,
         }

@@ -94,9 +94,14 @@ struct VerifiableSeat<'a> {
 #[must_use]
 pub fn verify_completed_hand_deal(record: &CompletedHandRecord) -> Option<SeedDealVerification> {
     let proof = record.seed_proof.as_ref()?;
-    let default_holes = match record.variant {
-        Variant::Plo4 => 4,
-        Variant::Nlh | Variant::Roe => 2,
+    let default_holes = if record.is_bomb_pot {
+        4
+    } else {
+        match record.variant {
+            Variant::Plo5 => 5,
+            Variant::Plo4 => 4,
+            Variant::Nlh | Variant::Roe => 2,
+        }
     };
     let seats: Vec<VerifiableSeat<'_>> = record
         .participants
@@ -137,9 +142,14 @@ pub fn verify_completed_hand_deal(record: &CompletedHandRecord) -> Option<SeedDe
 #[must_use]
 pub fn verify_redacted_replay_deal(replay: &RedactedHandReplay) -> Option<SeedDealVerification> {
     let proof = replay.seed_proof.as_ref()?;
-    let default_holes = match replay.variant {
-        Variant::Plo4 => 4,
-        Variant::Nlh | Variant::Roe => 2,
+    let default_holes = if replay.is_bomb_pot {
+        4
+    } else {
+        match replay.variant {
+            Variant::Plo5 => 5,
+            Variant::Plo4 => 4,
+            Variant::Nlh | Variant::Roe => 2,
+        }
     };
     let seats: Vec<VerifiableSeat<'_>> = replay
         .participants
@@ -478,7 +488,7 @@ mod tests {
             ],
         };
 
-        for variant in [Variant::Nlh, Variant::Plo4] {
+        for variant in [Variant::Nlh, Variant::Plo4, Variant::Plo5] {
             let mut cfg = TableConfig {
                 variant,
                 max_seats: 6,

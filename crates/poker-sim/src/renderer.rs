@@ -37,6 +37,7 @@ fn format_variant(variant: GameVariant) -> &'static str {
     match variant {
         GameVariant::Nlh => "NLH",
         GameVariant::Plo4 => "PLO4",
+        GameVariant::Plo5 => "PLO5",
     }
 }
 

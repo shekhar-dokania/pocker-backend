@@ -25,7 +25,7 @@ pub struct PlayerBucketRow {
     pub scope_id: i64,
     /// Player user ID.
     pub user_id: u64,
-    /// Variant (`"Nlh"`, `"Plo4"`, `"Roe"`).
+    /// Variant (`"Nlh"`, `"Plo4"`, `"Plo5"`, `"Roe"`).
     pub variant: String,
     /// Format (`"cash"`, `"tournament"`).
     pub format: String,

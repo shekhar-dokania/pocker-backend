@@ -695,3 +695,22 @@ fn legacy_guardrails_with_nlh_and_plo4_permit_roe_while_single_variant_rejects_r
         Err(ClubError::GuardrailViolation(_))
     ));
 }
+
+#[test]
+fn default_guardrails_permit_plo5_while_nlh_only_rejects_plo5() {
+    let mut plo5_cfg = default_nlh_config();
+    plo5_cfg.variant = Variant::Plo5;
+
+    assert!(ClubGuardrails::default()
+        .validate_table_config(&plo5_cfg)
+        .is_ok());
+
+    let nlh_only = ClubGuardrails {
+        allowed_variants: vec![Variant::Nlh],
+        ..ClubGuardrails::default()
+    };
+    assert!(matches!(
+        nlh_only.validate_table_config(&plo5_cfg),
+        Err(ClubError::GuardrailViolation(_))
+    ));
+}

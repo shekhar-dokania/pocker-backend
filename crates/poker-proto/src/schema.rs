@@ -128,6 +128,8 @@ pub enum GameVariant {
     Nlh = 0,
     /// Pot-Limit Omaha 4-card (4 hole cards, exact 2-of-4 hand evaluation).
     Plo4 = 1,
+    /// Pot-Limit Omaha 5-card (5 hole cards, exact 2-of-5 hand evaluation).
+    Plo5 = 2,
 }
 
 impl TryFrom<i32> for GameVariant {
@@ -136,6 +138,7 @@ impl TryFrom<i32> for GameVariant {
         match value {
             0 => Ok(Self::Nlh),
             1 => Ok(Self::Plo4),
+            2 => Ok(Self::Plo5),
             _ => Err(ProtoError::InvalidEnumValue {
                 enum_name: "GameVariant",
                 value,
@@ -274,7 +277,7 @@ pub enum ShowMask {
     Second = 2,
     /// Show all hole cards.
     Both = 3,
-    /// Show custom bitmask of cards (used for PLO4 subsets).
+    /// Show custom bitmask of cards (used for PLO4/PLO5 subsets).
     Custom = 4,
 }
 

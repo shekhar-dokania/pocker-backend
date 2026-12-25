@@ -3723,3 +3723,232 @@ fn long_outage_recovery_auto_pauses_notifies_and_resumes_when_players_return() {
 
     h2.shutdown();
 }
+
+#[test]
+fn plo5_ws_showdown_bomb_pot_and_shared_html_five_mucked_backs() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(InMemoryClubService::new(
+        Arc::clone(&auth),
+        ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(InMemoryClubLedger::default());
+    let billing = Arc::new(InMemoryBillingService::new());
+    let wal = Arc::new(FaultInjectingWalStore::new());
+    let history = Arc::new(InMemoryHistoryStore::default());
+
+    let (owner_id, _owner_jwt) = create_verified_user(&auth, &sms, "+919820010001");
+    let (p2_id, p2_jwt) = create_verified_user(&auth, &sms, "+919820010002");
+    block_on(billing.grant_starter_credits(
+        poker_billing::UserId::from(owner_id.0.to_string()),
+        1_700_000_000,
+    ))
+    .unwrap();
+
+    let (club, _inv) = block_on(clubs.create_club(owner_id, "PLO5 Club", "Host")).unwrap();
+    let inv = clubs
+        .create_invite_link(
+            club.club_id,
+            owner_id,
+            poker_clubs::InviteApprovalMode::AutoApprove {
+                expires_at: None,
+                max_uses: None,
+            },
+        )
+        .unwrap();
+    block_on(clubs.redeem_invite(&inv.code, p2_id, "Villain")).unwrap();
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn ClubPort>,
+        Arc::clone(&ledger),
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        Arc::clone(&wal) as Arc<dyn poker_wal::WalStore>,
+        Arc::clone(&history),
+    );
+    let handle = PokerServer::start_production(
+        ServerConfig::local_dev("127.0.0.1:0"),
+        services,
+        ProductionExtras::default(),
+    )
+    .unwrap();
+
+    let table_id = handle
+        .launch_club_table(LaunchClubTableRequest {
+            club_id: ClubId(club.club_id.0),
+            actor_id: UserId(owner_id.0),
+            owner_id: UserId(owner_id.0),
+            table_name: "Pro PLO5".into(),
+            tier: TableTier::Pro,
+            config: default_cfg(Variant::Plo5),
+            region: Some(REGION_MUMBAI.into()),
+        })
+        .unwrap();
+
+    let t0 = poker_server::now_ms();
+    for (uid, name, seat) in [(owner_id.0, "Host", 0u8), (p2_id.0, "Villain", 1u8)] {
+        handle
+            .apply_table_command(
+                table_id,
+                EngineCommand::SeatPlayer {
+                    player_id: UserId(uid),
+                    display_name: name.into(),
+                    seat,
+                    buyin: 2_000,
+                    now_ms: t0,
+                },
+            )
+            .unwrap();
+    }
+
+    // 1. Normal PLO5 hand: deals 5 hole cards, folds preflop, shared HTML renders 5 mucked backs.
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x61; 32],
+                force_bomb_pot: false,
+                now_ms: t0 + 100,
+            },
+        )
+        .unwrap();
+    let v_normal = handle
+        .project_table_view(table_id, Some(UserId(p2_id.0)))
+        .unwrap();
+    let hid_normal = v_normal.current_hand_id.unwrap().0;
+    let acting = v_normal.acting_seat.unwrap();
+    let actor_uid = v_normal.seats[acting as usize].as_ref().unwrap().player_id;
+    let tok = v_normal.turn_token.unwrap();
+
+    let mut ws = TestWsClient::connect(handle.local_addr());
+    ws.send_envelope(ClientPayload::Join(JoinOrResume {
+        table_id: table_id.0.to_string(),
+        auth_jwt: p2_jwt,
+        last_seen_server_seq: 0,
+        take_over: false,
+        client_protocol_version: 1,
+    }));
+    let snap = ws.recv_until(|e| matches!(e.payload, Some(ServerPayload::Snapshot(_))));
+    match snap.payload {
+        Some(ServerPayload::Snapshot(s)) => {
+            assert_eq!(s.variant, poker_proto::GameVariant::Plo5);
+            let p2_seat = s.seats.iter().find(|sv| sv.seat == 1).unwrap();
+            let p1_seat = s.seats.iter().find(|sv| sv.seat == 0).unwrap();
+            assert_eq!(p2_seat.hole_cards.len(), 5);
+            assert_eq!(p2_seat.hole_card_count, 5);
+            assert!(p1_seat.hole_cards.is_empty());
+            assert_eq!(p1_seat.hole_card_count, 5);
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::PlayerAction {
+                player_id: actor_uid,
+                turn_token: tok,
+                action: BetAction::Fold,
+                now_ms: poker_server::now_ms(),
+            },
+        )
+        .unwrap();
+
+    history.flush();
+    let slug = block_on(history.create_share_link(
+        poker_core::HandId(hid_normal),
+        UserId(p2_id.0),
+        ShareOptions {
+            show_sharer_hole_cards: false,
+            anonymize_names: true,
+        },
+    ))
+    .unwrap();
+    let slug_path = format!("/h/{}", slug.0.trim_start_matches("/h/"));
+    let mut stream = TcpStream::connect(handle.local_addr()).unwrap();
+    let req = format!(
+        "GET {slug_path} HTTP/1.1\r\nHost: {}\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        handle.local_addr()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw_html = Vec::new();
+    stream.read_to_end(&mut raw_html).unwrap();
+    let html = String::from_utf8_lossy(&raw_html);
+    assert!(html.contains("200 OK"), "unexpected response: {html}");
+    assert!(html.contains("PLO5"));
+    assert!(
+        html.contains(&r#"<span class="pc back mini"></span>"#.repeat(5)),
+        "expected 5 mucked card backs in shared HTML replay, got: {html}"
+    );
+
+    // 2. Double-Board Bomb Pot on PLO5 table: deals 4 hole cards and awards both boards cleanly.
+    let bp_t0 = poker_server::now_ms();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x62; 32],
+                force_bomb_pot: true,
+                now_ms: bp_t0,
+            },
+        )
+        .unwrap();
+    let mut ts = bp_t0 + 100;
+    while let Some(v) = handle
+        .project_table_view(table_id, None)
+        .ok()
+        .filter(|v| v.current_hand_id.is_some())
+    {
+        let Some(act) = v.acting_seat else { break };
+        let uid = v.seats[act as usize].as_ref().unwrap().player_id;
+        let tok = v.turn_token.unwrap();
+        let act_cmd = if v.current_bet > v.seats[act as usize].as_ref().unwrap().street_bet {
+            BetAction::Call
+        } else {
+            BetAction::Check
+        };
+        handle
+            .apply_table_command(
+                table_id,
+                EngineCommand::PlayerAction {
+                    player_id: uid,
+                    turn_token: tok,
+                    action: act_cmd,
+                    now_ms: ts,
+                },
+            )
+            .unwrap();
+        ts += 100;
+    }
+
+    let award_env = ws.recv_until(|e| {
+        matches!(
+            e.payload,
+            Some(ServerPayload::Delta(poker_proto::TableDelta {
+                hand_id: 2,
+                kind: Some(poker_proto::TableDeltaKind::DoubleBoardAward(_)),
+            }))
+        )
+    });
+    match award_env.payload {
+        Some(ServerPayload::Delta(poker_proto::TableDelta {
+            kind: Some(poker_proto::TableDeltaKind::DoubleBoardAward(ev)),
+            ..
+        })) => {
+            assert!(!ev.awards.is_empty());
+            assert!(
+                ev.awards.iter().any(|a| !a.hand_description.is_empty()),
+                "bomb pot on PLO5 table must evaluate 4-card PLO4 hands cleanly"
+            );
+        }
+        other => panic!("expected DoubleBoardAward, got {other:?}"),
+    }
+
+    handle.shutdown();
+}

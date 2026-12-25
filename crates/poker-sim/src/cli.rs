@@ -459,6 +459,7 @@ fn core_to_proto_snapshot(state: &TableState, viewer: UserId) -> TableSnapshot {
         variant: match state.active_variant() {
             Variant::Nlh | Variant::Roe => GameVariant::Nlh,
             Variant::Plo4 => GameVariant::Plo4,
+            Variant::Plo5 => GameVariant::Plo5,
         },
         max_seats: u32::from(state.config.max_seats),
         small_blind: state.config.small_blind,

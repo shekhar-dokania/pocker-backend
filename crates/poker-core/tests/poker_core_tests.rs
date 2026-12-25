@@ -1475,7 +1475,7 @@ fn pick_random_legal_action(
         }
         let max_allowed = match state.active_variant() {
             Variant::Nlh | Variant::Roe => seat.stack,
-            Variant::Plo4 => {
+            Variant::Plo4 | Variant::Plo5 => {
                 let pot: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
                     + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
                 poker_eval::plo_max_street_bet(0, seat.street_bet, pot).min(seat.stack)
@@ -1509,7 +1509,7 @@ fn pick_random_legal_action(
         // Attempt a legal RaiseTo
         let max_allowed = match state.active_variant() {
             Variant::Nlh | Variant::Roe => max_stack_target,
-            Variant::Plo4 => {
+            Variant::Plo4 | Variant::Plo5 => {
                 let pot: u64 = hand.pots.iter().map(|p| p.amount).sum::<u64>()
                     + state.seats.iter().flatten().map(|s| s.street_bet).sum::<u64>();
                 poker_eval::plo_max_street_bet(current_bet, seat.street_bet, pot)
@@ -4658,4 +4658,360 @@ fn postflop_bet_rejected_when_all_opponents_are_all_in() {
         matches!(err, EngineError::InvalidAction(msg) if msg.contains("all-in")),
         "expected InvalidAction for betting when opponent is all-in, got {err:?}"
     );
+}
+
+#[test]
+fn plo5_pot_limit_cap_and_show_mask_five_cards() {
+    let cfg = base_config(Variant::Plo5);
+    assert!(Variant::Plo5.is_omaha());
+    assert!(!Variant::Plo5.is_roe());
+    let mut state = TableState::new(TableId(901), None, cfg).unwrap();
+    seat_players(&mut state, 3, 2_000);
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(701),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    for seat in state.seats.iter().flatten() {
+        assert_eq!(seat.hole_cards.len(), 5);
+    }
+
+    // Dealer=0, SB=1(10), BB=2(20), UTG=0 acts first.
+    // Total pot = 30. Call=20 -> pot after call = 50 -> max raise to = 70.
+    let (pid, tok, _) = acting_info(&state);
+    assert!(matches!(
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::RaiseTo(71),
+                now_ms: 2_100,
+            }
+        ),
+        Err(EngineError::InvalidAction(_))
+    ));
+    apply(
+        &mut state,
+        EngineCommand::PlayerAction {
+            player_id: pid,
+            turn_token: tok,
+            action: BetAction::RaiseTo(70),
+            now_ms: 2_200,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.hand.as_ref().unwrap().current_bet, 70);
+
+    // Other two fold so UTG wins preflop and can show 5th card via ShowMask::Custom(0b10000).
+    for _ in 0..2 {
+        let (p, t, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: p,
+                turn_token: t,
+                action: BetAction::Fold,
+                now_ms: 2_300,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    apply(
+        &mut state,
+        EngineCommand::ShowCards {
+            player_id: UserId(1),
+            mask: ShowMask::Custom(0b10001),
+            now_ms: 2_400,
+        },
+    )
+    .unwrap();
+    let spec = project_view(&state, None);
+    let auth = &state.seats[0].as_ref().unwrap().hole_cards;
+    assert_eq!(
+        spec.seats[0].as_ref().unwrap().hole_cards,
+        ProjectedHoleCards::Cards(vec![
+            Some(auth[0]),
+            None,
+            None,
+            None,
+            Some(auth[4]),
+        ])
+    );
+    assert!(state.is_chip_conserved());
+}
+
+#[test]
+fn plo5_nine_max_full_hand_rit_and_bomb_pot_invariants() {
+    // 1. 9-max PLO5 full hand through showdown: 9 * 5 + 5 = 50 <= 52 cards.
+    let mut cfg = base_config(Variant::Plo5);
+    cfg.max_seats = 9;
+    cfg.allow_run_it_twice = true;
+    cfg.bomb_pot_rule = Some(BombPotRule::Manual {
+        ante: 40,
+        double_board: true,
+    });
+    let mut state = TableState::new(TableId(902), Some(ClubId(1)), cfg.clone()).unwrap();
+    seat_players(&mut state, 9, 2_000);
+
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(702),
+            force_bomb_pot: false,
+            now_ms: 1_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.active_variant(), Variant::Plo5);
+    assert_eq!(state.hand.as_ref().unwrap().deck.remaining_len(), 7);
+    assert_eq!(state.hand.as_ref().unwrap().fairness_runout.len(), 7);
+    assert_no_hole_card_leaks(&state);
+
+    // Check/call down all 9 seats to River Showdown.
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, seat_idx) = acting_info(&state);
+        let current_bet = state.hand.as_ref().unwrap().current_bet;
+        let street_bet = state.seats[seat_idx as usize].as_ref().unwrap().street_bet;
+        let action = if current_bet > street_bet {
+            BetAction::Call
+        } else {
+            BetAction::Check
+        };
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action,
+                now_ms: 1_100,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state.phase, TablePhase::BetweenHands);
+    let rec = state.last_hand_record().unwrap();
+    assert_eq!(rec.variant, Variant::Plo5);
+    assert!(!rec.is_bomb_pot);
+    assert_eq!(rec.board_a.len(), 5);
+    assert_eq!(rec.participants.len(), 9);
+    for p in &rec.participants {
+        assert_eq!(p.dealt_hole_cards.len(), 5);
+    }
+    assert!(state.is_chip_conserved());
+
+    // 2. 9-max PLO5 preflop all-in safely skips RIT (7 remaining < 10 needed for 2 runouts).
+    let mut state_pre_allin = TableState::new(TableId(903), None, cfg.clone()).unwrap();
+    seat_players(&mut state_pre_allin, 9, 100);
+    apply(
+        &mut state_pre_allin,
+        EngineCommand::StartHand {
+            rng_seed: seed(703),
+            force_bomb_pot: false,
+            now_ms: 2_000,
+        },
+    )
+    .unwrap();
+    let mut saw_rit_pre = false;
+    while state_pre_allin.phase == TablePhase::Betting {
+        let (pid, tok, seat_idx) = acting_info(&state_pre_allin);
+        let s = state_pre_allin.seats[seat_idx as usize].as_ref().unwrap();
+        let h = state_pre_allin.hand.as_ref().unwrap();
+        let max_target = s.street_bet + s.stack;
+        let action = if h.current_bet == 0 {
+            BetAction::Bet(s.stack)
+        } else if max_target > h.current_bet && !s.acted_on_full_raise {
+            let pot: u64 = h.pots.iter().map(|p| p.amount).sum::<u64>()
+                + state_pre_allin
+                    .seats
+                    .iter()
+                    .flatten()
+                    .map(|x| x.street_bet)
+                    .sum::<u64>();
+            let allowed = poker_eval::plo_max_street_bet(h.current_bet, s.street_bet, pot).min(max_target);
+            if allowed > h.current_bet {
+                BetAction::RaiseTo(allowed)
+            } else {
+                BetAction::Call
+            }
+        } else {
+            BetAction::Call
+        };
+        let evs = apply(
+            &mut state_pre_allin,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action,
+                now_ms: 2_100,
+            },
+        )
+        .unwrap();
+        if evs.iter().any(|e| matches!(e, EngineEvent::RitOffered { .. })) {
+            saw_rit_pre = true;
+        }
+    }
+    assert!(!saw_rit_pre, "9-max PLO5 preflop all-in must safely skip RIT");
+    assert_eq!(state_pre_allin.phase, TablePhase::BetweenHands);
+    assert!(state_pre_allin.is_chip_conserved());
+
+    // 3. 9-max PLO5 flop all-in offers RIT (4 cards left >= 2*2=4 needed).
+    let mut state_flop_allin = TableState::new(TableId(904), None, cfg.clone()).unwrap();
+    seat_players(&mut state_flop_allin, 9, 200);
+    apply(
+        &mut state_flop_allin,
+        EngineCommand::StartHand {
+            rng_seed: seed(704),
+            force_bomb_pot: false,
+            now_ms: 3_000,
+        },
+    )
+    .unwrap();
+    // Call around preflop to see the flop.
+    while state_flop_allin.phase == TablePhase::Betting
+        && state_flop_allin.hand.as_ref().unwrap().street == Street::Preflop
+    {
+        let (pid, tok, seat_idx) = acting_info(&state_flop_allin);
+        let h = state_flop_allin.hand.as_ref().unwrap();
+        let s = state_flop_allin.seats[seat_idx as usize].as_ref().unwrap();
+        let action = if h.current_bet > s.street_bet {
+            BetAction::Call
+        } else {
+            BetAction::Check
+        };
+        apply(
+            &mut state_flop_allin,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action,
+                now_ms: 3_100,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(state_flop_allin.hand.as_ref().unwrap().street, Street::Flop);
+    assert_eq!(state_flop_allin.hand.as_ref().unwrap().deck.remaining_len(), 4);
+    // Shove on the flop with everyone calling -> RIT offered!
+    let mut saw_rit_flop = false;
+    while state_flop_allin.phase == TablePhase::Betting {
+        let (pid, tok, seat_idx) = acting_info(&state_flop_allin);
+        let h = state_flop_allin.hand.as_ref().unwrap();
+        let s = state_flop_allin.seats[seat_idx as usize].as_ref().unwrap();
+        let action = if h.current_bet == 0 {
+            BetAction::Bet(s.stack)
+        } else {
+            BetAction::Call
+        };
+        let evs = apply(
+            &mut state_flop_allin,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action,
+                now_ms: 3_200,
+            },
+        )
+        .unwrap();
+        if evs.iter().any(|e| matches!(e, EngineEvent::RitOffered { .. })) {
+            saw_rit_flop = true;
+        }
+    }
+    assert!(saw_rit_flop, "9-max PLO5 flop all-in must offer RIT");
+    assert_eq!(state_flop_allin.phase, TablePhase::AwaitingRitConsent);
+
+    // 4. 8-max PLO5 preflop all-in offers RIT (52 - 40 = 12 >= 10 needed).
+    let mut cfg8 = cfg.clone();
+    cfg8.max_seats = 8;
+    let mut state_8max = TableState::new(TableId(905), None, cfg8).unwrap();
+    seat_players(&mut state_8max, 8, 100);
+    apply(
+        &mut state_8max,
+        EngineCommand::StartHand {
+            rng_seed: seed(705),
+            force_bomb_pot: false,
+            now_ms: 4_000,
+        },
+    )
+    .unwrap();
+    let mut saw_rit_8max = false;
+    while state_8max.phase == TablePhase::Betting {
+        let (pid, tok, seat_idx) = acting_info(&state_8max);
+        let s = state_8max.seats[seat_idx as usize].as_ref().unwrap();
+        let h = state_8max.hand.as_ref().unwrap();
+        let max_target = s.street_bet + s.stack;
+        let action = if h.current_bet == 0 {
+            BetAction::Bet(s.stack)
+        } else if max_target > h.current_bet && !s.acted_on_full_raise {
+            let pot: u64 = h.pots.iter().map(|p| p.amount).sum::<u64>()
+                + state_8max
+                    .seats
+                    .iter()
+                    .flatten()
+                    .map(|x| x.street_bet)
+                    .sum::<u64>();
+            let allowed = poker_eval::plo_max_street_bet(h.current_bet, s.street_bet, pot).min(max_target);
+            if allowed > h.current_bet {
+                BetAction::RaiseTo(allowed)
+            } else {
+                BetAction::Call
+            }
+        } else {
+            BetAction::Call
+        };
+        let evs = apply(
+            &mut state_8max,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action,
+                now_ms: 4_100,
+            },
+        )
+        .unwrap();
+        if evs.iter().any(|e| matches!(e, EngineEvent::RitOffered { .. })) {
+            saw_rit_8max = true;
+        }
+    }
+    assert!(saw_rit_8max, "8-max PLO5 preflop all-in must offer RIT");
+
+    // 5. 9-max PLO5 Bomb Pot stays Double-Board PLO4 (4 hole cards, 9*4 + 10 = 46 <= 52).
+    apply(
+        &mut state,
+        EngineCommand::StartHand {
+            rng_seed: seed(706),
+            force_bomb_pot: true,
+            now_ms: 5_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.active_variant(), Variant::Plo4);
+    for seat in state.seats.iter().flatten() {
+        assert_eq!(seat.hole_cards.len(), 4);
+    }
+    while state.phase == TablePhase::Betting {
+        let (pid, tok, _) = acting_info(&state);
+        apply(
+            &mut state,
+            EngineCommand::PlayerAction {
+                player_id: pid,
+                turn_token: tok,
+                action: BetAction::Check,
+                now_ms: 5_100,
+            },
+        )
+        .unwrap();
+    }
+    let bp_rec = state.last_hand_record().unwrap();
+    assert!(bp_rec.is_bomb_pot);
+    assert!(bp_rec.is_double_board);
+    assert_eq!(bp_rec.variant, Variant::Plo5);
+    assert!(bp_rec.participants.iter().all(|p| p.dealt_hole_cards.len() == 4));
+    assert!(state.is_chip_conserved());
 }

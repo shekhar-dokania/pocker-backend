@@ -1,7 +1,7 @@
-//! Zero-allocation all-in win-equity calculator for NLH and PLO4.
+//! Zero-allocation all-in win-equity calculator for NLH, PLO4, and PLO5.
 
 use crate::card::{Card, EvalError};
-use crate::eval::{eval_nlh_7, eval_plo4, HandRank};
+use crate::eval::{eval_nlh_7, eval_plo4, eval_plo5, HandRank};
 use crate::rng::ChaCha20Rng;
 
 /// Maximum contenders supported in an equity calculation.
@@ -12,13 +12,16 @@ pub const MAX_EQUITY_PLAYERS: usize = 9;
 pub enum EquityVariant {
     /// No-Limit Hold'em (2 hole cards per contender).
     Nlh,
-    /// Pot-Limit Omaha High (4 hole cards per contender).
+    /// Pot-Limit Omaha High 4-card (4 hole cards per contender).
     Plo4,
+    /// Pot-Limit Omaha High 5-card (5 hole cards per contender).
+    Plo5,
 }
 
 const SHARE_SCALE: u64 = 2_520; // Divisible by 1..=9 for exact tie splitting.
 const NLH_PREFLOP_SAMPLES: usize = 1_200;
 const PLO4_MC_SAMPLES: usize = 350;
+const PLO5_MC_SAMPLES: usize = 350;
 
 /// Compute all-in win-and-chop equity in basis points (`0..=10_000`, summing to `10_000`)
 /// for `2..=9` contenders given `0..=5` exposed board cards and optional `dead_cards`.
@@ -41,6 +44,7 @@ pub fn compute_all_in_equity_bps(
     let expected_hole = match variant {
         EquityVariant::Nlh => 2,
         EquityVariant::Plo4 => 4,
+        EquityVariant::Plo5 => 5,
     };
 
     let mut used_mask: u64 = 0;
@@ -49,6 +53,9 @@ pub fn compute_all_in_equity_bps(
             return Err(EvalError::InvalidBoardLength(hand.len()));
         }
         for &c in *hand {
+            if c.0 >= 52 {
+                return Err(EvalError::InvalidCardByte(c.0));
+            }
             let bit = 1u64 << c.0;
             if (used_mask & bit) != 0 {
                 return Err(EvalError::DuplicateCard(c));
@@ -57,6 +64,9 @@ pub fn compute_all_in_equity_bps(
         }
     }
     for &c in board {
+        if c.0 >= 52 {
+            return Err(EvalError::InvalidCardByte(c.0));
+        }
         let bit = 1u64 << c.0;
         if (used_mask & bit) != 0 {
             return Err(EvalError::DuplicateCard(c));
@@ -64,6 +74,9 @@ pub fn compute_all_in_equity_bps(
         used_mask |= bit;
     }
     for &c in dead_cards {
+        if c.0 >= 52 {
+            return Err(EvalError::InvalidCardByte(c.0));
+        }
         used_mask |= 1u64 << c.0;
     }
 
@@ -115,6 +128,7 @@ pub fn compute_all_in_equity_bps(
             let samples = match variant {
                 EquityVariant::Nlh => NLH_PREFLOP_SAMPLES,
                 EquityVariant::Plo4 => PLO4_MC_SAMPLES,
+                EquityVariant::Plo5 => PLO5_MC_SAMPLES,
             };
             let mut seed_bytes = [0u8; 32];
             let mix0 = seed ^ (board.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -154,6 +168,9 @@ fn score_complete_board(
         let rank = match variant {
             EquityVariant::Nlh => eval_nlh_7([hand[0], hand[1]], board)?.rank,
             EquityVariant::Plo4 => eval_plo4([hand[0], hand[1], hand[2], hand[3]], *board)?.rank,
+            EquityVariant::Plo5 => {
+                eval_plo5([hand[0], hand[1], hand[2], hand[3], hand[4]], *board)?.rank
+            }
         };
         ranks[idx] = rank;
         if idx == 0 || rank > best {
@@ -327,6 +344,37 @@ mod tests {
             &[c("Ac"), c("7d"), c("2h"), c("Qh")],
             &[],
             99,
+            &mut turn_out,
+        )
+        .unwrap();
+        assert_eq!(turn_out[0] + turn_out[1], 10_000);
+        assert!(turn_out[0] > 7_000);
+    }
+
+    #[test]
+    fn plo5_turn_exact_and_preflop_mc_sums_to_10000() {
+        let h1 = [c("As"), c("Ad"), c("Ks"), c("Qd"), c("Jc")];
+        let h2 = [c("Jh"), c("Th"), c("9c"), c("8c"), c("7d")];
+        let hands: [&[Card]; 2] = [&h1, &h2];
+        let mut pre_out = [0u32; 2];
+        compute_all_in_equity_bps(
+            EquityVariant::Plo5,
+            &hands,
+            &[],
+            &[c("6h"), c("5h")],
+            77,
+            &mut pre_out,
+        )
+        .unwrap();
+        assert_eq!(pre_out[0] + pre_out[1], 10_000);
+
+        let mut turn_out = [0u32; 2];
+        compute_all_in_equity_bps(
+            EquityVariant::Plo5,
+            &hands,
+            &[c("Ac"), c("6d"), c("2h"), c("Qh")],
+            &[],
+            77,
             &mut turn_out,
         )
         .unwrap();

@@ -588,3 +588,142 @@ fn e2e_chaos_proxy_duplicate_bursts_takeover_and_worker_failover() {
     proxy.shutdown();
     handle.shutdown();
 }
+
+#[test]
+fn e2e_plo5_table_deals_five_cards_redacts_opponents_and_renders() {
+    let sms = Arc::new(MockSmsProvider::default());
+    let oidc = Arc::new(MockOidcVerifier::default());
+    let auth = Arc::new(InMemoryAuthService::new(
+        Arc::clone(&sms),
+        oidc,
+        poker_auth::AuthServiceConfig::default(),
+    ));
+    let clubs = Arc::new(poker_clubs::InMemoryClubService::new(
+        Arc::clone(&auth),
+        poker_clubs::ClubLimitsConfig::default(),
+    ));
+    let ledger = Arc::new(poker_ledger::InMemoryClubLedger::default());
+    let billing = Arc::new(poker_billing::InMemoryBillingService::new());
+    let wal = Arc::new(poker_wal::InMemoryWalStore::new());
+    let history = Arc::new(poker_history::InMemoryHistoryStore::default());
+
+    let (alice_id, alice_tok) = create_otp_user(&auth, &sms, "+919855555501");
+    let (bob_id, bob_tok) = create_otp_user(&auth, &sms, "+919855555502");
+    billing.seed_balance(BillingUserId::from(alice_id.0.to_string()), 500);
+
+    let services = ServerServices::from_concrete(
+        Arc::clone(&auth) as Arc<dyn poker_auth::AuthPort>,
+        Arc::clone(&clubs) as Arc<dyn poker_clubs::ClubPort>,
+        ledger,
+        Arc::clone(&billing) as Arc<dyn BillingPort>,
+        wal,
+        history,
+    );
+    let handle = PokerServer::start("127.0.0.1:0", services).unwrap();
+
+    let mut cfg = plo_bomb_pot_config();
+    cfg.variant = Variant::Plo5;
+    cfg.bomb_pot_rule = None;
+    let (table_id, room_code) = handle
+        .launch_standalone_table(LaunchStandaloneTableRequest {
+            host_id: UserId(alice_id.0),
+            table_name: "PLO5 Cash Test".to_owned(),
+            tier: TableTier::Pro,
+            config: cfg,
+            region: Some(REGION_MUMBAI.to_owned()),
+        })
+        .unwrap();
+
+    let t0 = now_ms();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(alice_id.0),
+                display_name: "Alice5".to_owned(),
+                seat: 0,
+                buyin: 2_000,
+                now_ms: t0,
+            },
+        )
+        .unwrap();
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::SeatPlayer {
+                player_id: UserId(bob_id.0),
+                display_name: "Bob5".to_owned(),
+                seat: 1,
+                buyin: 2_000,
+                now_ms: t0 + 10,
+            },
+        )
+        .unwrap();
+
+    let proxy = ChaosProxy::start(
+        handle.local_addr(),
+        ChaosConfig {
+            packet_drop_pct: 0,
+            min_rtt_ms: 1,
+            max_rtt_ms: 2,
+            jitter_ms: 1,
+            duplicate_action_burst: 0,
+            force_disconnect_every_n_frames: None,
+            seed: 0x5555_1234,
+        },
+    )
+    .unwrap();
+
+    let mut c1 = ResilientWsClient::connect_and_join(
+        proxy.local_addr(),
+        "/ws",
+        &proxy.local_addr().to_string(),
+        alice_id.0,
+        room_code.clone(),
+        alice_tok,
+        false,
+    )
+    .unwrap();
+    let mut c2 = ResilientWsClient::connect_and_join(
+        proxy.local_addr(),
+        "/ws",
+        &proxy.local_addr().to_string(),
+        bob_id.0,
+        room_code,
+        bob_tok,
+        false,
+    )
+    .unwrap();
+
+    handle
+        .apply_table_command(
+            table_id,
+            EngineCommand::StartHand {
+                rng_seed: [0x42; 32],
+                force_bomb_pot: false,
+                now_ms: t0 + 20,
+            },
+        )
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(60));
+    drain_client(&mut c1);
+    drain_client(&mut c2);
+
+    let snap = c1.mirror.snapshot.as_ref().expect("alice snapshot");
+    assert_eq!(snap.variant, GameVariant::Plo5);
+    let alice_seat = snap.seats.iter().find(|s| s.seat == 0).unwrap();
+    let bob_seat = snap.seats.iter().find(|s| s.seat == 1).unwrap();
+    assert_eq!(alice_seat.hole_cards.len(), 5);
+    assert_eq!(alice_seat.hole_card_count, 5);
+    assert!(bob_seat.hole_cards.is_empty());
+    assert_eq!(bob_seat.hole_card_count, 5);
+
+    let rendered = render_ascii_table(snap, Some(0), None);
+    assert!(rendered.contains("PLO5"));
+
+    let _ = c1.close();
+    let _ = c2.close();
+    proxy.shutdown();
+    handle.shutdown();
+}

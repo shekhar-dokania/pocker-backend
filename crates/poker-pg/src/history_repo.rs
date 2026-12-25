@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use poker_core::{CompletedHandRecord, HandId, TableId, TimelineEventKind, UserId, Variant};
+use poker_core::{CompletedHandRecord, HandId, TableId, TimelineEventKind, UserId};
 use poker_history::{
     anonymize_replay, project_hand, BoxFuture, HandSummary, HistoryError, HistoryQueryPort,
     HistorySink, RedactedHandReplay, RetentionPolicy, ShareOptions, ShareSlug,
@@ -134,11 +134,7 @@ impl PgHistoryRepo {
             .iter()
             .any(|e| matches!(e.kind, TimelineEventKind::ShowdownEval { .. }));
         let has_rabbit = projected.rabbit_hunt_not_dealt || !projected.rabbit_hunt_cards.is_empty();
-        let variant_s = match record.variant {
-            Variant::Nlh => "Nlh",
-            Variant::Plo4 => "Plo4",
-            Variant::Roe => "Roe",
-        };
+        let variant_s = crate::codec::variant_to_pg_str(record.variant);
         let table_hand_number = record.hand_id.0 as i64;
         let user_ids: Vec<i64> = record
             .participants

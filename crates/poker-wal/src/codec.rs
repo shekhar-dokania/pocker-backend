@@ -690,6 +690,7 @@ fn variant_to_u8(v: Variant) -> u8 {
         Variant::Nlh => 0,
         Variant::Plo4 => 1,
         Variant::Roe => 2,
+        Variant::Plo5 => 3,
     }
 }
 
@@ -698,6 +699,7 @@ fn variant_from_u8(v: u8) -> Result<Variant, WalError> {
         0 => Ok(Variant::Nlh),
         1 => Ok(Variant::Plo4),
         2 => Ok(Variant::Roe),
+        3 => Ok(Variant::Plo5),
         other => Err(WalError::CorruptedPayload(format!("invalid variant {other}"))),
     }
 }

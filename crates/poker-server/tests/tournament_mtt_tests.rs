@@ -2073,3 +2073,113 @@ fn sec23_tournament_ws_rejects_query_token_without_authorization_header() {
     // 2. Passing JWT via `Authorization: Bearer` header succeeds with 101 Switching Protocols.
     let _ws = connect_tournament_ws(env.addr, tid, &owner_tok);
 }
+
+#[test]
+fn plo5_sng_tournament_creates_deals_five_cards_and_completes() {
+    let env = TestEnv::start();
+    env.enable_tournaments();
+
+    let (owner_uid, owner_tok) = env.login("+15550091001", "Plo5Director", "10.9.1.1");
+    env.fund_host(owner_uid);
+    let (club_id, invite_code) = env.create_club(owner_uid, "PLO5 Tourney Club");
+
+    let (p2_uid, p2_tok) = env.login("+15550091002", "Plo5Runner", "10.9.1.2");
+    env.add_member(&invite_code, p2_uid, "Plo5Runner");
+
+    let (st, created) = http_json(
+        env.addr,
+        "POST",
+        &format!("/v1/clubs/{club_id}/tournaments"),
+        Some(&owner_tok),
+        &[],
+        Some(json!({
+            "name": "PLO5 Heads-Up Turbo",
+            "config": {
+                "variant": "Plo5",
+                "table_size": 2,
+                "min_players": 2,
+                "max_players": 2,
+                "starting_stack": 1000,
+                "buyin_chips": 100,
+                "start_mode": "Sng",
+                "entry_mode": "Freezeout",
+                "bounty_mode": "None",
+                "blind_speed": "Hyper",
+                "late_reg_levels": 0,
+                "payout_scheme": "WinnerTakeAll",
+                "action_clock_ms": 15000,
+                "timebank_initial_ms": 0,
+                "timebank_max_chips": 0,
+                "require_approval": false,
+                "club_pool_entry_bps": 0,
+                "allow_guest_link": false
+            }
+        })),
+    );
+    assert_eq!(st, 201, "create PLO5 tournament failed: {created}");
+    assert_eq!(created["config"]["variant"], "Plo5");
+    let tid = created["id"].as_i64().unwrap();
+
+    for tok in [&owner_tok, &p2_tok] {
+        let (rst, rbody) = http_json(
+            env.addr,
+            "POST",
+            &format!("/v1/clubs/{club_id}/tournaments/{tid}/register"),
+            Some(tok),
+            &[],
+            Some(json!({})),
+        );
+        assert_eq!(rst, 200, "register failed: {rbody}");
+    }
+
+    // Wait for SNG to start child table and deal first PLO5 hand.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut child_tid = None;
+    while Instant::now() < deadline {
+        let (lst, lobby) = http_json(
+            env.addr,
+            "GET",
+            &format!("/v1/clubs/{club_id}/tournaments/{tid}"),
+            Some(&owner_tok),
+            &[],
+            None,
+        );
+        assert_eq!(lst, 200, "get tournament failed: {lobby}");
+        if let Some(arr) = lobby["tables"].as_array() {
+            if let Some(first) = arr.first() {
+                if let Some(id) = first["table_id"].as_u64() {
+                    child_tid = Some(TableId(id));
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let child_tid = child_tid.expect("PLO5 SNG child table should start");
+
+    let mut dealt = false;
+    let deal_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deal_deadline {
+        let view = env
+            .handle
+            .project_table_view(child_tid, Some(poker_core::UserId(owner_uid)))
+            .unwrap();
+        if view.phase == TablePhase::Betting {
+            assert_eq!(view.active_variant, poker_core::Variant::Plo5);
+            let seat = view
+                .seats
+                .iter()
+                .flatten()
+                .find(|s| s.player_id == poker_core::UserId(owner_uid))
+                .expect("owner seated");
+            match &seat.hole_cards {
+                poker_core::ProjectedHoleCards::Cards(cards) => assert_eq!(cards.len(), 5),
+                poker_core::ProjectedHoleCards::NotDealt => panic!("expected dealt 5 hole cards"),
+            }
+            dealt = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(dealt, "PLO5 SNG child table should deal 5 hole cards");
+}

@@ -451,11 +451,15 @@ fn config_validation_and_serde_roundtrip() {
     pool_bad.club_pool_entry_bps = 1_000;
     assert!(pool_bad.validate(90, 10).is_ok());
 
-    // Variants Nlh / Plo4 accepted; Roe rejected for tournaments.
-    for variant in [Variant::Nlh, Variant::Plo4] {
+    // Variants Nlh / Plo4 / Plo5 accepted; Roe rejected for tournaments.
+    for variant in [Variant::Nlh, Variant::Plo4, Variant::Plo5] {
         let mut cfg = base_config();
         cfg.variant = variant;
         assert!(cfg.validate(90, 10).is_ok());
+        let json = serde_json::to_string(&cfg).expect("serialize tournament config");
+        let roundtrip: TournamentConfig =
+            serde_json::from_str(&json).expect("deserialize tournament config");
+        assert_eq!(roundtrip.variant, variant);
     }
     let mut roe_cfg = base_config();
     roe_cfg.variant = Variant::Roe;

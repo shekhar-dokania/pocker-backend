@@ -106,6 +106,8 @@ pub enum Variant {
     Nlh,
     /// Pot-Limit Omaha 4-card (4 hole cards, exact 2-of-4 hand eval, pot-limit bets).
     Plo4,
+    /// Pot-Limit Omaha 5-card (5 hole cards, exact 2-of-5 hand eval, pot-limit bets).
+    Plo5,
     /// Round of Each (`NLH <-> PLO4` alternating every full dealer orbit).
     Roe,
 }
@@ -115,6 +117,12 @@ impl Variant {
     #[inline]
     pub const fn is_roe(self) -> bool {
         matches!(self, Self::Roe)
+    }
+
+    /// Returns `true` if this variant is an Omaha game (`PLO4` or `PLO5`).
+    #[inline]
+    pub const fn is_omaha(self) -> bool {
+        matches!(self, Self::Plo4 | Self::Plo5)
     }
 }
 
@@ -142,7 +150,7 @@ pub enum BombPotRule {
 /// Table rules and timer configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableConfig {
-    /// Game variant (`Nlh`, `Plo4`, or `Roe`).
+    /// Game variant (`Nlh`, `Plo4`, `Plo5`, or `Roe`).
     pub variant: Variant,
     /// Maximum number of seats (`2..=9`).
     pub max_seats: u8,
@@ -319,7 +327,7 @@ pub enum ShowMask {
     First,
     /// Reveal only the second hole card (`bit 1`).
     Second,
-    /// Reveal all dealt hole cards (`0b11` for NLH, `0b1111` for PLO4).
+    /// Reveal all dealt hole cards (`0b11` for NLH, `0b1111` for PLO4, `0b11111` for PLO5).
     Both,
     /// Explicit bitmask of cards to reveal (`bit i` corresponds to hole card `i`).
     Custom(u8),
@@ -1178,7 +1186,7 @@ pub struct HandParticipantRecord {
     pub ending_stack: u64,
     /// Net chip delta (`ending_stack - starting_stack`).
     pub net_delta: i64,
-    /// Authoritative dealt hole cards (2 for NLH, 4 for PLO4).
+    /// Authoritative dealt hole cards (2 for NLH, 4 for PLO4, 5 for PLO5).
     pub dealt_hole_cards: Vec<Card>,
     /// Bitmask of cards publicly revealed via Showdown or `ShowCards`.
     pub revealed_mask: u8,
@@ -1330,7 +1338,7 @@ pub struct PlayerView {
     pub viewer: Option<UserId>,
     /// Active table configuration.
     pub config: TableConfig,
-    /// Active concrete gameplay variant (`Nlh` or `Plo4`; reflects current ROE rotation).
+    /// Active concrete gameplay variant (`Nlh`, `Plo4`, or `Plo5`; reflects current ROE rotation).
     pub active_variant: Variant,
     /// Current lifecycle phase.
     pub phase: TablePhase,

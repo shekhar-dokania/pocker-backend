@@ -299,6 +299,11 @@ impl sqlx::migrate::MigrationSource<'static> for EmbeddedMigrations {
                     "unify_global_player_name",
                     include_str!("../../../migrations/0041_unify_global_player_name.sql"),
                 ),
+                (
+                    42,
+                    "club_guardrails_plo5",
+                    include_str!("../../../migrations/0042_club_guardrails_plo5.sql"),
+                ),
             ];
             Ok(files
                 .iter()

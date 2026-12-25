@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use poker_billing::TableTier;
-use poker_core::{ClubId, TableConfig, TableId, UserId, Variant};
+use poker_core::{ClubId, TableConfig, TableId, UserId};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
@@ -112,11 +112,7 @@ struct TableConfigDto {
 impl From<&TableConfig> for TableConfigDto {
     fn from(c: &TableConfig) -> Self {
         Self {
-            variant: match c.variant {
-                Variant::Plo4 => "Plo4".to_owned(),
-                Variant::Roe => "Roe".to_owned(),
-                Variant::Nlh => "Nlh".to_owned(),
-            },
+            variant: crate::codec::variant_to_pg_str(c.variant).to_owned(),
             max_seats: c.max_seats,
             small_blind: c.small_blind,
             big_blind: c.big_blind,
@@ -162,13 +158,7 @@ impl From<TableConfigDto> for TableConfig {
             .timebank_max_chips
             .unwrap_or(if d.timebank_initial_ms > 0 { 3 } else { 0 });
         Self {
-            variant: if d.variant.eq_ignore_ascii_case("plo4") {
-                Variant::Plo4
-            } else if d.variant.eq_ignore_ascii_case("roe") {
-                Variant::Roe
-            } else {
-                Variant::Nlh
-            },
+            variant: crate::codec::variant_from_pg_str(&d.variant),
             max_seats: d.max_seats,
             small_blind: d.small_blind,
             big_blind: d.big_blind,

@@ -522,3 +522,49 @@ fn retention_eviction_preserves_pinned_bookmarks_and_enforces_50_bookmark_cap() 
     assert_eq!(age_report.preserved_pinned, 50);
     assert_eq!(store.stored_hand_count(), 50);
 }
+
+#[test]
+fn plo5_replay_projection_and_stats_extraction_preserve_five_cards_and_variant() {
+    let mut hand = sample_hand(99, 90_000, 12, Some(7));
+    hand.variant = Variant::Plo5;
+    hand.participants[0].dealt_hole_cards = vec![
+        c(Rank::Ace, Suit::Spades),
+        c(Rank::Ace, Suit::Hearts),
+        c(Rank::King, Suit::Clubs),
+        c(Rank::Queen, Suit::Diamonds),
+        c(Rank::Jack, Suit::Spades),
+    ];
+    hand.participants[0].revealed_mask = ShowMask::Both.to_bits(5);
+    hand.participants[1].dealt_hole_cards = vec![
+        c(Rank::Ten, Suit::Spades),
+        c(Rank::Nine, Suit::Hearts),
+        c(Rank::Eight, Suit::Clubs),
+        c(Rank::Seven, Suit::Diamonds),
+        c(Rank::Six, Suit::Spades),
+    ];
+    hand.participants[1].revealed_mask = 0;
+
+    let bob = hand.participants[1].player_id;
+    let replay_bob = project_hand(&hand, Some(bob));
+    assert!(replay_bob.text_summary.contains("PLO5"));
+    assert_eq!(replay_bob.participants[0].hole_cards.len(), 5);
+    assert!(replay_bob.participants[0]
+        .hole_cards
+        .iter()
+        .all(Option::is_some));
+    assert_eq!(replay_bob.participants[1].hole_cards.len(), 5);
+    assert!(replay_bob.participants[1]
+        .hole_cards
+        .iter()
+        .all(Option::is_some));
+
+    let anon = project_hand(&hand, None);
+    assert_eq!(anon.participants[1].hole_cards, vec![None; 5]);
+
+    let stats = poker_history::extract_hand_stats(&hand, "cash");
+    assert_eq!(stats.variant, "Plo5");
+    assert!(stats
+        .player_deltas
+        .iter()
+        .all(|d| d.variant == "Plo5"));
+}

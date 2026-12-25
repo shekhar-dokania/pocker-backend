@@ -1,4 +1,4 @@
-//! Zero-allocation 5-card, 7-card NLH, and 60-combo PLO4 hand evaluators + pot-limit bet math.
+//! Zero-allocation 5-card, 7-card NLH, 60-combo PLO4, and 100-combo PLO5 hand evaluators + pot-limit bet math.
 
 use core::fmt;
 
@@ -536,7 +536,69 @@ pub fn eval_plo4(hole: [Card; 4], board: [Card; 5]) -> Result<EvaluatedHand, Eva
     })
 }
 
-/// Exact PLO4 pot-limit ceiling expressed as the maximum `street_bet` a player may bet or raise to.
+/// Evaluate a Pot-Limit Omaha 5-Card hand enforcing **exact 2 hole + 3 board** across all 100 combos.
+pub fn eval_plo5(hole: [Card; 5], board: [Card; 5]) -> Result<EvaluatedHand, EvalError> {
+    let mut seen = 0u64;
+    for &c in hole.iter().chain(board.iter()) {
+        if c.0 >= 52 {
+            return Err(EvalError::InvalidCardByte(c.0));
+        }
+        let bit = 1u64 << c.0;
+        if (seen & bit) != 0 {
+            return Err(EvalError::DuplicateCard(c));
+        }
+        seen |= bit;
+    }
+
+    const HOLE_PAIRS: [(usize, usize); 10] = [
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 4),
+        (1, 2),
+        (1, 3),
+        (1, 4),
+        (2, 3),
+        (2, 4),
+        (3, 4),
+    ];
+    const BOARD_TRIPLES: [(usize, usize, usize); 10] = [
+        (0, 1, 2),
+        (0, 1, 3),
+        (0, 1, 4),
+        (0, 2, 3),
+        (0, 2, 4),
+        (0, 3, 4),
+        (1, 2, 3),
+        (1, 2, 4),
+        (1, 3, 4),
+        (2, 3, 4),
+    ];
+
+    let mut best_rank = HandRank(0);
+    let mut best_five = [Card(0); 5];
+    let mut initialized = false;
+
+    for &(h0, h1) in &HOLE_PAIRS {
+        for &(b0, b1, b2) in &BOARD_TRIPLES {
+            let hand = [hole[h0], hole[h1], board[b0], board[b1], board[b2]];
+            let rank = eval_5(hand);
+            if !initialized || rank > best_rank {
+                best_rank = rank;
+                best_five = hand;
+                initialized = true;
+            }
+        }
+    }
+
+    Ok(EvaluatedHand {
+        rank: best_rank,
+        best_five,
+        category: best_rank.category(),
+    })
+}
+
+/// Exact PLO pot-limit ceiling expressed as the maximum `street_bet` a player may bet or raise to.
 ///
 /// Formula:
 /// - `call_amount = current_bet.saturating_sub(player_street_bet)`

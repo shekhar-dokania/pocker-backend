@@ -345,7 +345,7 @@ impl TableState {
         })
     }
 
-    /// Return the active concrete gameplay variant (`Nlh` or `Plo4`).
+    /// Return the active concrete gameplay variant (`Nlh`, `Plo4`, or `Plo5`).
     /// Bomb pots always play as PLO4.
     #[inline]
     pub const fn active_variant(&self) -> Variant {

@@ -14,6 +14,7 @@ enum SignalQuality {
 enum GameVariant {
   VARIANT_NLH = 0;
   VARIANT_PLO4 = 1;
+  VARIANT_PLO5 = 2;
 }
 
 // Hand street / phase.

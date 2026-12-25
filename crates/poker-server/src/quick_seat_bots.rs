@@ -7,7 +7,7 @@ use poker_core::{
     BetAction, CompletedHandRecord, ShowMask as CoreShowMask, TableState, UserId, Variant,
 };
 use poker_eval::{
-    eval_5, eval_nlh_7, eval_plo4, plo_max_street_bet, Card, ChaCha20Rng, HandCategory,
+    eval_5, eval_nlh_7, eval_plo4, eval_plo5, plo_max_street_bet, Card, ChaCha20Rng, HandCategory,
 };
 
 use crate::quick_seat_llm::{
@@ -1446,7 +1446,7 @@ impl QuickSeatBotController {
         } else {
             match variant {
                 Variant::Nlh => CoreShowMask::First,
-                Variant::Plo4 | Variant::Roe => CoreShowMask::Both,
+                Variant::Plo4 | Variant::Plo5 | Variant::Roe => CoreShowMask::Both,
             }
         }
     }
@@ -2918,8 +2918,10 @@ impl QuickSeatBotController {
         let max_stack_target = seat.street_bet.saturating_add(seat.stack);
         let max_allowed_target = match active_variant {
             Variant::Nlh | Variant::Roe => max_stack_target,
-            Variant::Plo4 => plo_max_street_bet(hand.current_bet, seat.street_bet, pot_total)
-                .min(max_stack_target),
+            Variant::Plo4 | Variant::Plo5 => {
+                plo_max_street_bet(hand.current_bet, seat.street_bet, pot_total)
+                    .min(max_stack_target)
+            }
         };
         let min_raise_to = hand
             .current_bet
@@ -2982,7 +2984,7 @@ impl QuickSeatBotController {
 
                 let max_bet = match active_variant {
                     Variant::Nlh | Variant::Roe => seat.stack,
-                    Variant::Plo4 => {
+                    Variant::Plo4 | Variant::Plo5 => {
                         plo_max_street_bet(0, seat.street_bet, pot_total).min(seat.stack)
                     }
                 };
@@ -3131,7 +3133,7 @@ impl QuickSeatBotController {
                         || light_4bet_bluff);
                 if want_4bet {
                     let raw = hand.current_bet.saturating_mul(5) / 2;
-                    let desired = if active_variant != Variant::Plo4
+                    let desired = if !active_variant.is_omaha()
                         && raw >= max_allowed_target.saturating_mul(6) / 10
                     {
                         max_allowed_target
@@ -3284,14 +3286,20 @@ fn evaluate_hand_strength_parts(hole: &[Card], board: &[Card], variant: Variant)
     }
 
     let made_score = match variant {
-        Variant::Plo4 if hole.len() == 4 && board.len() == 5 => eval_plo4(
+        Variant::Plo5 if hole.len() == 5 && board.len() == 5 => eval_plo5(
+            [hole[0], hole[1], hole[2], hole[3], hole[4]],
+            [board[0], board[1], board[2], board[3], board[4]],
+        )
+        .map(|h| plo4_category_score(h.rank.category()))
+        .unwrap_or(18),
+        Variant::Plo4 | Variant::Plo5 if hole.len() == 4 && board.len() == 5 => eval_plo4(
             [hole[0], hole[1], hole[2], hole[3]],
             [board[0], board[1], board[2], board[3], board[4]],
         )
         .map(|h| plo4_category_score(h.rank.category()))
         .unwrap_or(18),
-        Variant::Plo4 if hole.len() == 4 && board.len() >= 3 => {
-            best_plo4_partial_score(hole, board)
+        Variant::Plo4 | Variant::Plo5 if hole.len() >= 4 && board.len() >= 3 => {
+            best_plo_partial_score(hole, board)
         }
         _ if hole.len() == 2 && board.len() >= 3 => {
             evaluate_nlh_postflop([hole[0], hole[1]], board)
@@ -3384,7 +3392,7 @@ fn evaluate_preflop_strength(hole: &[Card]) -> u8 {
         return total.clamp(5, 94) as u8;
     }
 
-    if hole.len() == 4 {
+    if hole.len() == 4 || hole.len() == 5 {
         let mut rank_counts = [0u8; 13];
         let mut suit_counts = [0u8; 4];
         let mut suit_has_ace = [false; 4];
@@ -3448,7 +3456,7 @@ fn evaluate_preflop_strength(hole: &[Card]) -> u8 {
         } else if steps >= 1 {
             score += 4;
         }
-        if spread > 8 && distinct.len() == 4 {
+        if spread > 8 && distinct.len() >= 4 {
             score -= 5;
         }
 
@@ -3596,10 +3604,10 @@ fn evaluate_nlh_postflop(hole: [Card; 2], board: &[Card]) -> u8 {
     }
 }
 
-fn best_plo4_partial_score(hole: &[Card], board: &[Card]) -> u8 {
+fn best_plo_partial_score(hole: &[Card], board: &[Card]) -> u8 {
     let mut best = 18u8;
-    for i in 0..4 {
-        for j in (i + 1)..4 {
+    for i in 0..hole.len() {
+        for j in (i + 1)..hole.len() {
             for a in 0..board.len() {
                 for b in (a + 1)..board.len() {
                     for c in (b + 1)..board.len() {
@@ -3647,7 +3655,7 @@ fn estimate_draw_bonus(hole: &[Card], board: &[Card], variant: Variant) -> u8 {
 
     let mut flush_bonus = 0u8;
     for s in 0..4 {
-        if variant == Variant::Plo4 {
+        if variant.is_omaha() {
             if hole_suits[s] >= 2 && board_suits[s] == 2 {
                 flush_bonus = flush_bonus.max(if is_flop { 24 } else { 14 });
             }
@@ -3790,7 +3798,7 @@ mod tests {
 
     #[test]
     fn quick_seat_bot_plays_legal_nlh_and_plo4_hands() {
-        for variant in [Variant::Nlh, Variant::Plo4] {
+        for variant in [Variant::Nlh, Variant::Plo4, Variant::Plo5] {
             let cfg = TableConfig {
                 variant,
                 max_seats: 6,

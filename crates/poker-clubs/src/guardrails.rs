@@ -10,7 +10,7 @@ use crate::types::{ClubError, TemplateId};
 /// Managers can launch tables only if the requested `TableConfig` satisfies every guardrail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClubGuardrails {
-    /// Permitted poker variants (e.g., `[Variant::Nlh]` or `[Variant::Nlh, Variant::Plo4]`).
+    /// Permitted poker variants (e.g., `[Variant::Nlh]` or `[Variant::Nlh, Variant::Plo4, Variant::Plo5]`).
     pub allowed_variants: Vec<Variant>,
     /// Minimum table seat count (`2..=9`).
     pub min_seats: u8,
@@ -63,7 +63,7 @@ pub struct ClubGuardrails {
 impl Default for ClubGuardrails {
     fn default() -> Self {
         Self {
-            allowed_variants: vec![Variant::Nlh, Variant::Plo4, Variant::Roe],
+            allowed_variants: vec![Variant::Nlh, Variant::Plo4, Variant::Plo5, Variant::Roe],
             min_seats: 2,
             max_seats: 9,
             min_small_blind: 1,

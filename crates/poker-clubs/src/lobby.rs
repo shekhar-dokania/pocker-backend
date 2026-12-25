@@ -29,7 +29,7 @@ pub struct ClubTableSummary {
     pub table_id: TableId,
     /// Human-readable table name.
     pub name: String,
-    /// Poker variant (`Nlh` or `Plo4`).
+    /// Poker variant (`Nlh`, `Plo4`, `Plo5`, or `Roe`).
     pub variant: Variant,
     /// Small blind in virtual chips.
     pub small_blind: u64,

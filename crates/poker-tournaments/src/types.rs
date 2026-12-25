@@ -130,7 +130,7 @@ pub enum TournamentEntryStatus {
 /// Complete configuration for a Club Tournament (MTT or Sit & Go).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TournamentConfig {
-    /// Game variant (`Nlh` or `Plo4`).
+    /// Game variant (`Nlh`, `Plo4`, or `Plo5`).
     #[serde(with = "variant_serde")]
     pub variant: Variant,
     /// Maximum seats per child table (`2`, `6`, `8`, or `9`).
@@ -202,7 +202,7 @@ impl TournamentConfig {
     ) -> Result<(), TournamentError> {
         if self.variant == Variant::Roe {
             return Err(TournamentError::InvalidConfig(
-                "ROE is not supported for tournaments; use NLH or PLO4",
+                "ROE is not supported for tournaments; use NLH, PLO4, or PLO5",
             ));
         }
         if !matches!(self.table_size, 2 | 6 | 8 | 9) {
@@ -509,6 +509,7 @@ mod variant_serde {
         let name = match v {
             Variant::Nlh => "Nlh",
             Variant::Plo4 => "Plo4",
+            Variant::Plo5 => "Plo5",
             Variant::Roe => "Roe",
         };
         s.serialize_str(name)
@@ -519,6 +520,7 @@ mod variant_serde {
         match raw.as_str() {
             "Nlh" | "nlh" => Ok(Variant::Nlh),
             "Plo4" | "plo4" => Ok(Variant::Plo4),
+            "Plo5" | "plo5" => Ok(Variant::Plo5),
             "Roe" | "roe" => Ok(Variant::Roe),
             other => Err(D::Error::custom(format!("unknown variant '{other}'"))),
         }

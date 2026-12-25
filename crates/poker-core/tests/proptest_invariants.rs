@@ -1,6 +1,6 @@
 //! Property-based invariant suite for `poker-core` (`proptest`, dev-dependency only).
 //!
-//! Covers randomized NLH and PLO4 hands across 2–9 seats, `club_pool_bps` 0–500
+//! Covers randomized NLH, PLO4, and PLO5 hands across 2–9 seats, `club_pool_bps` 0–500
 //! (with cap and no-flop-no-drop checks), and `tournament_mode` on/off.
 
 use std::collections::HashSet;
@@ -57,6 +57,7 @@ fn assert_no_hole_card_leakage(
     ctx: &str,
 ) {
     let expected_cards = match variant {
+        Variant::Plo5 => 5usize,
         Variant::Plo4 => 4usize,
         Variant::Nlh | Variant::Roe => 2usize,
     };
@@ -208,7 +209,7 @@ proptest! {
 
     #[test]
     fn random_hands_preserve_chips_pool_and_redaction(
-        is_plo4 in any::<bool>(),
+        variant_idx in 0u8..=2,
         num_seats in 2u8..=9,
         club_pool_bps in 0u16..=500,
         raw_cap in 1u64..=300,
@@ -217,7 +218,11 @@ proptest! {
         seed in any::<u64>(),
         action_bytes in prop::collection::vec(any::<u8>(), 24..180),
     ) {
-        let variant = if is_plo4 { Variant::Plo4 } else { Variant::Nlh };
+        let variant = match variant_idx {
+            0 => Variant::Nlh,
+            1 => Variant::Plo4,
+            _ => Variant::Plo5,
+        };
         let cap = if club_pool_bps == 0 { 0 } else { raw_cap };
         let cfg = TableConfig {
             variant,

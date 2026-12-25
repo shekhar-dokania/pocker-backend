@@ -59,14 +59,31 @@ pub(crate) enum BombPotRuleDto {
     },
 }
 
+pub(crate) const fn variant_to_pg_str(v: Variant) -> &'static str {
+    match v {
+        Variant::Nlh => "Nlh",
+        Variant::Plo4 => "Plo4",
+        Variant::Plo5 => "Plo5",
+        Variant::Roe => "Roe",
+    }
+}
+
+pub(crate) fn variant_from_pg_str(s: &str) -> Variant {
+    if s.eq_ignore_ascii_case("plo5") {
+        Variant::Plo5
+    } else if s.eq_ignore_ascii_case("plo4") {
+        Variant::Plo4
+    } else if s.eq_ignore_ascii_case("roe") {
+        Variant::Roe
+    } else {
+        Variant::Nlh
+    }
+}
+
 impl From<&TableConfig> for TableConfigDto {
     fn from(c: &TableConfig) -> Self {
         Self {
-            variant: match c.variant {
-                Variant::Nlh => "Nlh".to_owned(),
-                Variant::Plo4 => "Plo4".to_owned(),
-                Variant::Roe => "Roe".to_owned(),
-            },
+            variant: variant_to_pg_str(c.variant).to_owned(),
             max_seats: c.max_seats,
             small_blind: c.small_blind,
             big_blind: c.big_blind,
@@ -112,13 +129,7 @@ impl From<TableConfigDto> for TableConfig {
             .timebank_max_chips
             .unwrap_or(if d.timebank_initial_ms > 0 { 3 } else { 0 });
         Self {
-            variant: if d.variant.eq_ignore_ascii_case("plo4") {
-                Variant::Plo4
-            } else if d.variant.eq_ignore_ascii_case("roe") {
-                Variant::Roe
-            } else {
-                Variant::Nlh
-            },
+            variant: variant_from_pg_str(&d.variant),
             max_seats: d.max_seats,
             small_blind: d.small_blind,
             big_blind: d.big_blind,
@@ -200,11 +211,7 @@ impl From<&ClubGuardrails> for ClubGuardrailsDto {
             allowed_variants: g
                 .allowed_variants
                 .iter()
-                .map(|v| match v {
-                    Variant::Nlh => "Nlh".to_owned(),
-                    Variant::Plo4 => "Plo4".to_owned(),
-                    Variant::Roe => "Roe".to_owned(),
-                })
+                .map(|v| variant_to_pg_str(*v).to_owned())
                 .collect(),
             min_seats: g.min_seats,
             max_seats: g.max_seats,
@@ -239,15 +246,7 @@ impl From<ClubGuardrailsDto> for ClubGuardrails {
             allowed_variants: d
                 .allowed_variants
                 .into_iter()
-                .map(|v| {
-                    if v.eq_ignore_ascii_case("plo4") {
-                        Variant::Plo4
-                    } else if v.eq_ignore_ascii_case("roe") {
-                        Variant::Roe
-                    } else {
-                        Variant::Nlh
-                    }
-                })
+                .map(|v| variant_from_pg_str(&v))
                 .collect(),
             min_seats: d.min_seats,
             max_seats: d.max_seats,
@@ -840,11 +839,7 @@ impl From<&CompletedHandRecord> for CompletedHandDto {
             timestamp_ms: r.timestamp_ms,
             table_id: r.table_id.0,
             club_id: r.club_id.map(|c| c.0),
-            variant: match r.variant {
-                Variant::Nlh => "Nlh".to_owned(),
-                Variant::Plo4 => "Plo4".to_owned(),
-                Variant::Roe => "Roe".to_owned(),
-            },
+            variant: variant_to_pg_str(r.variant).to_owned(),
             small_blind: r.small_blind,
             big_blind: r.big_blind,
             ante: r.ante,
@@ -896,13 +891,7 @@ impl CompletedHandDto {
             timestamp_ms: self.timestamp_ms,
             table_id: TableId(self.table_id),
             club_id: self.club_id.map(ClubId),
-            variant: if self.variant.eq_ignore_ascii_case("plo4") {
-                Variant::Plo4
-            } else if self.variant.eq_ignore_ascii_case("roe") {
-                Variant::Roe
-            } else {
-                Variant::Nlh
-            },
+            variant: variant_from_pg_str(&self.variant),
             small_blind: self.small_blind,
             big_blind: self.big_blind,
             ante: self.ante,
@@ -1008,11 +997,7 @@ impl From<&RedactedHandReplay> for RedactedReplayDto {
             timestamp_ms: r.timestamp_ms,
             table_id: r.table_id.0,
             club_id: r.club_id.map(|c| c.0),
-            variant: match r.variant {
-                Variant::Nlh => "Nlh".to_owned(),
-                Variant::Plo4 => "Plo4".to_owned(),
-                Variant::Roe => "Roe".to_owned(),
-            },
+            variant: variant_to_pg_str(r.variant).to_owned(),
             small_blind: r.small_blind,
             big_blind: r.big_blind,
             ante: r.ante,
@@ -1072,13 +1057,7 @@ impl RedactedReplayDto {
             timestamp_ms: self.timestamp_ms,
             table_id: TableId(self.table_id),
             club_id: self.club_id.map(ClubId),
-            variant: if self.variant.eq_ignore_ascii_case("plo4") {
-                Variant::Plo4
-            } else if self.variant.eq_ignore_ascii_case("roe") {
-                Variant::Roe
-            } else {
-                Variant::Nlh
-            },
+            variant: variant_from_pg_str(&self.variant),
             small_blind: self.small_blind,
             big_blind: self.big_blind,
             ante: self.ante,
@@ -1239,5 +1218,51 @@ mod tests {
         let legacy_rec = legacy_dto.into_record();
         assert!(legacy_rec.timeline.is_empty());
         assert!(legacy_rec.seed_proof.is_none());
+    }
+
+    #[test]
+    fn plo5_variant_round_trips_across_all_pg_codecs() {
+        let cfg = TableConfig {
+            variant: Variant::Plo5,
+            max_seats: 9,
+            small_blind: 25,
+            big_blind: 50,
+            ante: 0,
+            big_blind_ante: false,
+            min_buyin: 1_000,
+            max_buyin: 5_000,
+            action_clock_ms: Some(15_000),
+            timebank_initial_ms: 10_000,
+            timebank_max_chips: 3,
+            timebank_replenish_hands: 10,
+            disconnect_grace_ms: 30_000,
+            allow_utg_straddle: false,
+            allow_mississippi_straddle: false,
+            allow_run_it_twice: true,
+            bomb_pot_rule: None,
+            allow_rabbit_hunt: true,
+            require_buyin_approval: false,
+            club_pool_bps: 0,
+            club_pool_cap_chips: 0,
+            club_pool_no_flop_no_drop: true,
+            tournament_mode: false,
+        };
+        let cfg_dto = TableConfigDto::from(&cfg);
+        assert_eq!(cfg_dto.variant, "Plo5");
+        let cfg_back = TableConfig::from(cfg_dto);
+        assert_eq!(cfg_back.variant, Variant::Plo5);
+
+        let guardrails = ClubGuardrails {
+            allowed_variants: vec![Variant::Nlh, Variant::Plo4, Variant::Plo5],
+            ..ClubGuardrails::default()
+        };
+        let g_dto = ClubGuardrailsDto::from(&guardrails);
+        assert_eq!(g_dto.allowed_variants, vec!["Nlh", "Plo4", "Plo5"]);
+        let g_back = ClubGuardrails::from(g_dto);
+        assert_eq!(g_back.allowed_variants, guardrails.allowed_variants);
+
+        assert_eq!(variant_to_pg_str(Variant::Plo5), "Plo5");
+        assert_eq!(variant_from_pg_str("PLO5"), Variant::Plo5);
+        assert_eq!(variant_from_pg_str("plo5"), Variant::Plo5);
     }
 }

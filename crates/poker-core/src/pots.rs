@@ -1,6 +1,6 @@
 //! Side-pot construction, uncalled bet return, hand evaluation, and odd-chip distribution.
 
-use poker_eval::{eval_nlh_7, eval_plo4, Card, EvaluatedHand};
+use poker_eval::{eval_nlh_7, eval_plo4, eval_plo5, Card, EvaluatedHand};
 
 use crate::state::{HandState, SeatState};
 use crate::types::{
@@ -176,7 +176,7 @@ pub fn rebuild_pots(seats: &[Option<SeatState>], dead_pot: u64) -> Vec<Pot> {
     pots
 }
 
-/// Evaluate a player's best hand against a 5-card board (`NLH` or `PLO4`).
+/// Evaluate a player's best hand against a 5-card board (`NLH`, `PLO4`, or `PLO5`).
 pub fn evaluate_seat_hand(
     variant: Variant,
     hole_cards: &[Card],
@@ -195,6 +195,22 @@ pub fn evaluate_seat_hand(
             }
             eval_plo4(
                 [hole_cards[0], hole_cards[1], hole_cards[2], hole_cards[3]],
+                [board[0], board[1], board[2], board[3], board[4]],
+            )
+            .ok()
+        }
+        Variant::Plo5 => {
+            if hole_cards.len() != 5 || board.len() != 5 {
+                return None;
+            }
+            eval_plo5(
+                [
+                    hole_cards[0],
+                    hole_cards[1],
+                    hole_cards[2],
+                    hole_cards[3],
+                    hole_cards[4],
+                ],
                 [board[0], board[1], board[2], board[3], board[4]],
             )
             .ok()

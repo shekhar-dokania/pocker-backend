@@ -35,7 +35,7 @@ pub const NOTIFICATION_KIND_REMINDER: &str = "CLUB_GAME_REMINDER";
 pub struct CreateClubScheduleInput {
     /// Display title (`2..=80` trimmed characters).
     pub title: String,
-    /// Poker variant (`"NLH"`, `"PLO4"`, or `"ROE"`).
+    /// Poker variant (`"NLH"`, `"PLO4"`, `"PLO5"`, or `"ROE"`).
     pub variant: String,
     /// Play Chips small blind (`> 0`).
     pub small_blind: i64,
@@ -235,9 +235,9 @@ pub fn validate_create_schedule(
     }
 
     let variant = input.variant.trim();
-    if !matches!(variant, "NLH" | "PLO4" | "ROE") {
+    if !matches!(variant, "NLH" | "PLO4" | "PLO5" | "ROE") {
         return Err(ClubScheduleError::Validation(
-            "variant must be one of NLH, PLO4, or ROE".to_owned(),
+            "variant must be one of NLH, PLO4, PLO5, or ROE".to_owned(),
         ));
     }
 

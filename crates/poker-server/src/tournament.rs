@@ -90,7 +90,7 @@ pub struct CreateTournamentInput {
 /// JSON-friendly tournament configuration input allowing `blind_levels` auto-generation.
 #[derive(Clone, Debug, Deserialize)]
 pub struct TournamentConfigInput {
-    /// Game variant (`"Nlh"` or `"Plo4"`, case-insensitive).
+    /// Game variant (`"Nlh"`, `"Plo4"`, or `"Plo5"`, case-insensitive).
     pub variant: String,
     /// Maximum seats per child table (`2`, `6`, `8`, or `9`).
     pub table_size: u8,
@@ -682,7 +682,7 @@ pub struct PublicTournamentPreview {
     pub name: String,
     /// Canonical status string.
     pub status: String,
-    /// Game variant wire label (`NLH` or `PLO4`).
+    /// Game variant wire label (`NLH`, `PLO4`, or `PLO5`).
     pub variant: String,
     /// Starting stack in tournament chips.
     pub starting_stack: u64,
@@ -719,7 +719,7 @@ pub struct UserTournamentSummary {
     pub my_status: String,
     /// Assigned child table ID while seated.
     pub table_id: Option<u64>,
-    /// Variant wire string (`Nlh` / `Plo4`).
+    /// Variant wire string (`Nlh` / `Plo4` / `Plo5`).
     pub variant: String,
     /// Current players remaining.
     pub players_remaining: u32,
@@ -5262,14 +5262,15 @@ fn build_validated_config(
     let variant = match input.variant.trim().to_ascii_lowercase().as_str() {
         "nlh" => Variant::Nlh,
         "plo4" => Variant::Plo4,
+        "plo5" => Variant::Plo5,
         "roe" => {
             return Err(TournamentApiError::BadRequest(
-                "ROE is not supported for tournaments. Use NLH or PLO4.".to_owned(),
+                "ROE is not supported for tournaments. Use NLH, PLO4, or PLO5.".to_owned(),
             ));
         }
         other => {
             return Err(TournamentApiError::BadRequest(format!(
-                "Unsupported variant '{other}'. Use Nlh or Plo4."
+                "Unsupported variant '{other}'. Use Nlh, Plo4, or Plo5."
             )));
         }
     };

@@ -1468,7 +1468,7 @@ pub struct QuickSeatLeaveOutcome {
 /// Live matchmaking snapshot for a shared Quick Seat table.
 #[derive(Clone, Debug)]
 pub struct QuickSeatMatchInfo {
-    /// Game variant (`Nlh`, `Plo4`, `Roe`).
+    /// Game variant (`Nlh`, `Plo4`, `Plo5`, `Roe`).
     pub variant: poker_core::Variant,
     /// Seat capacity (`9` for Quick Seat).
     pub max_seats: u8,
@@ -5397,6 +5397,14 @@ impl TableActor {
                     })
                     .unwrap_or(&[]);
 
+                let is_bomb_pot = state
+                    .hand
+                    .as_ref()
+                    .is_some_and(|h| h.is_bomb_pot)
+                    || state
+                        .last_hand
+                        .as_ref()
+                        .is_some_and(|l| l.record.is_bomb_pot);
                 let proto_awards: Vec<BoardPotAward> = awards
                     .iter()
                     .map(|a| {
@@ -5423,18 +5431,45 @@ impl TableActor {
                                         }
                                     })
                                     .collect();
-                                match state.active_variant() {
-                                    Variant::Nlh if visible.len() == 2 => {
-                                        poker_eval::eval_nlh_7([visible[0], visible[1]], board).ok()
-                                    }
-                                    Variant::Plo4 if visible.len() == 4 && board.len() == 5 => {
+                                if is_bomb_pot {
+                                    if visible.len() == 4 && board.len() == 5 {
                                         poker_eval::eval_plo4(
                                             [visible[0], visible[1], visible[2], visible[3]],
                                             [board[0], board[1], board[2], board[3], board[4]],
                                         )
                                         .ok()
+                                    } else {
+                                        None
                                     }
-                                    _ => None,
+                                } else {
+                                    match state.active_variant() {
+                                        Variant::Nlh if visible.len() == 2 => {
+                                            poker_eval::eval_nlh_7([visible[0], visible[1]], board)
+                                                .ok()
+                                        }
+                                        Variant::Plo4
+                                            if visible.len() == 4 && board.len() == 5 =>
+                                        {
+                                            poker_eval::eval_plo4(
+                                                [visible[0], visible[1], visible[2], visible[3]],
+                                                [board[0], board[1], board[2], board[3], board[4]],
+                                            )
+                                            .ok()
+                                        }
+                                        Variant::Plo5
+                                            if visible.len() == 5 && board.len() == 5 =>
+                                        {
+                                            poker_eval::eval_plo5(
+                                                [
+                                                    visible[0], visible[1], visible[2], visible[3],
+                                                    visible[4],
+                                                ],
+                                                [board[0], board[1], board[2], board[3], board[4]],
+                                            )
+                                            .ok()
+                                        }
+                                        _ => None,
+                                    }
                                 }
                             });
                         let (hand_description, winning_cards) = match eval {
@@ -5857,6 +5892,7 @@ impl TableActor {
             variant: match pv.active_variant {
                 Variant::Nlh | Variant::Roe => GameVariant::Nlh,
                 Variant::Plo4 => GameVariant::Plo4,
+                Variant::Plo5 => GameVariant::Plo5,
             },
             max_seats: u32::from(pv.config.max_seats),
             small_blind: pv.config.small_blind,
@@ -7241,6 +7277,7 @@ impl TableActor {
 
         let equities_bps = compute_staged_equities(
             record.variant,
+            record.is_bomb_pot,
             record.hand_id.0,
             record.is_run_it_twice,
             record.is_double_board,
@@ -7362,6 +7399,7 @@ impl TableActor {
             variant: match runout.variant {
                 Variant::Nlh | Variant::Roe => GameVariant::Nlh,
                 Variant::Plo4 => GameVariant::Plo4,
+                Variant::Plo5 => GameVariant::Plo5,
             },
             max_seats: u32::from(state.config.max_seats),
             small_blind: state.config.small_blind,
@@ -7465,6 +7503,7 @@ impl TableActor {
                 runout.current_street = street;
                 runout.equities_bps = compute_staged_equities(
                     runout.variant,
+                    runout.is_bomb_pot,
                     runout.hand_id,
                     runout.is_run_it_twice,
                     runout.is_double_board,
@@ -7637,6 +7676,7 @@ fn rit_decision_from_state(state: &TableState) -> RitDecisionKind {
 #[allow(clippy::too_many_arguments)]
 fn compute_staged_equities(
     variant: Variant,
+    is_bomb_pot: bool,
     hand_id: u64,
     is_run_it_twice: bool,
     is_double_board: bool,
@@ -7653,9 +7693,14 @@ fn compute_staged_equities(
         return HashMap::new();
     }
 
-    let eq_variant = match variant {
-        Variant::Nlh | Variant::Roe => EquityVariant::Nlh,
-        Variant::Plo4 => EquityVariant::Plo4,
+    let eq_variant = if is_bomb_pot {
+        EquityVariant::Plo4
+    } else {
+        match variant {
+            Variant::Nlh | Variant::Roe => EquityVariant::Nlh,
+            Variant::Plo4 => EquityVariant::Plo4,
+            Variant::Plo5 => EquityVariant::Plo5,
+        }
     };
     let hand_slices: Vec<&[Card]> = contenders.iter().map(|s| s.hole_cards.as_slice()).collect();
     let n = contenders.len();

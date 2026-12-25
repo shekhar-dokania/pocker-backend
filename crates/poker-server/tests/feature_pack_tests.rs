@@ -3207,3 +3207,268 @@ fn quick_seat_is_free_even_with_zero_credits() {
 
     handle.shutdown();
 }
+
+#[test]
+fn plo5_club_launch_schedule_quick_seat_and_stats_filter() {
+    let (auth, sms, clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+
+    let (host, host_jwt) = create_verified_user(&auth, &sms, "+15550009701", "Plo5Host");
+    let (_p2, p2_jwt) = create_verified_user(&auth, &sms, "+15550009702", "Plo5Guest");
+    let billing_uid = poker_billing::UserId::from(host.0.to_string());
+    let _ = block_on(billing.grant_starter_credits(billing_uid, 1_700_000_000));
+
+    let (club, _inv) =
+        block_on(clubs.create_club(host, "PLO5 Club", "Host")).expect("create club");
+
+    // 1. Club table launch with variant "plo5" -> default readable name ends in "5-Card Omaha" and wire "PLO5".
+    let (st_club, club_tbl) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&host_jwt),
+        Some(&format!(
+            r#"{{
+                "club_id": {},
+                "table_name": " ",
+                "variant": "plo5",
+                "max_seats": 9,
+                "small_blind": 25,
+                "big_blind": 50,
+                "min_buyin": 500,
+                "max_buyin": 5000,
+                "action_clock_ms": 15000
+            }}"#,
+            club.club_id.0
+        )),
+    );
+    assert_eq!(st_club, 201, "club PLO5 launch failed: {club_tbl}");
+    let (_, club_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{}", club_tbl["table_id"].as_u64().unwrap()),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(club_view["variant"], "PLO5");
+    assert!(
+        club_view["table_name"]
+            .as_str()
+            .unwrap()
+            .ends_with("5-Card Omaha"),
+        "expected 5-Card Omaha in name, got: {}",
+        club_view["table_name"]
+    );
+
+    // 2. Club schedule creation with variant "PLO5".
+    let future_ms = 2_000_000_000_000i64;
+    let (st_sched, sched_resp) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/clubs/{}/schedules", club.club_id.0),
+        Some(&host_jwt),
+        Some(&format!(
+            r#"{{"title":"PLO5 Night","variant":"PLO5","small_blind":5,"big_blind":10,"max_seats":6,"scheduled_start_ms":{future_ms},"recurrence":"once"}}"#
+        )),
+    );
+    assert_eq!(st_sched, 201, "schedule PLO5 failed: {sched_resp}");
+    assert_eq!(sched_resp["schedule"]["variant"], "PLO5");
+
+    // 3. Quick Seat PLO5 launch & match.
+    let (st_qs1, qs1) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/quick-seat",
+        Some(&host_jwt),
+        Some(r#"{"variant":"PLO5"}"#),
+    );
+    assert_eq!(st_qs1, 201, "quick seat PLO5 launch failed: {qs1}");
+    assert_eq!(qs1["is_quick_seat"], true);
+    let qs_tid = qs1["table_id"].as_u64().unwrap();
+    let (st_qsv, qs_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{qs_tid}"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st_qsv, 200);
+    assert_eq!(qs_view["variant"], "PLO5");
+    let (st_qs2, qs2) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/quick-seat",
+        Some(&p2_jwt),
+        Some(r#"{"variant":"PLO5"}"#),
+    );
+    assert_eq!(st_qs2, 200, "quick seat PLO5 match failed: {qs2}");
+    assert_eq!(qs2["table_id"], qs1["table_id"]);
+
+    // 4. Updating table rules to PLO5 via POST /v1/tables/{id}/rules succeeds.
+    let (st_stand, stand_tbl) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/standalone",
+        Some(&host_jwt),
+        Some(
+            r#"{
+                "table_name": "Rules Swap",
+                "variant": "NLH",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 200,
+                "max_buyin": 2000,
+                "action_clock_ms": 15000
+            }"#,
+        ),
+    );
+    assert_eq!(st_stand, 201, "standalone launch failed: {stand_tbl}");
+    let stand_tid = stand_tbl["table_id"].as_u64().unwrap();
+    let (st_rules, rules_resp) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{stand_tid}/rules"),
+        Some(&host_jwt),
+        Some(r#"{"variant":"plo5"}"#),
+    );
+    assert_eq!(st_rules, 200, "update rules to plo5 failed: {rules_resp}");
+    let (st_sv, stand_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{stand_tid}"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st_sv, 200);
+    assert_eq!(stand_view["variant"], "PLO5");
+
+    // 5. Stats endpoint validates variant=plo5 (returns 403 stats_disabled rather than 400 invalid_variant).
+    let (st_stats, stats_body) = send_http_json(
+        addr,
+        "GET",
+        "/v1/stats/me?variant=plo5",
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(st_stats, 403, "expected stats_disabled (not 400): {stats_body}");
+    assert_eq!(stats_body["error"], "stats_disabled");
+
+    handle.shutdown();
+}
+
+#[test]
+fn plo5_update_table_rules_enforces_club_guardrails() {
+    let (auth, sms, clubs, billing, _notifs, handle) = setup_env();
+    let addr = handle.local_addr();
+
+    let (host, host_jwt) = create_verified_user(&auth, &sms, "+15550009711", "GuardHost");
+    let billing_uid = poker_billing::UserId::from(host.0.to_string());
+    let _ = block_on(billing.grant_starter_credits(billing_uid, 1_700_000_000));
+
+    // 1. NLH-only club rejects switching an NLH table to PLO5 via POST /v1/tables/{id}/rules.
+    let (nlh_club, _inv1) =
+        block_on(clubs.create_club(host, "NLH Only Club", "Host")).expect("create nlh club");
+    clubs
+        .update_guardrails(
+            nlh_club.club_id,
+            host,
+            poker_clubs::ClubGuardrails {
+                allowed_variants: vec![poker_core::Variant::Nlh],
+                ..poker_clubs::ClubGuardrails::default()
+            },
+        )
+        .expect("set nlh-only guardrails");
+
+    let (st_nlh_tbl, nlh_tbl) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&host_jwt),
+        Some(&format!(
+            r#"{{
+                "club_id": {},
+                "table_name": "NLH Locked",
+                "variant": "nlh",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 200,
+                "max_buyin": 2000,
+                "action_clock_ms": 15000
+            }}"#,
+            nlh_club.club_id.0
+        )),
+    );
+    assert_eq!(st_nlh_tbl, 201, "launch nlh club table failed: {nlh_tbl}");
+    let nlh_tid = nlh_tbl["table_id"].as_u64().unwrap();
+
+    let (st_reject, reject_body) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{nlh_tid}/rules"),
+        Some(&host_jwt),
+        Some(r#"{"variant":"plo5"}"#),
+    );
+    assert_eq!(
+        st_reject, 400,
+        "expected 400 guardrail_violation, got {st_reject}: {reject_body}"
+    );
+    assert_eq!(reject_body["error"], "guardrail_violation");
+
+    let (_, nlh_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{nlh_tid}"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(nlh_view["variant"], "NLH");
+
+    // 2. Club allowing PLO5 permits switching an NLH table to PLO5 via POST /v1/tables/{id}/rules.
+    let (plo5_club, _inv2) =
+        block_on(clubs.create_club(host, "PLO5 Allowed Club", "Host")).expect("create plo5 club");
+    let (st_ok_tbl, ok_tbl) = send_http_json(
+        addr,
+        "POST",
+        "/v1/tables/club",
+        Some(&host_jwt),
+        Some(&format!(
+            r#"{{
+                "club_id": {},
+                "table_name": "Switchable Table",
+                "variant": "nlh",
+                "max_seats": 6,
+                "small_blind": 10,
+                "big_blind": 20,
+                "min_buyin": 200,
+                "max_buyin": 2000,
+                "action_clock_ms": 15000
+            }}"#,
+            plo5_club.club_id.0
+        )),
+    );
+    assert_eq!(st_ok_tbl, 201, "launch switchable club table failed: {ok_tbl}");
+    let ok_tid = ok_tbl["table_id"].as_u64().unwrap();
+
+    let (st_allow, allow_body) = send_http_json(
+        addr,
+        "POST",
+        &format!("/v1/tables/{ok_tid}/rules"),
+        Some(&host_jwt),
+        Some(r#"{"variant":"plo5"}"#),
+    );
+    assert_eq!(st_allow, 200, "expected 200 for allowed plo5 club: {allow_body}");
+    assert_eq!(allow_body["applied_immediately"], true);
+
+    let (_, ok_view) = send_http_json(
+        addr,
+        "GET",
+        &format!("/v1/tables/{ok_tid}"),
+        Some(&host_jwt),
+        None,
+    );
+    assert_eq!(ok_view["variant"], "PLO5");
+
+    handle.shutdown();
+}

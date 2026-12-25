@@ -6,7 +6,7 @@
 
 ## 1. Executive Overview & Design Principles
 
-Club Poker is a real-time multiplayer home-game poker backend supporting No-Limit Hold'em (`NLH`), 4-Card Pot-Limit Omaha (`PLO4`), and Round of Each (`ROE`), built around invite-only clubs, zero-fiat virtual chip accounting, and server-authoritative gameplay.
+Club Poker is a real-time multiplayer home-game poker backend supporting No-Limit Hold'em (`NLH`), 4-Card Pot-Limit Omaha (`PLO4`), 5-Card Pot-Limit Omaha (`PLO5`), and Round of Each (`ROE`), built around invite-only clubs, zero-fiat virtual chip accounting, and server-authoritative gameplay.
 
 ### Core Architectural Invariants
 
@@ -56,7 +56,7 @@ The repository is organized as a 13-crate Cargo workspace (~65,143 lines across 
 
 | Crate | Purity Tier | Primary Responsibility | Key Modules |
 |---|---|---|---|
-| `poker-eval` | Pure (`std` only) | 5/7-card NLH & 60-combo PLO4 hand evaluator, ChaCha20 RNG, Lemire shuffle, pot-limit math, equity Monte Carlo | [eval.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/eval.rs), [rng.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/rng.rs), [fairness.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/fairness.rs), [equity.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/equity.rs) |
+| `poker-eval` | Pure (`std` only) | 5/7-card NLH, 60-combo PLO4 & 100-combo PLO5 hand evaluator, ChaCha20 RNG, Lemire shuffle, pot-limit math, equity Monte Carlo | [eval.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/eval.rs), [rng.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/rng.rs), [fairness.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/fairness.rs), [equity.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/equity.rs) |
 | `poker-core` | Pure (`std` only) | Deterministic table/hand FSM, side pots, odd chips, straddles, bomb pots, RIT, rabbit hunt, `PlayerView` redaction | [engine.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-core/src/engine.rs), [state.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-core/src/state.rs), [pots.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-core/src/pots.rs), [types.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-core/src/types.rs) |
 | `poker-proto` | Pure (`std` only) | Custom zero-dep Protobuf v3 encoder/decoder matching `poker.proto` | [wire.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-proto/src/wire.rs), [schema.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-proto/src/schema.rs), [poker.proto](file:///Users/shekhar/workspace/poker-backend/crates/poker-proto/proto/poker.proto) |
 | `poker-wal` | Pure (`std` only) | Binary WAL & snapshot codecs (`PWF1/2/3`, `PWS1`–`PWS7`), CRC32, `ChaCha20HmacCipher`, crash recovery & scrubbing | [codec.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-wal/src/codec.rs), [crypto.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-wal/src/crypto.rs), [recovery.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-wal/src/recovery.rs) |
@@ -276,14 +276,14 @@ flowchart LR
 All game rules execute inside [`poker_core::apply(&mut TableState, EngineCommand)`](file:///Users/shekhar/workspace/poker-backend/crates/poker-core/src/engine.rs). Every call validates configuration, turn ownership, stack constraints, and `turn_token` idempotency, advances pots/boards, and emits `Vec<EngineEvent>` while verifying `TableState::is_chip_conserved()`.
 
 ### Supported Variants & Table Mechanics
-- **Game Variants (`Variant`):** `Nlh` (2 hole cards, uncapped bets), `Plo4` (4 hole cards, exact 2-of-4 + 3-of-5 board rule, pot-limit raise caps), and `Roe` (alternates `Nlh` and `Plo4` every complete dealer orbit anchored by `roe_orbit_anchor_seat`).
+- **Game Variants (`Variant`):** `Nlh` (2 hole cards, uncapped bets), `Plo4` (4 hole cards, exact 2-of-4 + 3-of-5 board rule, pot-limit raise caps), `Plo5` (5 hole cards, exact 2-of-5 + 3-of-5 board rule, pot-limit raise caps; Bomb Pots on PLO5 tables deal 4-card Double-Board PLO4 to preserve 9-max deck safety), and `Roe` (alternates `Nlh` and `Plo4` every complete dealer orbit anchored by `roe_orbit_anchor_seat`).
 - **Pre-Flop Forced Bets & Straddles:** Small blind, big blind, optional ante or `big_blind_ante` (`dead_pot`), UTG straddle (`2 * big_blind`), Mississippi button straddle (with priority override rules), and opt-in `straddle_enabled` toggles per seat.
 - **Bomb Pots:** `BombPotRule::Manual` or `BombPotRule::EveryNHands`, collecting equal antes from all active seats and dealing straight to the flop on either 1 or 2 independent boards (`is_double_board`).
 - **Pre-Actions & Turn Timers:** Seats waiting to act can arm `CheckOrFold`, `Check`, `Call { expected_bet }`, `CallAny`, or `Fold` (`pre_action`), automatically invalidated (`PreActionCleared`) on bet escalation or street change. Active turns track regular `action_deadline_ms`, `grace_deadline_ms` for disconnected players, and discrete `timebank_chips` / `timebank_ms` (`ActivateTimebank`).
 - **Inactivity Protection:** Relaxed multi-hand inactivity checks track `consecutive_timeouts` (`3` missed actions sit out a player; `MAX_CONSECUTIVE_AFK_HANDS = 3` table-wide AFK hands or `POKER_INACTIVITY_PAUSE_SECS = 300` pauses the table).
 
 ### Zero-Allocation Evaluator & Side-Pot Engine
-- **`poker-eval`:** Computes monotonic `HandRank(u32)` scores (`category << 20 | payload`) across 5-card hands, 21 5-card combinations for 7-card Hold'em, and strict 60 `(2 hole × 3 board)` combinations for PLO4, with `no_std`-compatible zero-heap arrays ([eval.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/eval.rs)).
+- **`poker-eval`:** Computes monotonic `HandRank(u32)` scores (`category << 20 | payload`) across 5-card hands, 21 5-card combinations for 7-card Hold'em, strict 60 `(2 hole × 3 board)` combinations for PLO4, and strict 100 `(2 hole × 3 board)` combinations for PLO5, with `no_std`-compatible zero-heap arrays ([eval.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-eval/src/eval.rs)).
 - **`compute_all_in_equity_bps`:** Evaluates all-in win/tie equity in basis points (`0..=10000`) via exact enumeration or ChaCha20 Monte Carlo sampling for broadcast overlays during staged all-in runouts.
 - **`pots.rs`:** Computes layered main and side pots by sorting committed chip tiers, filtering folded seats from eligibility, awarding single-board or split double-board/RIT pots, and distributing indivisible odd chips strictly clockwise from `dealer_seat + 1` ([pots.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-core/src/pots.rs)).
 
@@ -632,7 +632,7 @@ sequenceDiagram
   - `Owner`: All 10 `FloorPermission`s (fund credits, edit guardrails/templates, appoint/revoke managers, reset/archive ledger periods, full member/table floor powers).
   - `Manager`: Fixed floor control (`ManageTableFloor`, `LaunchOrCloseTable` within credit caps, `ManageAnnouncements`), plus owner-toggled `can_manage_members` and `can_view_full_ledger`.
   - `Member`: Active lobby/table participation and self ledger views. Private `admin_alias_note` fields are redacted from `Member` projections.
-- **Guardrails ([guardrails.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-clubs/src/guardrails.rs)):** Clubs enforce allowed variants (supporting `NLH`, `PLO4`, and `ROE`), stake ranges, buy-in bounds, action clock limits, and RIT/straddle/bomb-pot permissions whenever `POST /v1/tables/club` validates a launch.
+- **Guardrails ([guardrails.rs](file:///Users/shekhar/workspace/poker-backend/crates/poker-clubs/src/guardrails.rs)):** Clubs enforce allowed variants (supporting `NLH`, `PLO4`, `PLO5`, and `ROE`), stake ranges, buy-in bounds, action clock limits, and RIT/straddle/bomb-pot permissions whenever `POST /v1/tables/club` validates a launch.
 - **Invites & Membership Approval:** 8-char shareable club codes (`club_invites`) support `ApprovalQueue`, `AutoApproveSingleUse`, and `AutoApproveTimed` modes; club bans (`MembershipStatus::Banned`) emit `ClubMemberBanned` events causing active tables to stand the banned player up cleanly.
 
 ### Buy-In Approval & Virtual Chip Ledger (`poker-ledger`)
@@ -646,7 +646,7 @@ sequenceDiagram
 flowchart TD
     Launch["Owner or Manager: POST /v1/tables/club"]
     Perm["authorize_floor_action + Check Manager Spend Caps"]
-    Guard["Validate Variant (NLH/PLO4/ROE) & Stakes vs club.guardrails_json"]
+    Guard["Validate Variant (NLH/PLO4/PLO5/ROE) & Stakes vs club.guardrails_json"]
     Preflight["Billing Preflight Check (>= 1h Runway in Owner Wallet)"]
     Actor["Spawn TableActor + Persist active_tables Row"]
 

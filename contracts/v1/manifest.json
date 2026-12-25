@@ -6,9 +6,9 @@
       "sha256": "4ac5c316d3cdaf85cbbe2fe700c898a63842fd576ef284e572067294a20a0263"
     },
     {
-      "bytes": 6991,
+      "bytes": 7005,
       "path": "json/remote_config_default.json",
-      "sha256": "c71284f7394d2490e1087b320f04da7f732dec92e968a6ad2059a71928d25a39"
+      "sha256": "ebad4b6a11ee10ce5e5ff5a917212ad12446a94cd09f8c302861869d3f6db56c"
     },
     {
       "bytes": 975,
@@ -84,6 +84,11 @@
       "bytes": 325,
       "path": "proto/server_table_snapshot_plo4_rit.bin",
       "sha256": "a4e0c90e544dccac0eb3c04d026e8b90e9aa2d34378e3f0461f59474a61a60cf"
+    },
+    {
+      "bytes": 255,
+      "path": "proto/server_table_snapshot_plo5.bin",
+      "sha256": "af0ecbfe4416780277de2ec3612b06bb400e37d1d093ec20f938625c3c0e3881"
     }
   ],
   "generated_at_secs": 1766500000,

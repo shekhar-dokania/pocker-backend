@@ -541,3 +541,109 @@ async fn schedule_timezone_validation_formatting_and_dst_safe_weekly_rollover() 
             .unwrap();
     assert_eq!(reminder_after, None);
 }
+
+#[tokio::test]
+async fn plo5_table_config_roundtrip_and_guardrail_migration_backfill() {
+    let Some(pool) = setup_pool().await else {
+        return;
+    };
+    let auth = sample_auth_repo(pool.clone());
+    let clubs = PgClubRepo::new(pool.clone(), auth.clone());
+    let tables = PgTableRepo::new(pool.clone());
+
+    let now = now_secs();
+    let now_ms = now * 1_000;
+    let (owner_uid, _) = auth
+        .upsert_social_binding(
+            "google",
+            &format!("pgplo5-owner-{}", unique_u64()),
+            "Plo5Owner",
+            None,
+            false,
+            false,
+            Timestamp::from_secs(now),
+        )
+        .await
+        .expect("create owner");
+
+    let club_plo4 = AuthClubId(unique_u64());
+    clubs
+        .create_club(
+            club_plo4,
+            owner_uid,
+            "PLO4 Club",
+            "Owner",
+            Timestamp::from_secs(now),
+            None,
+        )
+        .await
+        .expect("create club_plo4");
+
+    let club_nlh_only = AuthClubId(unique_u64());
+    clubs
+        .create_club(
+            club_nlh_only,
+            owner_uid,
+            "NLH Only Club",
+            "Owner",
+            Timestamp::from_secs(now),
+            None,
+        )
+        .await
+        .expect("create club_nlh_only");
+
+    // Simulate legacy guardrails before migration 0042.
+    sqlx::query(
+        "UPDATE clubs SET guardrails_json = jsonb_set(guardrails_json, '{allowed_variants}', '[\"Nlh\",\"Plo4\",\"Roe\"]'::jsonb) WHERE club_id = $1",
+    )
+    .bind(club_plo4.0 as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE clubs SET guardrails_json = jsonb_set(guardrails_json, '{allowed_variants}', '[\"Nlh\"]'::jsonb) WHERE club_id = $1",
+    )
+    .bind(club_nlh_only.0 as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Execute migration 0042 SQL twice (idempotent check).
+    let sql = include_str!("../../../migrations/0042_club_guardrails_plo5.sql");
+    sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+
+    let plo4_variants: serde_json::Value =
+        sqlx::query_scalar("SELECT guardrails_json->'allowed_variants' FROM clubs WHERE club_id = $1")
+            .bind(club_plo4.0 as i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let plo4_arr = plo4_variants.as_array().unwrap();
+    assert_eq!(
+        plo4_arr
+            .iter()
+            .filter(|v| v.as_str() == Some("Plo5"))
+            .count(),
+        1
+    );
+
+    let nlh_variants: serde_json::Value =
+        sqlx::query_scalar("SELECT guardrails_json->'allowed_variants' FROM clubs WHERE club_id = $1")
+            .bind(club_nlh_only.0 as i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(nlh_variants, serde_json::json!(["Nlh"]));
+
+    // Round-trip a PLO5 table record through PgTableRepo.
+    let mut rec = table_record_with_bomb_pot(unique_u64(), club_plo4.0, owner_uid.0, None, now_ms);
+    rec.config.variant = Variant::Plo5;
+    tables.save_table(&rec).await.expect("save plo5 table");
+    let loaded = tables
+        .get_table_record(rec.table_id)
+        .await
+        .expect("get plo5 table")
+        .expect("find inserted plo5 table");
+    assert_eq!(loaded.config.variant, Variant::Plo5);
+}

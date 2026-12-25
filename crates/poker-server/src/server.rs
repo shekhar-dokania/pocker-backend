@@ -248,7 +248,7 @@ pub struct LaunchQuickSeatRequest {
     pub user_id: UserId,
     /// Player display name snapshot.
     pub display_name: String,
-    /// Game variant (`Nlh`, `Plo4`, or `Roe`).
+    /// Game variant (`Nlh`, `Plo4`, `Plo5`, or `Roe`).
     pub variant: poker_core::Variant,
     /// Seat count (always forced to `9` for shared Quick Seat tables).
     pub max_seats: u8,
@@ -950,7 +950,7 @@ impl ServerHandle {
 
     /// Launch or match into a shared, DB-backed 9-Max Quick Seat table.
     ///
-    /// Always forces 9-Max tables grouped by `variant` (`Nlh`, `Plo4`, `Roe`), prefers tables
+    /// Always forces 9-Max tables grouped by `variant` (`Nlh`, `Plo4`, `Plo5`, `Roe`), prefers tables
     /// with active real players (replacing a bot if needed), runs per-real-player credit
     /// preflight (bots strictly exempt), and persists state/history/ledger to Postgres.
     ///
@@ -969,6 +969,7 @@ impl ServerHandle {
         let variant_label = match req.variant {
             poker_core::Variant::Nlh => "NLH",
             poker_core::Variant::Plo4 => "PLO4",
+            poker_core::Variant::Plo5 => "PLO5",
             poker_core::Variant::Roe => "ROE",
         };
         let t_ms = now_ms();

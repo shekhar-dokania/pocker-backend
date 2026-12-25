@@ -1004,7 +1004,7 @@ fn start_hand(
             if cw_dist(prev, dealer_seat, max_seats) >= cw_dist(prev, anchor, max_seats) {
                 state.roe_current_variant = match state.roe_current_variant {
                     Variant::Nlh => Variant::Plo4,
-                    Variant::Plo4 | Variant::Roe => Variant::Nlh,
+                    Variant::Plo4 | Variant::Plo5 | Variant::Roe => Variant::Nlh,
                 };
                 state.roe_orbit_anchor_seat = Some(dealer_seat);
             }
@@ -1084,6 +1084,12 @@ fn start_hand(
                 Variant::Plo4 => {
                     let cards = deck
                         .deal::<4>()
+                        .ok_or(EngineError::InvalidAction("deck exhausted"))?;
+                    s.hole_cards.extend_from_slice(&cards);
+                }
+                Variant::Plo5 => {
+                    let cards = deck
+                        .deal::<5>()
                         .ok_or(EngineError::InvalidAction("deck exhausted"))?;
                     s.hole_cards.extend_from_slice(&cards);
                 }
@@ -2106,7 +2112,7 @@ fn player_action(
                 }
                 let max_allowed = match variant {
                     Variant::Nlh | Variant::Roe => seat.stack,
-                    Variant::Plo4 => {
+                    Variant::Plo4 | Variant::Plo5 => {
                         plo_max_street_bet(0, seat.street_bet, total_pot_with_street).min(seat.stack)
                     }
                 };
@@ -2170,7 +2176,7 @@ fn player_action(
                 }
                 let max_allowed = match variant {
                     Variant::Nlh | Variant::Roe => max_stack_target,
-                    Variant::Plo4 => {
+                    Variant::Plo4 | Variant::Plo5 => {
                         plo_max_street_bet(current_bet, seat.street_bet, total_pot_with_street)
                             .min(max_stack_target)
                     }
@@ -3751,7 +3757,7 @@ mod tournament_tests {
 
     #[test]
     fn tournament_mode_valid_for_all_variants() {
-        for variant in [Variant::Nlh, Variant::Plo4, Variant::Roe] {
+        for variant in [Variant::Nlh, Variant::Plo4, Variant::Plo5, Variant::Roe] {
             let cfg = tourney_config(variant);
             assert!(cfg.validate().is_ok());
             let state = TableState::new(TableId(10), None, cfg).expect("valid tourney table");

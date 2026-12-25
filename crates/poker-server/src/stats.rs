@@ -361,7 +361,7 @@ pub struct SelfStatsResponse {
     pub scope_kind: String,
     /// Optional club filter ID.
     pub club_id: Option<u64>,
-    /// Normalized variant filter (`"all"`, `"Nlh"`, `"Plo4"`, or `"Roe"`).
+    /// Normalized variant filter (`"all"`, `"Nlh"`, `"Plo4"`, `"Plo5"`, or `"Roe"`).
     pub variant: String,
     /// Normalized format filter (`"all"`, `"cash"`, or `"tournament"`).
     pub format: String,
@@ -470,7 +470,7 @@ pub struct TableHudResponse {
     pub table_id: u64,
     /// Optional club identifier (`None` for standalone/quick-seat tables).
     pub club_id: Option<u64>,
-    /// Table variant string (`"Nlh"`, `"Plo4"`, or `"Roe"`).
+    /// Table variant string (`"Nlh"`, `"Plo4"`, `"Plo5"`, or `"Roe"`).
     pub variant: String,
     /// Table format (`"cash"` or `"tournament"`).
     pub format: String,
@@ -493,7 +493,7 @@ pub struct PlayerProfileResponse {
     pub target_user_id: u64,
     /// Club scope identifier (`None` only when viewing self globally).
     pub club_id: Option<u64>,
-    /// Normalized variant filter (`"all"`, `"Nlh"`, `"Plo4"`, or `"Roe"`).
+    /// Normalized variant filter (`"all"`, `"Nlh"`, `"Plo4"`, `"Plo5"`, or `"Roe"`).
     pub variant: String,
     /// `true` if `target_user_id` is the authenticated caller.
     pub is_self: bool,
@@ -2001,13 +2001,15 @@ fn normalize_variant_filter(raw: Option<&str>) -> Result<Option<String>, StatsSe
         Ok(None)
     } else if val.eq_ignore_ascii_case("nlh") {
         Ok(Some("Nlh".to_owned()))
+    } else if val.eq_ignore_ascii_case("plo5") {
+        Ok(Some("Plo5".to_owned()))
     } else if val.eq_ignore_ascii_case("plo4") || val.eq_ignore_ascii_case("plo") {
         Ok(Some("Plo4".to_owned()))
     } else if val.eq_ignore_ascii_case("roe") {
         Ok(Some("Roe".to_owned()))
     } else {
         Err(StatsServiceError::BadRequest(
-            "variant must be one of all, NLH, PLO4, or ROE".to_owned(),
+            "variant must be one of all, NLH, PLO4, PLO5, or ROE".to_owned(),
         ))
     }
 }
@@ -2026,5 +2028,33 @@ fn normalize_format_filter(raw: Option<&str>) -> Result<Option<String>, StatsSer
         Err(StatsServiceError::BadRequest(
             "format must be one of all, cash, or tournament".to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_variant_filter;
+
+    #[test]
+    fn normalize_variant_filter_accepts_plo5_and_existing_variants() {
+        assert_eq!(normalize_variant_filter(None).unwrap(), None);
+        assert_eq!(normalize_variant_filter(Some("all")).unwrap(), None);
+        assert_eq!(
+            normalize_variant_filter(Some("nlh")).unwrap().as_deref(),
+            Some("Nlh")
+        );
+        assert_eq!(
+            normalize_variant_filter(Some("plo4")).unwrap().as_deref(),
+            Some("Plo4")
+        );
+        assert_eq!(
+            normalize_variant_filter(Some("PLO5")).unwrap().as_deref(),
+            Some("Plo5")
+        );
+        assert_eq!(
+            normalize_variant_filter(Some("roe")).unwrap().as_deref(),
+            Some("Roe")
+        );
+        assert!(normalize_variant_filter(Some("stud")).is_err());
     }
 }

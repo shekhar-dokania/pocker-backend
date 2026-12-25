@@ -631,7 +631,7 @@ pub fn build_base_remote_config_json(
         },
         "quick_seat": {
             "enabled": true,
-            "variants": ["NLH", "PLO4", "ROE"],
+            "variants": ["NLH", "PLO4", "PLO5", "ROE"],
             "default_variant": "NLH",
             "allowed_seat_counts": [9],
             "default_max_seats": 9,

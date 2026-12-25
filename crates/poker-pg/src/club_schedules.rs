@@ -14,7 +14,7 @@ pub struct ClubGameScheduleRow {
     pub created_by: i64,
     /// Display title of the scheduled game.
     pub title: String,
-    /// Poker variant (`"NLH"`, `"PLO4"`, or `"ROE"`).
+    /// Poker variant (`"NLH"`, `"PLO4"`, `"PLO5"`, or `"ROE"`).
     pub variant: String,
     /// Play Chips small blind.
     pub small_blind: i64,
@@ -51,7 +51,7 @@ pub struct ClubGameScheduleView {
     pub club_id: i64,
     /// Display title of the scheduled game.
     pub title: String,
-    /// Poker variant (`"NLH"`, `"PLO4"`, or `"ROE"`).
+    /// Poker variant (`"NLH"`, `"PLO4"`, `"PLO5"`, or `"ROE"`).
     pub variant: String,
     /// Play Chips small blind.
     pub small_blind: i64,
@@ -92,7 +92,7 @@ pub struct CreateClubScheduleParams {
     pub created_by: i64,
     /// Trimmed game title (`2..=80` chars).
     pub title: String,
-    /// Poker variant (`"NLH"`, `"PLO4"`, or `"ROE"`).
+    /// Poker variant (`"NLH"`, `"PLO4"`, `"PLO5"`, or `"ROE"`).
     pub variant: String,
     /// Play Chips small blind.
     pub small_blind: i64,
@@ -121,7 +121,7 @@ pub struct UpdateClubScheduleParams {
     pub club_id: i64,
     /// Trimmed game title (`2..=80` chars).
     pub title: String,
-    /// Poker variant (`"NLH"`, `"PLO4"`, or `"ROE"`).
+    /// Poker variant (`"NLH"`, `"PLO4"`, `"PLO5"`, or `"ROE"`).
     pub variant: String,
     /// Play Chips small blind.
     pub small_blind: i64,
