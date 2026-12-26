@@ -2882,6 +2882,7 @@ impl QuickSeatBotController {
         let roll = (self.rng.next_u32() % 100) as i32;
         let is_preflop = hand.board_a.is_empty();
         let bb = state.config.big_blind.max(1);
+        let chip_unit = state.config.chip_unit();
         let sess_tilt = self
             .sessions
             .get(&seat.player_id)
@@ -3010,7 +3011,12 @@ impl QuickSeatBotController {
                 } else {
                     44
                 };
-                let sized = ((pot_total.saturating_mul(frac_pct)) / 100).clamp(min_bet, max_bet);
+                let sized = round_bot_chip_amount(
+                    (pot_total.saturating_mul(frac_pct)) / 100,
+                    chip_unit,
+                    min_bet,
+                    max_bet,
+                );
                 if made_strength <= 32 {
                     self.bluff_committed_seats.insert(seat_idx);
                     self.last_aggressor_was_bluff = Some((seat_idx, seat.player_id));
@@ -3070,12 +3076,16 @@ impl QuickSeatBotController {
                 let open_floor = (61 - vpip_adj / 2 - hu_adj + pos_adj).clamp(38, 74);
                 if strength >= open_floor {
                     if can_raise && (strength >= 72 || roll < i32::from(persona.aggression) + 35) {
-                        let open_to = if roll % 2 == 0 {
-                            bb.saturating_mul(3)
-                        } else {
-                            bb.saturating_mul(5) / 2
-                        }
-                        .clamp(min_raise_to, max_allowed_target);
+                        let open_to = round_bot_chip_amount(
+                            if roll % 2 == 0 {
+                                bb.saturating_mul(3)
+                            } else {
+                                bb.saturating_mul(5) / 2
+                            },
+                            chip_unit,
+                            min_raise_to,
+                            max_allowed_target,
+                        );
                         if open_to > hand.current_bet && open_to <= max_allowed_target {
                             self.preflop_aggressor = Some(seat_idx);
                             return Some(BetAction::RaiseTo(open_to));
@@ -3138,7 +3148,7 @@ impl QuickSeatBotController {
                     {
                         max_allowed_target
                     } else {
-                        raw.clamp(min_raise_to, max_allowed_target)
+                        round_bot_chip_amount(raw, chip_unit, min_raise_to, max_allowed_target)
                     };
                     if desired > hand.current_bet && desired <= max_allowed_target {
                         self.preflop_aggressor = Some(seat_idx);
@@ -3229,12 +3239,13 @@ impl QuickSeatBotController {
                 });
 
         if want_raise {
-            let desired = if strength >= 90 || river_bluff_raise {
+            let raw_desired = if strength >= 90 || river_bluff_raise {
                 pot_total.saturating_add(hand.current_bet)
             } else {
                 hand.current_bet.saturating_mul(5) / 2
-            }
-            .clamp(min_raise_to, max_allowed_target);
+            };
+            let desired =
+                round_bot_chip_amount(raw_desired, chip_unit, min_raise_to, max_allowed_target);
             if desired > hand.current_bet && desired <= max_allowed_target {
                 if made_strength <= 32 {
                     self.bluff_committed_seats.insert(seat_idx);
@@ -4651,4 +4662,26 @@ mod tests {
             Some(QuickSeatRosterAction::StandUpOpponent { user_id, .. }) if user_id == rohan.user_id()
         ));
     }
+
+    #[test]
+    fn round_bot_chip_amount_snaps_to_table_unit_and_preserves_all_in() {
+        // On 10/20 (chip_unit = 10), fractional % of pot rounds cleanly to multiples of 10
+        assert_eq!(round_bot_chip_amount(69, 10, 20, 1000), 70);   // 58% of 120 = 69 -> 70
+        assert_eq!(round_bot_chip_amount(104, 10, 20, 1000), 100);
+        assert_eq!(round_bot_chip_amount(1458, 10, 20, 2000), 1460);
+        // All-In at max_allowed is preserved even if odd
+        assert_eq!(round_bot_chip_amount(1458, 10, 20, 1458), 1458);
+        assert_eq!(round_bot_chip_amount(1500, 10, 20, 1458), 1458);
+        // On 1/2 (chip_unit = 1), exact integer amounts are preserved
+        assert_eq!(round_bot_chip_amount(69, 1, 2, 1000), 69);
+    }
+}
+
+fn round_bot_chip_amount(raw: u64, unit: u64, min_allowed: u64, max_allowed: u64) -> u64 {
+    if raw >= max_allowed {
+        return max_allowed;
+    }
+    let u = unit.max(1);
+    let rounded = ((raw.saturating_add(u / 2)) / u).saturating_mul(u);
+    rounded.clamp(min_allowed, max_allowed)
 }

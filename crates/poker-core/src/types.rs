@@ -227,7 +227,32 @@ pub struct PendingBlinds {
     pub big_blind_ante: bool,
 }
 
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 impl TableConfig {
+    /// Smallest clean denomination unit for the table (`gcd(small_blind, big_blind, ante)`).
+    /// Returns `10` for `10/20`, `5` for `5/10`, `25` for `25/50`, `50` for `50/100`, `1` for `1/2`.
+    pub fn chip_unit(&self) -> u64 {
+        let base = if self.small_blind > 0 {
+            gcd_u64(self.small_blind, self.big_blind)
+        } else {
+            self.big_blind
+        };
+        let with_ante = if self.ante > 0 {
+            gcd_u64(base, self.ante)
+        } else {
+            base
+        };
+        with_ante.max(1)
+    }
+
     /// Validate configuration invariants.
     pub fn validate(&self) -> Result<(), EngineError> {
         if !(2..=9).contains(&self.max_seats) {

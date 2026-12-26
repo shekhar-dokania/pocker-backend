@@ -12,6 +12,7 @@ use crate::types::{
 pub type PotWinners = (Vec<u8>, Vec<UserId>);
 
 /// Compute virtual play-chip Club Pool deduction for a completed hand after uncalled bets are returned.
+/// Rounds down to the nearest table `chip_unit` so deductions never leave single-chip odd remainders.
 pub fn compute_club_pool_deduction(config: &TableConfig, total_pot: u64, saw_flop: bool) -> u64 {
     if config.club_pool_bps == 0
         || total_pot == 0
@@ -20,7 +21,9 @@ pub fn compute_club_pool_deduction(config: &TableConfig, total_pot: u64, saw_flo
         return 0;
     }
     let raw = ((total_pot as u128 * config.club_pool_bps as u128) / 10_000u128) as u64;
-    raw.min(config.club_pool_cap_chips).min(total_pot)
+    let capped = raw.min(config.club_pool_cap_chips).min(total_pot);
+    let unit = config.chip_unit().max(1);
+    (capped / unit) * unit
 }
 
 fn deduct_club_pool_from_pots(pots: &mut [Pot], mut remaining: u64) -> u64 {
@@ -227,6 +230,19 @@ pub fn distribute_amount_clockwise(
     dealer_seat: u8,
     max_seats: u8,
 ) -> Vec<(u8, u64)> {
+    distribute_amount_clockwise_by_unit(amount, winners, dealer_seat, max_seats, 1)
+}
+
+/// Order `winners` clockwise starting strictly after `dealer_seat` and distribute `amount`
+/// in clean `chip_unit` increments, awarding odd `chip_unit` remainders clockwise and preserving
+/// any legacy sub-unit remainder (`amount % chip_unit`) on the first clockwise winner.
+pub fn distribute_amount_clockwise_by_unit(
+    amount: u64,
+    winners: &[u8],
+    dealer_seat: u8,
+    max_seats: u8,
+    chip_unit: u64,
+) -> Vec<(u8, u64)> {
     if winners.is_empty() || amount == 0 {
         return Vec::new();
     }
@@ -245,15 +261,20 @@ pub fn distribute_amount_clockwise(
         }
     });
 
+    let u = chip_unit.max(1);
+    let whole_units = amount / u;
+    let sub_rem = amount % u;
     let k = ordered.len() as u64;
-    let base = amount / k;
-    let rem = (amount % k) as usize;
+    let base_units = whole_units / k;
+    let odd_units = (whole_units % k) as usize;
 
     ordered
         .into_iter()
         .enumerate()
         .filter_map(|(i, seat)| {
-            let share = base + u64::from(i < rem);
+            let share = base_units.saturating_mul(u)
+                + if i < odd_units { u } else { 0 }
+                + if i == 0 { sub_rem } else { 0 };
             if share > 0 {
                 Some((seat, share))
             } else {
@@ -395,6 +416,7 @@ pub fn settle_showdown(
     let mut pot_winners = Vec::new();
     let mut won_any_pot_seats: Vec<u8> = Vec::new();
     let split_two_boards = boards.len() == 2;
+    let chip_unit = config.chip_unit().max(1);
 
     for (pot_idx, pot) in hand.pots.iter().enumerate() {
         if pot.amount == 0 || pot.eligible_seats.is_empty() {
@@ -402,9 +424,10 @@ pub fn settle_showdown(
         }
         let mut winners_for_pot: Vec<UserId> = Vec::new();
         if split_two_boards {
-            // Odd chip from halving the pot goes to Board A (index 0).
-            let half_a = (pot.amount / 2) + (pot.amount % 2);
-            let half_b = pot.amount / 2;
+            // Split in clean table chip_unit increments; odd chip_unit + any legacy sub-unit remainder go to Board A.
+            let whole_units = pot.amount / chip_unit;
+            let half_b = (whole_units / 2).saturating_mul(chip_unit);
+            let half_a = pot.amount.saturating_sub(half_b);
             let halves = [(0u8, half_a), (1u8, half_b)];
 
             for (board_idx, half_amt) in halves {
@@ -413,8 +436,13 @@ pub fn settle_showdown(
                 }
                 let evals = &board_evals[board_idx as usize].1;
                 let winners = best_seats_for_pot(&pot.eligible_seats, evals);
-                let payouts =
-                    distribute_amount_clockwise(half_amt, &winners, hand.dealer_seat, max_seats);
+                let payouts = distribute_amount_clockwise_by_unit(
+                    half_amt,
+                    &winners,
+                    hand.dealer_seat,
+                    max_seats,
+                    chip_unit,
+                );
                 for (seat, amt) in payouts {
                     if let Some(s) = seats[seat as usize].as_mut() {
                         s.stack = s.stack.saturating_add(amt);
@@ -445,8 +473,13 @@ pub fn settle_showdown(
         } else {
             let evals = &board_evals[0].1;
             let winners = best_seats_for_pot(&pot.eligible_seats, evals);
-            let payouts =
-                distribute_amount_clockwise(pot.amount, &winners, hand.dealer_seat, max_seats);
+            let payouts = distribute_amount_clockwise_by_unit(
+                pot.amount,
+                &winners,
+                hand.dealer_seat,
+                max_seats,
+                chip_unit,
+            );
             for (seat, amt) in payouts {
                 if let Some(s) = seats[seat as usize].as_mut() {
                     s.stack = s.stack.saturating_add(amt);
@@ -659,7 +692,7 @@ mod club_pool_tests {
         assert_eq!(state.club_pool_collected, 0);
         assert!(state.is_chip_conserved());
 
-        // Hand 2: call pre-flop, check down to showdown (pot = 40 -> 5% = 2)
+        // Hand 2: call pre-flop, check down to showdown (pot = 40 -> 5% = 2 -> rounds down to 0 on 10/20 unit=10)
         apply(&mut state, EngineCommand::StartHand { rng_seed: [2u8; 32], force_bomb_pot: false, now_ms: 100 }).unwrap();
         let mut step = 0u64;
         while state.hand.is_some() {
@@ -675,7 +708,29 @@ mod club_pool_tests {
             apply(&mut state, EngineCommand::PlayerAction { player_id: pid, turn_token: tok, action, now_ms: 110 + step }).unwrap();
             step += 1;
         }
-        assert_eq!(state.club_pool_collected, 2);
+        assert_eq!(state.club_pool_collected, 0);
+        assert_eq!(state.total_chips_on_table() + state.club_pool_collected, 2000);
+        assert!(state.is_chip_conserved());
+
+        // Hand 3: raise to 100, call -> contested pot = 200 -> 5% = 10 (exact 10/20 chip_unit)
+        apply(&mut state, EngineCommand::StartHand { rng_seed: [4u8; 32], force_bomb_pot: false, now_ms: 200 }).unwrap();
+        let mut step3 = 0u64;
+        while state.hand.is_some() {
+            let h = state.hand.as_ref().unwrap();
+            let seat = h.acting_seat.unwrap();
+            let pid = state.seats[seat as usize].as_ref().unwrap().player_id;
+            let tok = h.turn_token;
+            let action = if step3 == 0 {
+                BetAction::RaiseTo(100)
+            } else if h.current_bet > state.seats[seat as usize].as_ref().unwrap().street_bet {
+                BetAction::Call
+            } else {
+                BetAction::Check
+            };
+            apply(&mut state, EngineCommand::PlayerAction { player_id: pid, turn_token: tok, action, now_ms: 210 + step3 }).unwrap();
+            step3 += 1;
+        }
+        assert_eq!(state.club_pool_collected, 10);
         assert_eq!(state.total_chips_on_table() + state.club_pool_collected, 2000);
         assert!(state.is_chip_conserved());
     }
@@ -687,7 +742,7 @@ mod club_pool_tests {
         apply(&mut state, EngineCommand::SeatPlayer { player_id: UserId(2), display_name: "B".into(), seat: 1, buyin: 1000, now_ms: 1 }).unwrap();
         apply(&mut state, EngineCommand::StartHand { rng_seed: [3u8; 32], force_bomb_pot: false, now_ms: 10 }).unwrap();
 
-        // First actor raises huge (all-in), second folds -> only contested 20+20=40? No, SB 10 + BB 20 = 30 -> matched 20 -> 10% of 20 = 2
+        // First actor raises huge (all-in), second folds -> uncalled returned, contested pot = 40 -> 10% = 4 -> 0 on unit=10
         let h = state.hand.as_ref().unwrap();
         let seat1 = h.acting_seat.unwrap();
         let p1 = state.seats[seat1 as usize].as_ref().unwrap().player_id;
@@ -700,8 +755,53 @@ mod club_pool_tests {
         let tok2 = h2.turn_token;
         apply(&mut state, EngineCommand::PlayerAction { player_id: p2, turn_token: tok2, action: BetAction::Fold, now_ms: 30 }).unwrap();
 
-        // Uncalled 480 returned -> contested pot is 40 (20 + 20) -> 10% = 4
-        assert_eq!(state.club_pool_collected, 4);
+        assert_eq!(state.club_pool_collected, 0);
         assert!(state.is_chip_conserved());
+
+        // Second hand: raise to 100, call, bet 400, fold -> contested pot = 200 -> 10% = 20 (never charged on uncalled 400)
+        apply(&mut state, EngineCommand::StartHand { rng_seed: [5u8; 32], force_bomb_pot: false, now_ms: 100 }).unwrap();
+        for (i, action) in [BetAction::RaiseTo(100), BetAction::Call, BetAction::Bet(400), BetAction::Fold].into_iter().enumerate() {
+            let (pid, tok) = {
+                let h = state.hand.as_ref().unwrap();
+                let s = h.acting_seat.unwrap();
+                (state.seats[s as usize].as_ref().unwrap().player_id, h.turn_token)
+            };
+            apply(&mut state, EngineCommand::PlayerAction { player_id: pid, turn_token: tok, action, now_ms: 110 + (i as u64) * 10 }).unwrap();
+        }
+
+        assert_eq!(state.club_pool_collected, 20);
+        assert!(state.is_chip_conserved());
+    }
+
+    #[test]
+    fn chip_unit_and_split_pot_rounding_keep_clean_denominations() {
+        let mut cfg = pool_cfg(500, 60, true);
+        assert_eq!(cfg.chip_unit(), 10); // 10/20
+        cfg.small_blind = 5;
+        cfg.big_blind = 10;
+        assert_eq!(cfg.chip_unit(), 5);
+        cfg.small_blind = 25;
+        cfg.big_blind = 50;
+        assert_eq!(cfg.chip_unit(), 25);
+        cfg.small_blind = 1;
+        cfg.big_blind = 2;
+        assert_eq!(cfg.chip_unit(), 1);
+        cfg.small_blind = 10;
+        cfg.big_blind = 20;
+        cfg.ante = 5;
+        assert_eq!(cfg.chip_unit(), 5);
+
+        // 30 split 2-way on 10/20 -> 20 / 10 (clockwise after dealer_seat 0)
+        assert_eq!(distribute_amount_clockwise_by_unit(30, &[0, 1], 0, 6, 10), vec![(1, 20), (0, 10)]);
+        // 100 split 3-way on 10/20 -> 40 / 30 / 30
+        assert_eq!(distribute_amount_clockwise_by_unit(100, &[0, 2, 4], 0, 6, 10), vec![(2, 40), (4, 30), (0, 30)]);
+        // Legacy sub-unit remainder stays conserved on first clockwise winner
+        assert_eq!(distribute_amount_clockwise_by_unit(103, &[0, 2, 4], 0, 6, 10), vec![(2, 43), (4, 30), (0, 30)]);
+
+        // RIT halving on 150 with chip_unit = 10 -> 80 / 70
+        let whole_units = 150u64 / 10;
+        let half_b = (whole_units / 2) * 10;
+        let half_a = 150u64 - half_b;
+        assert_eq!((half_a, half_b), (80, 70));
     }
 }
